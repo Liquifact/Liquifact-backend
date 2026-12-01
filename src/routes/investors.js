@@ -6,9 +6,10 @@ const store = require('../data/store');
 const contributions = require('../data/contributions');
 const { formatAmount, mulBps } = require('../lib/money');
 const { badRequest } = require('../errors');
+const { STATUS, STATUSES } = require('../domain/invoice-state');
 
 const router = express.Router();
-const PORTFOLIO_STATUSES = ['open', 'funded', 'settled', 'cancelled'];
+const PORTFOLIO_STATUSES = STATUSES;
 const DEFAULT_PORTFOLIO_LIMIT = 50;
 const MAX_PORTFOLIO_LIMIT = 100;
 
@@ -74,7 +75,7 @@ router.get('/:address/portfolio', (req, res) => {
     }
 
     const principal = formatAmount(principalMinor);
-    const isCancelled = invoice.status === 'cancelled';
+    const isCancelled = invoice.status === STATUS.CANCELLED;
     const couponMinor = isCancelled ? 0n : computeCouponMinor(principalMinor, invoice.yieldBps);
     const payoutMinor = principalMinor + couponMinor;
 

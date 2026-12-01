@@ -1,94 +1,68 @@
 # Invoice State Machine
 
-> **Source of truth:** `src/services/invoiceStateMachine.js`
-> **Enforcement points:** `validateTransition()`, `executeTransition()`, `canLinkToEscrow()`, and `src/middleware/kycGating.js`
+> **Source of truth:** `src/domain/invoice-state.js`
+> **Enforcement points:** `src/data/store.js`, `src/data/memory-adapter.js`, `src/routes/invoices.js`, `src/routes/invoiceDocument.js`, and `src/routes/investors.js`
 
-This document describes the lifecycle state machine that governs every invoice
-in the LiquiFact platform. The state machine is the sole authority on whether
-a transition is legal — no other code may write a status directly.
+This document describes the central lifecycle state machine that governs every invoice in the LiquiFact backend. All legal transitions are defined in `TRANSITIONS` inside `src/domain/invoice-state.js`, and every store mutator enforces them via `assertTransition()`.
 
 ---
 
 ## Table of Contents
 
 1. [States](#1-states)
-2. [Transition Matrix](#2-transition-matrix)
+2. [Transition Table](#2-transition-table)
 3. [State Diagram](#3-state-diagram)
-4. [Guards](#4-guards)
-5. [Cross-References](#5-cross-references)
+4. [Error Mapping](#4-error-mapping)
+5. [Enforcement Points](#5-enforcement-points)
 
 ---
 
 ## 1. States
 
-Five lifecycle states are defined in `INVOICE_STATES` (`src/services/invoiceStateMachine.js:15–21`):
+Four lifecycle states are defined in `STATUS` / `STATUSES` (`src/domain/invoice-state.js`):
 
-| State | Value | Terminal | Capital-Moving | Reason Required to Enter |
-|-------|-------|----------|----------------|--------------------------|
-| Pending | `pending` | No | No | No |
-| Approved | `approved` | No | No | No |
-| Linked Escrow | `linked_escrow` | **Yes** | No | No |
-| Rejected | `rejected` | **Yes** | No | **Yes** |
-| Cancelled | `cancelled` | **Yes** | No | **Yes** |
+| State | Value | Terminal (`isTerminal`) | Description |
+|-------|-------|-------------------------|-------------|
+| Open | `open` | No | Newly created or partially funded invoice accepting investor contributions and PDF uploads. |
+| Funded | `funded` | No | Fully funded invoice (`fundedAmount >= amount`) awaiting settlement or cancellation. |
+| Settled | `settled` | **Yes** | Repaid and settled invoice. No further transitions permitted. |
+| Cancelled | `cancelled` | **Yes** | Cancelled invoice (zero expected coupon in investor portfolios). No further transitions permitted. |
 
-**Terminal states** — listed in `TERMINAL_STATES` (`src/services/invoiceStateMachine.js:65–72`):
-
-`linked_escrow`, `rejected`, `cancelled`, `completed`, `defaulted`, `settled`
-
-Any invoice in a terminal state rejects all further transitions with error
-code `TERMINAL_STATE`. The three lifecycle states above (`linked_escrow`,
-`rejected`, `cancelled`) are the only terminal states reachable through the
-core state-machine routes. The remaining three (`completed`, `defaulted`,
-`settled`) are terminal states used by funding/settlement flows outside the
-core routes.
-
-**Capital-moving states** — defined in `CAPITAL_MOVING_STATES`
-(`src/services/invoiceStateMachine.js:79`):
-
-`funded`, `settled`
-
-These trigger KYC gating when targeted. They are not part of the five-state
-lifecycle managed by the invoice-state routes but are recognised by the broader
-platform.
+Terminal states (`settled`, `cancelled`) have no outgoing transitions (`isTerminal(status) === true`).
 
 ---
 
-## 2. Transition Matrix
+## 2. Transition Table
 
-Source: `VALID_TRANSITIONS` (`src/services/invoiceStateMachine.js:86–92`).
+Source: `TRANSITIONS` in `src/domain/invoice-state.js`.
 
-| From ↓ \ To → | `pending` | `approved` | `linked_escrow` | `rejected` | `cancelled` |
-|---------------|-----------|-----------|-----------------|------------|-------------|
-| `pending`     | — | ✓ | — | ✓ | ✓ |
-| `approved`    | — | — | ✓ | — | ✓ |
-| `linked_escrow` | — | — | — | — | — |
-| `rejected`    | — | — | — | — | — |
-| `cancelled`   | — | — | — | — | — |
+| From ↓ \ Action → | `fund` | `upload_document` | `settle` | `cancel` |
+|-------------------|--------|-------------------|----------|----------|
+| `open` | `funded` *(or stays `open` if partial)* | `open` | — | `cancelled` |
+| `funded` | — | — | `settled` | `cancelled` |
+| `settled` | — | — | — | — |
+| `cancelled` | — | — | — | — |
 
-### Readable form
+### Allowed transitions
 
-```
-pending    → approved          (no reason required)
-pending    → rejected          (reason required)
-pending    → cancelled         (reason required)
-approved   → linked_escrow     (no reason required; KYC-gated)
-approved   → cancelled         (reason required)
+```text
+open   --[fund]-->            open (partial) | funded (full)
+open   --[upload_document]--> open
+open   --[cancel]-->          cancelled
+funded --[settle]-->          settled
+funded --[cancel]-->          cancelled
 
-linked_escrow → (terminal — no transitions out)
-rejected      → (terminal — no transitions out)
-cancelled     → (terminal — no transitions out)
+settled   --> (terminal — no outgoing transitions)
+cancelled --> (terminal — no outgoing transitions)
 ```
 
 ### Rules
 
-1. **No reversals.** Once an invoice moves forward it cannot go back
-   (e.g. `approved → pending` is forbidden).
-2. **No silent jumps.** `pending → linked_escrow` is not allowed; the invoice
-   must pass through `approved` first.
-3. **Terminal states are sinks.** Once in `linked_escrow`, `rejected`, or
-   `cancelled`, the invoice accepts no further transitions.
-4. **Reason is mandatory for terminal targets.** Transitioning to `rejected` or
-   `cancelled` without a non-empty reason returns `MISSING_TRANSITION_REASON`.
+1. **Single source of truth:** All transitions are declared in `TRANSITIONS` (`src/domain/invoice-state.js`).
+2. **No reversals:** Once an invoice leaves `open` it never returns to `open`.
+3. **No skipping funding:** `open --[settle]--> settled` is rejected; an invoice must reach `funded` before it can be settled.
+4. **Terminal states are sinks:** `settled` and `cancelled` reject all actions (`fund`, `upload_document`, `settle`, `cancel`).
+5. **Partial funding stays open:** Calling `fund` on an `open` invoice records the contribution and keeps status `open` until `fundedAmountMinor >= amountMinor`, at which point status moves to `funded`.
 
 ---
 
@@ -96,97 +70,45 @@ cancelled     → (terminal — no transitions out)
 
 ```mermaid
 stateDiagram-v2
-    [*] --> pending
+    [*] --> open
 
-    pending --> approved     : approve
-    pending --> rejected     : reject (reason required)
-    pending --> cancelled    : cancel (reason required)
+    open --> open            : fund (partial)
+    open --> open            : upload_document
+    open --> funded          : fund (full)
+    open --> cancelled       : cancel
 
-    approved --> linked_escrow : link-escrow (KYC-gated)
-    approved --> cancelled    : cancel (reason required)
+    funded --> settled       : settle
+    funded --> cancelled     : cancel
 
-    linked_escrow --> [*]
-    rejected      --> [*]
-    cancelled     --> [*]
+    settled --> [*]
+    cancelled --> [*]
 ```
 
-`linked_escrow`, `rejected`, and `cancelled` are terminal — no outgoing
-transitions exist.
+---
+
+## 4. Error Mapping
+
+`assertTransition(from, action)` throws `InvalidStateTransitionError` (a subclass of `ApiError`) whenever `canTransition(from, action)` is `false`.
+
+| Property | Value |
+|----------|-------|
+| Class | `InvalidStateTransitionError` (extends `ApiError`) |
+| HTTP Status | `409` |
+| Error Code | `INVALID_STATE_TRANSITION` |
+| `from` | Current invoice status |
+| `action` | Attempted action |
+
+Because `InvalidStateTransitionError` extends `ApiError`, any uncaught transition error automatically serializes to an RFC 7807 `application/problem+json` `409` response with `code: "INVALID_STATE_TRANSITION"`.
 
 ---
 
-## 4. Guards
+## 5. Enforcement Points
 
-Every transition passes through a series of guards enforced in code. Failure at
-any guard short-circuits with a machine-readable error code.
-
-### 4.1 `validateTransition` guards (in order)
-
-Executed by `validateTransition()` (`src/services/invoiceStateMachine.js:185–265`).
-
-| # | Guard | Error Code | Condition |
-|---|-------|------------|-----------|
-| 1 | `invoiceId` present | `MISSING_INVOICE_ID` | `invoiceId` is falsy |
-| 2 | `currentState` present | `MISSING_CURRENT_STATE` | `currentState` is falsy |
-| 3 | `targetState` present | `MISSING_TARGET_STATE` | `targetState` is falsy |
-| 4 | `actor` present | `MISSING_ACTOR` | `actor` is falsy |
-| 5 | `isValidState(currentState)` | `INVALID_CURRENT_STATE` | `currentState` not in `ALL_INVOICE_STATUSES` |
-| 6 | `isValidState(targetState)` | `INVALID_TARGET_STATE` | `targetState` not in `ALL_INVOICE_STATUSES` |
-| 7 | Same-state check | `ALREADY_IN_TARGET_STATE` | `currentState === targetState` |
-| 8 | `!isTerminalState(currentState)` | `TERMINAL_STATE` | `currentState` is in `TERMINAL_STATES` |
-| 9 | Reason required | `MISSING_TRANSITION_REASON` | `targetState` is `rejected` or `cancelled` and `reason` is absent/empty |
-| 10 | Reason length | `TRANSITION_REASON_TOO_LONG` | `reason.length > 1024` |
-| 11 | `isTransitionAllowed(from, to)` | `INVALID_TRANSITION` | `from→to` pair not in `VALID_TRANSITIONS` |
-
-### 4.2 `canLinkToEscrow` guard
-
-Executed by `canLinkToEscrow()` (`src/services/invoiceStateMachine.js:372–385`)
-before the link-escrow transition.
-
-| Guard | Error Code | Condition |
-|-------|------------|-----------|
-| Invoice exists | `CANNOT_LINK_TO_ESCROW` | Invoice is `null` |
-| Status is `approved` | `CANNOT_LINK_TO_ESCROW` | `invoice.status !== 'approved'` |
-
-### 4.3 KYC gating (middleware)
-
-Enforced by `requireKycForFunding` (`src/middleware/kycGating.js`) on the
-`POST /api/invoices/:id/link-escrow` route, before any handler code runs.
-
-| Guard | Error Code | HTTP Status | Condition |
-|-------|------------|-------------|-----------|
-| `smeId` present on `req.user` | `MISSING_SME_ID` | 400 | `req.user.smeId` is falsy |
-| KYC status passes | `KYC_GATE_FAILED` | 403 | `kycService.canFundWithKycStatus(status)` returns `false` |
-
-### 4.4 Reason normalisation
-
-`normalizeTransitionReason()` (`src/services/invoiceStateMachine.js:115–123`)
-is applied before persistence:
-
-1. Non-string values are coerced via `String()`.
-2. Control characters (U+0000–U+001F, U+007F) are replaced with spaces.
-3. Leading/trailing whitespace is trimmed.
-4. An empty or whitespace-only result is treated as absent (`null`).
-
-### 4.5 `executeTransition` audit
-
-On success, `executeTransition()` (`src/services/invoiceStateMachine.js:282–337`)
-creates an immutable `STATE_TRANSITION` audit log entry via `createAuditLog()`
-containing: actor, before/after state, reason, IP, user agent, and any
-additional metadata.
-
----
-
-## 5. Cross-References
-
-| Document | Path | Description |
-|----------|------|-------------|
-| Invoice State API Reference | `docs/invoice-state.md` | Full API reference: endpoints, request/response schemas, error codes |
-| Invoice Lifecycle API | `docs/invoice-lifecycle-api.md` | High-level lifecycle description with API usage examples |
-| Invoice Escrow Sequence | `docs/invoice-escrow-sequence.md` | Mermaid sequence diagram for escrow funding flow |
-| State Machine Source | `src/services/invoiceStateMachine.js` | Authoritative implementation of states, transitions, and guards |
-| State Routes | `src/routes/invoiceStateRoutes.js` | Express routes that expose the state machine over HTTP |
-| Zod Schema | `src/schemas/invoiceState.js` | Inbound validation for transition request bodies |
-| KYC Gating Middleware | `src/middleware/kycGating.js` | Middleware enforcing KYC on capital-moving transitions |
-
----
+| Layer | File | Usage |
+|-------|------|-------|
+| Domain state machine | `src/domain/invoice-state.js` | Defines `STATUS`, `STATUSES`, `ACTION`, `ACTIONS`, `TRANSITIONS`, `InvalidStateTransitionError`, `isValidStatus`, `canTransition`, `assertTransition`, `isTerminal`, `allowedActions` |
+| Store facade | `src/data/store.js` | `fund()`, `settle()`, and `cancel()` call `assertTransition()` before delegating to the active adapter |
+| Storage adapters | `src/data/memory-adapter.js` (inherited by `src/data/json-file-adapter.js`) | `fundInvoice()`, `settleInvoice()`, and `cancelInvoice()` call `assertTransition()` and assign the table's target status |
+| Invoice routes | `src/routes/invoices.js` | Uses `canTransition()` for `/quote`, `/fund`, `/settle`, `/cancel` while preserving existing HTTP responses and error codes |
+| Document routes | `src/routes/invoiceDocument.js` | Uses `canTransition(invoice.status, ACTION.UPLOAD_DOCUMENT)` for `POST /api/invoices/:id/document` |
+| Investor portfolio | `src/routes/investors.js` | Imports `STATUSES` and `STATUS.CANCELLED` for status filtering and cancelled-invoice coupon handling |
