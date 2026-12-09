@@ -61,7 +61,7 @@ function isPrivateIPv4(addr) {
  * @returns {number[]|null} array of 8 integers or null if invalid
  */
 function expandIPv6(ipStr) {
-  if (typeof ipStr !== 'string') return null;
+  if (typeof ipStr !== 'string') {return null;}
   let s = ipStr.replace(/^\[|\]$/g, '').trim();
 
   // If ending with dotted-decimal IPv4 (e.g. ::ffff:127.0.0.1 or 64:ff9b::10.0.0.1)
@@ -83,22 +83,22 @@ function expandIPv6(ipStr) {
   const doubleColon = s.indexOf('::');
   let groups = [];
   if (doubleColon !== -1) {
-    if (s.indexOf('::', doubleColon + 2) !== -1) return null;
+    if (s.indexOf('::', doubleColon + 2) !== -1) {return null;}
     const left = s.slice(0, doubleColon);
     const right = s.slice(doubleColon + 2);
     const leftParts = left ? left.split(':') : [];
     const rightParts = right ? right.split(':') : [];
     const missing = 8 - (leftParts.length + rightParts.length);
-    if (missing < 1) return null;
+    if (missing < 1) {return null;}
     groups = [...leftParts, ...Array(missing).fill('0'), ...rightParts];
   } else {
     groups = s.split(':');
   }
 
-  if (groups.length !== 8) return null;
+  if (groups.length !== 8) {return null;}
   const numGroups = [];
   for (const g of groups) {
-    if (!/^[0-9a-fA-F]{1,4}$/.test(g)) return null;
+    if (!/^[0-9a-fA-F]{1,4}$/.test(g)) {return null;}
     numGroups.push(parseInt(g, 16));
   }
   return numGroups;
@@ -106,7 +106,7 @@ function expandIPv6(ipStr) {
 
 /** @param {string} ip IPv4 dotted-decimal or IPv6 string (optionally bracketed) */
 function isPrivate(ip) {
-  if (typeof ip !== 'string') return true;
+  if (typeof ip !== 'string') {return true;}
   // Strip brackets before net.isIP
   const cleanIp = ip.replace(/^\[|\]$/g, '').trim();
 
@@ -331,5 +331,4 @@ async function resolveAndValidateForDelivery(urlString) {
   };
 }
 
-module.exports = { validateWebhookUrl, isPrivate };
 module.exports = { validateWebhookUrl, isPrivate, resolveAndValidateForDelivery };

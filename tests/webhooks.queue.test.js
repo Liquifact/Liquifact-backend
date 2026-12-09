@@ -28,7 +28,7 @@ describe('Webhook Delivery Queue', () => {
     let inFlight = 0;
     let maxInFlight = 0;
 
-    const tasks = Array.from({ length: 10 }, (_, i) => {
+    const tasks = Array.from({ length: 10 }, () => {
       return queue.enqueue({
         task: async () => {
           inFlight++;

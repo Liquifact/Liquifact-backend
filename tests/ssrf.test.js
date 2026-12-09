@@ -4,18 +4,12 @@
  * Tests for src/webhooks/ssrf.js
  */
 
-'use strict';
-
-const https = require('https');
-const fs = require('fs');
-const path = require('path');
-const selfsigned = require('selfsigned'); // only if already a devDep — else use openssl fixture files in tests/fixtures/
-const { resolveAndValidateForDelivery, isPrivate } = require('../src/webhooks/ssrf');
+const dns = require('dns').promises;
+const { resolveAndValidateForDelivery, validateWebhookUrl, isPrivate } = require('../src/webhooks/ssrf');
 
 describe('resolveAndValidateForDelivery', () => {
   test('refuses private resolution', async () => {
     // mock dns.resolve4 to return 127.0.0.1
-    const dns = require('dns').promises;
     jest.spyOn(dns, 'resolve4').mockResolvedValue(['127.0.0.1']);
     jest.spyOn(dns, 'resolve6').mockResolvedValue([]);
     await expect(
@@ -24,8 +18,6 @@ describe('resolveAndValidateForDelivery', () => {
   });
 });
 
-const dns = require('dns').promises;
-const { validateWebhookUrl, isPrivate } = require('../src/webhooks/ssrf');
 
 const reservedCases = [
   ['0.0.0.0', true], ['0.255.255.255', true], ['1.0.0.0', false],

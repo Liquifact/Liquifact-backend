@@ -21,7 +21,6 @@
 const defaultAuditLog = require('../audit/audit-log');
 const defaultEmitter = require('../webhooks/emitter');
 const defaultData = require('../data/store');
-const defaultContributions = require('../data/contributions');
 
 /** Process-lifetime set of event ids already applied. */
 const appliedEventIds = new Set();
@@ -46,7 +45,6 @@ function pickField(obj, names) {
  * @param {object[]} events decoded events (any order)
  * @param {object} [opts]
  * @param {object} [opts.data]          invoice store (default: ../data/store)
- * @param {object} [opts.contributions] contributions store (default: ../data/contributions)
  * @param {object} [opts.audit]         audit log (default: ../audit/audit-log.auditLog)
  * @param {object} [opts.emitter]       webhook emitter (default: ../webhooks/emitter)
  * @param {Set<string>} [opts.appliedIds] applied-id set (default: module singleton)
@@ -54,7 +52,6 @@ function pickField(obj, names) {
  */
 function applyEvents(events, opts = {}) {
   const data = opts.data || defaultData;
-  const contribs = opts.contributions || defaultContributions;
   const auditLog = opts.audit || defaultAuditLog.auditLog;
   const em = opts.emitter || defaultEmitter;
   const appliedIds = opts.appliedIds || appliedEventIds;
@@ -95,7 +92,7 @@ function applyEvents(events, opts = {}) {
         }
         try {
           data.fund(invoice, Number(rawAmount), String(investor));
-        } catch (err) {
+        } catch {
           summary.ignored += 1; bumpIgnore('fundRejected'); continue;
         }
         em.emit('invoice.funding_received', invoice);
@@ -150,7 +147,7 @@ function applyEvents(events, opts = {}) {
             metadata: { eventId: evt.id, eventType: evt.type, ledger: evt.ledger, txHash: evt.txHash },
           });
         }
-      } catch (err) {
+      } catch {
         // Audit failures must not break sync
       }
       appliedIds.add(evt.id);

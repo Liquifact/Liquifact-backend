@@ -25,7 +25,7 @@ const IfMatchHeader = {
   name: 'If-Match',
   in: 'header',
   required: false,
-  description: 'Strong ETag of the invoice version the client last read (e.g. "\"3\""). Mismatch returns 412 PRECONDITION_FAILED; absence returns 428 when REQUIRE_IF_MATCH=true.',
+  description: 'Strong ETag of the invoice version the client last read (e.g. `"3"`). Mismatch returns 412 PRECONDITION_FAILED; absence returns 428 when REQUIRE_IF_MATCH=true.',
   schema: { type: 'string', example: '"3"' },
 };
 
@@ -586,12 +586,6 @@ const IdempotencyErrors = {
   },
 };
 
-const authErrorBody = (codes) => ({
-  type: 'object',
-  required: ['error', 'code'],
-  properties: { error: { type: 'string' }, code: { type: 'string', enum: codes } },
-});
-
 const authProblem = (codes) => ({
   type: 'object',
   required: ['type', 'title', 'status', 'code', 'instance', 'error'],
@@ -707,6 +701,7 @@ function createSpec(baseUrl) {
       { name: 'SMEs' },
     ],
     components: {
+      parameters: { IfMatch: IfMatchHeader },
       securitySchemes: {
         ApiKeyAuth: {
           type: 'http',
@@ -734,11 +729,8 @@ function createSpec(baseUrl) {
         AuthNotConfiguredProblem,
         UnauthorizedProblem,
         AdminTokenNotConfiguredProblem,
-        UnauthenticatedProblem,
-        ForbiddenProblem,
-        AuthNotConfiguredProblem,
-        UnauthorizedProblem,
-        AdminTokenNotConfiguredProblem,
+        PreconditionFailedProblem,
+        PreconditionRequiredProblem,
         NotInvoiceOwnerProblem,
         ErrorCatalogEntry,
         ValidationFailedProblem,
@@ -1198,6 +1190,7 @@ function createSpec(baseUrl) {
             413: { description: 'FILE_TOO_LARGE (exceeds the 5 MiB limit)', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
             415: { description: 'UNSUPPORTED_MEDIA_TYPE (not a valid PDF)', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
             422: { description: 'UNSAFE_PDF (contains /JavaScript or /Launch)', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
+          },
         },
         get: {
           tags: ['Invoices'],
@@ -1328,45 +1321,6 @@ function createSpec(baseUrl) {
                 },
               }),
             },
-          },
-        },
-      },
-      '/api/escrow/events': {
-        get: {
-          tags: ['Escrow'],
-          summary: 'List decoded escrow contract events',
-          description: 'Supports filtering by event type, investor Stellar public key, and minimum ledger, with cursor-based pagination.',
-          parameters: [
-            {
-              name: 'type',
-              in: 'query',
-              schema: { type: 'string', enum: EVENT_TYPES },
-              description: 'Filter by decoded event type.',
-            },
-            {
-              name: 'investor',
-              in: 'query',
-              schema: { type: 'string' },
-              description: 'Filter by investor Stellar G-address.',
-            },
-            { name: 'fromLedger', in: 'query', schema: { type: 'integer', minimum: 0 } },
-            { name: 'toLedger', in: 'query', schema: { type: 'integer', minimum: 0 } },
-            { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 200, default: 50 } },
-            { name: 'after', in: 'query', schema: { type: 'string' } },
-          ],
-          responses: {
-            200: {
-              description: 'Paginated list of decoded escrow events.',
-              ...json({
-                type: 'object',
-                required: ['data', 'nextCursor'],
-                properties: {
-                  data: { type: 'array', items: { type: 'object' } },
-                  nextCursor: { type: 'string', nullable: true },
-                },
-              }),
-            },
-            400: { description: 'Invalid query parameter.', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
           },
         },
       },

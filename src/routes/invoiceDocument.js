@@ -94,11 +94,13 @@ function uploadSingle(req, res, next) {
     if (!err) { return next(); }
     if (err.code === 'LIMIT_FILE_SIZE') {
       return sendProblem(req, res, 'FILE_TOO_LARGE', {
+        extra: { error: 'PAYLOAD_TOO_LARGE' },
         detail: `File exceeds the ${MAX_DOCUMENT_BYTES} byte limit.`,
       });
     }
     if (err.code === 'LIMIT_FILE_COUNT' || err.code === 'LIMIT_UNEXPECTED_FILE') {
       return sendProblem(req, res, 'UPLOAD_ERROR', {
+        extra: { error: 'BAD_REQUEST' },
         detail: 'Only one file field named "file" is accepted.',
       });
     }
@@ -131,13 +133,17 @@ router.post('/', requireRole('sme', 'admin'), (req, res, next) => {
 
   // Invoice must be open
   if (!canTransition(invoice.status, ACTION.UPLOAD_DOCUMENT)) {
-    return sendProblem(req, res, 'DOCUMENT_EXISTS', {
+    return sendProblem(req, res, 'CONFLICT', {
+      extra: { error: 'CONFLICT' },
       detail: `Invoice is '${invoice.status}'; documents can only be uploaded to open invoices.`,
     });
   }
 
   if (!req.file) {
-    return sendProblem(req, res, 'NO_FILE');
+    return sendProblem(req, res, 'NO_FILE', {
+      extra: { error: 'BAD_REQUEST' },
+      detail: 'No file received. Send a multipart/form-data request with a "file" field.',
+    });
   }
 
   const buf = req.file.buffer;
@@ -145,7 +151,9 @@ router.post('/', requireRole('sme', 'admin'), (req, res, next) => {
   const validation = validatePdf(buf);
   if (!validation.ok) {
     const isUnsafe = validation.reason && validation.reason.startsWith('Unsafe');
-    return sendProblem(req, res, isUnsafe ? 'UNSAFE_PDF' : 'UNSUPPORTED_MEDIA_TYPE', {
+    const code = isUnsafe ? 'UNSAFE_PDF' : 'UNSUPPORTED_MEDIA_TYPE';
+    return sendProblem(req, res, code, {
+      extra: { error: code },
       detail: validation.reason,
     });
   }
@@ -163,7 +171,7 @@ router.post('/', requireRole('sme', 'admin'), (req, res, next) => {
   invoice.document = meta;
 
   if (evicted) {
-    return sendProblem(req, res, 'DOCUMENT_EVICTED');
+    return sendProblem(req, res, 'DOCUMENT_EVICTED', { extra: { error: 'DOCUMENT_EVICTED' } });
   }
 
   return res.status(201).json({ data: meta });

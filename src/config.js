@@ -384,9 +384,10 @@ function loadConfig(env = process.env) {
   }
 
   // CORS Allowed Origins
+  // CORS_ORIGINS is a deprecated alias, used only when CORS_ALLOWED_ORIGINS is unset (docs/runbook-cors.md).
   const rawCors = env.CORS_ALLOWED_ORIGINS !== undefined && env.CORS_ALLOWED_ORIGINS !== ''
     ? env.CORS_ALLOWED_ORIGINS
-    : '*';
+    : (env.CORS_ORIGINS !== undefined && env.CORS_ORIGINS !== '' ? env.CORS_ORIGINS : '*');
   const corsOrigins = rawCors
     .split(',')
     .map((s) => s.trim())

@@ -78,7 +78,7 @@ class JsonFileAdapter extends MemoryAdapter {
       });
 
       this.rebuildIndexes();
-    } catch (err) {
+    } catch {
       // If reading/parsing fails, initialize with clean seeds
       super.reset();
       this.saveImmediate();

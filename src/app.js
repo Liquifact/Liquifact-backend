@@ -23,6 +23,7 @@ const { metricsMiddleware, requireMetricsAuth } = require('./middleware/metrics'
 
 const app = express();
 app.use(accessLogMiddleware);
+app.use(metricsMiddleware);
 app.disable('x-powered-by');
 app.set('trust proxy', config.trustProxy);
 app.set('json replacer', (_key, value) => (typeof value === 'bigint' ? value.toString() : value));

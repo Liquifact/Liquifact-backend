@@ -36,6 +36,7 @@
     "supertest": "^7.1.4"
   },
   "jest": {
+    "setupFilesAfterEnv": ["<rootDir>/tests/helpers/reset-rate-limits.js"],
     "collectCoverageFrom": ["src/**/*.js"],
     "coverageThreshold": {
       "global": {

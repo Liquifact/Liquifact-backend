@@ -48,7 +48,7 @@ function readEnvExample(rootDir) {
   const documented = new Set();
   for (const line of content.split('\n')) {
     const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith('#')) continue;
+    if (!trimmed || trimmed.startsWith('#')) {continue;}
     const match = trimmed.match(/^([A-Za-z_][A-Za-z0-9_]*)=/);
     if (match) {
       documented.add(match[1]);

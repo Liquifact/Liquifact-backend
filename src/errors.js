@@ -12,7 +12,7 @@
  * @module errors
  */
 
-const ERROR_BASE_URI = 'https://liquifact.io/problems';
+const ERROR_BASE_URI = 'https://liquifact-backend.vercel.app/errors/';
 
 const ERROR_CATALOG = {
   INTERNAL: {
@@ -195,6 +195,51 @@ const ERROR_CATALOG = {
     status: 409,
     description: 'The requested transition is not allowed from the current invoice state.',
   },
+  UNAUTHENTICATED: {
+    title: 'Unauthenticated',
+    status: 401,
+    description: 'Authentication is required or the provided credentials are invalid.',
+  },
+  AUTH_NOT_CONFIGURED: {
+    title: 'API Key Authentication Not Configured',
+    status: 503,
+    description: 'API key authentication is not configured for this deployment.',
+  },
+  ADMIN_TOKEN_NOT_CONFIGURED: {
+    title: 'Admin Token Not Configured',
+    status: 503,
+    description: 'The admin API token is not configured for this deployment.',
+  },
+  NOT_INVOICE_OWNER: {
+    title: 'Not Invoice Owner',
+    status: 403,
+    description: 'Only the SME key that created the invoice may mutate it.',
+  },
+  MALFORMED_JSON: {
+    title: 'Malformed JSON',
+    status: 400,
+    description: 'The request body contains invalid JSON syntax.',
+  },
+  PRECONDITION_FAILED: {
+    title: 'Precondition Failed',
+    status: 412,
+    description: 'The If-Match precondition did not match the current version of the invoice.',
+  },
+  PRECONDITION_REQUIRED: {
+    title: 'Precondition Required',
+    status: 428,
+    description: 'This operation requires an If-Match header carrying the current invoice version.',
+  },
+  ROUTE_NOT_FOUND: {
+    title: 'Route Not Found',
+    status: 404,
+    description: 'The requested endpoint does not exist.',
+  },
+  RATE_LIMIT_EXCEEDED: {
+    title: 'Too Many Requests',
+    status: 429,
+    description: 'Too many requests were sent in a given time window. Wait for Retry-After seconds before retrying.',
+  },
   WEBHOOK_NOT_FOUND: {
     title: 'Webhook Not Found',
     status: 404,
@@ -240,17 +285,18 @@ class ApiError extends Error {
   }
 
   toProblem(req) {
-    const type = `${ERROR_BASE_URI}/${this.code.toLowerCase().replace(/_/g, '-')}`;
     const problem = {
-      type,
+      type: `${ERROR_BASE_URI}${this.code}`,
       title: this.title,
       status: this.status,
       code: this.code,
+      instance: req?.originalUrl || '',
     };
-    if (this.detail) { problem.detail = this.detail; }
-    if (this.errors) { problem.errors = this.errors; }
-    if (this.extra) { Object.assign(problem, this.extra); }
-    if (req && req.id) { problem.instance = req.id; }
+    if (this.detail !== undefined) { problem.detail = this.detail; }
+    if (this.errors !== undefined) { problem.errors = this.errors; }
+    if (this.extra !== undefined) { Object.assign(problem, this.extra); }
+    problem.error = this.extra?.error || this.title;
+    if (req?.id) { problem.requestId = req.id; }
     return problem;
   }
 }
@@ -287,7 +333,7 @@ function sendProblem(req, res, code, { status, detail, errors, extra } = {}) {
   const entry = ERROR_CATALOG[code];
   if (!entry) { throw new Error(`Unknown error code: ${code}`); }
   const error = new ApiError(status || entry.status, code, entry.title, { detail, errors, extra });
-  return res.status(error.status).type('application/problem+json').json(error.toProblem(req));
+  return res.status(error.status).set('Content-Type', 'application/problem+json').json(error.toProblem(req));
 }
 
 function getCatalogEntry(code) {

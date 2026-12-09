@@ -595,8 +595,8 @@ describe('POST /api/webhooks/:id/rotate-secret', () => {
     });
 
     const res = await request(app)
-      .post(/api/webhooks//rotate-secret)
-      .set('Authorization', Bearer );
+      .post(`/api/webhooks/${created.id}/rotate-secret`)
+      .set('Authorization', `Bearer ${ADMIN}`);
 
     expect(res.status).toBe(200);
     expect(res.body.data.id).toBe(created.id);
@@ -614,18 +614,18 @@ describe('POST /api/webhooks/:id/rotate-secret', () => {
       events: ['invoice.created'],
     });
     await request(app)
-      .post(/api/webhooks//rotate-secret)
-      .set('Authorization', Bearer );
+      .post(`/api/webhooks/${created.id}/rotate-secret`)
+      .set('Authorization', `Bearer ${ADMIN}`);
 
     const one = await request(app)
-      .get(/api/webhooks/)
-      .set('Authorization', Bearer );
+      .get(`/api/webhooks/${created.id}`)
+      .set('Authorization', `Bearer ${ADMIN}`);
     expect(one.status).toBe(200);
     expect(one.body.data.secret).toBeUndefined();
 
     const list = await request(app)
       .get('/api/webhooks')
-      .set('Authorization', Bearer );
+      .set('Authorization', `Bearer ${ADMIN}`);
     expect(list.status).toBe(200);
     expect(list.body.data[0].secret).toBeUndefined();
   });
@@ -640,8 +640,8 @@ describe('POST /api/webhooks/:id/rotate-secret', () => {
     const oldSecret = created.secret;
 
     await request(app)
-      .post(/api/webhooks//rotate-secret)
-      .set('Authorization', Bearer );
+      .post(`/api/webhooks/${created.id}/rotate-secret`)
+      .set('Authorization', `Bearer ${ADMIN}`);
 
     const internal = webhookStore.getWebhookInternal(created.id);
     expect(internal.secret).not.toBe(oldSecret);
@@ -656,7 +656,7 @@ describe('POST /api/webhooks/:id/rotate-secret', () => {
   test('returns 404 for unknown webhook', async () => {
     const res = await request(app)
       .post('/api/webhooks/wh_missing/rotate-secret')
-      .set('Authorization', Bearer );
+      .set('Authorization', `Bearer ${ADMIN}`);
     expect(res.status).toBe(404);
   });
 

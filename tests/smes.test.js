@@ -330,7 +330,7 @@ describe('SME onboarding and invoice verification (#1557)', () => {
     });
 
     test('listSmes returns detached copies so caller mutations do not leak', () => {
-      const created = createSme(validSme);
+      createSme(validSme);
       const { listSmes } = require('../src/data/smes');
       const listed = listSmes();
       expect(listed.data).toHaveLength(1);

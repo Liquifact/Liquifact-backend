@@ -43,7 +43,6 @@ function publicSme(record, includePii) {
   return publicRecord;
 }
 
-router.post('/', mutatingLimiter, requireRole('sme', 'admin'), validate({ body: CreateSmeRequest }), (req, res) => {
 router.get('/', requireAdminToken, (req, res) => {
   const { status } = req.query;
   const cursor = req.query.cursor || req.query.after;
@@ -76,7 +75,7 @@ router.get('/', requireAdminToken, (req, res) => {
   }
 });
 
-router.post('/', requireRole('sme', 'admin'), idempotency, validate({ body: CreateSmeRequest }), (req, res) => {
+router.post('/', mutatingLimiter, requireRole('sme', 'admin'), idempotency, validate({ body: CreateSmeRequest }), (req, res) => {
   const body = req.validatedBody;
   try {
     const record = createSme({ ...body, country: body.country.toUpperCase() });

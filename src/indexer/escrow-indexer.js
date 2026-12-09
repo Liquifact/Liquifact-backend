@@ -220,15 +220,19 @@ async function indexChunk({ server, store, log, contractIds, cursorKey, maxPages
         // store.append returns the number of events actually appended.
         // It returns 0 for duplicates (idempotent: skip duplicates).
         ingested += appended;
+        escrowIndexerEventsProcessedTotal.inc();
         if (appended === 0) {
           skipped++;
+          escrowIndexerEventsSkippedTotal.inc();
         } else {
+          indexerIngestedTotal.inc(appended);
           const syncResult = chainSync.applyEvents([decoded]);
           applied += syncResult.applied;
           ignored += syncResult.ignored;
         }
       } catch (err) {
         decodeFailures++;
+        escrowIndexerEventsSkippedTotal.inc();
         log.warn('Failed to decode event; skipping', {
           err: err?.message ?? String(err),
           eventId: raw?.id,
@@ -360,6 +364,11 @@ async function runOnce({
       contracts,
       latestLedger,
     };
+  } catch (err) {
+    if (!(err instanceof IndexerBusyError)) {
+      escrowIndexerCycleFailuresTotal.inc();
+    }
+    throw err;
   } finally {
     runOnceInFlight = false;
   }

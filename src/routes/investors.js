@@ -4,7 +4,7 @@ const express = require('express');
 const { StrKey } = require('@stellar/stellar-sdk');
 const store = require('../data/store');
 const contributions = require('../data/contributions');
-const { formatAmount, mulBps } = require('../lib/money');
+const { formatAmount } = require('../lib/money');
 const { badRequest } = require('../errors');
 const { STATUS, STATUSES } = require('../domain/invoice-state');
 
