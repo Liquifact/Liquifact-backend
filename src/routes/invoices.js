@@ -8,6 +8,7 @@ const store = require('../data/store');
 const { auditContext } = require('../audit/middleware');
 const contributions = require('../data/contributions');
 const { toMinor, fromMinor, couponMinor, daysBetween, daysToMaturity, annualisedBps } = require('../domain/returns');
+const { STATUS, ACTION, canTransition } = require('../domain/invoice-state');
 const { ApiError, badRequest, notFound, conflict, unprocessable, sendProblem } = require('../errors');
 const { parseInvoiceQuery, queryInvoices, InvoiceQueryError } = require('../services/invoice-query');
 const { requireAdminToken } = require('../middleware/require-admin-token');
@@ -17,6 +18,7 @@ const { validate } = require('../middleware/validate');
 const emitter = require('../webhooks/emitter');
 const { parseAmount, formatAmount } = require('../lib/money');
 const idempotency = require('../middleware/idempotency');
+const { mutatingLimiter } = require('../middleware/rate-limit');
 const { requireRole, assertOwnerOrAdmin } = require('../middleware/auth');
 const smes = require('../data/smes');
 
@@ -159,7 +161,7 @@ router.get('/:id/quote', idParam(), (req, res) => {
   if (!invoice) {
     throw notFound('INVOICE_NOT_FOUND');
   }
-  if (invoice.status !== 'open') {
+  if (!canTransition(invoice.status, ACTION.FUND)) {
     throw conflict('INVOICE_NOT_OPEN');
   }
   const { amount, asOf } = req.query;
@@ -343,7 +345,7 @@ router.post('/:id/fund', mutatingLimiter, requireRole('investor', 'admin'), idem
       code: 'INVALID_AMOUNT',
     });
   }
-  if (invoice.status !== 'open') {
+  if (!canTransition(invoice.status, ACTION.FUND)) {
     return reject(409, `Invoice is ${invoice.status}; only open invoices can be funded`, {
       before,
       metadata: requested,
@@ -370,11 +372,11 @@ router.post('/:id/fund', mutatingLimiter, requireRole('investor', 'admin'), idem
   const partial = acceptedMinor !== amountMinor;
   const accepted = formatAmount(acceptedMinor);
   const rejected = formatAmount(amountMinor - acceptedMinor);
-  const wasFunded = invoice.status === 'funded';
+  const wasFunded = invoice.status === STATUS.FUNDED;
   const updated = store.fund(invoice, acceptedMinor, investor);
   // Emit funding_received for every contribution; emit funded when status flips to funded
   emitter.emit('invoice.funding_received', present(updated));
-  if (!wasFunded && updated.status === 'funded') {
+  if (!wasFunded && updated.status === STATUS.FUNDED) {
     emitter.emit('invoice.funded', present(updated));
   }
   record({
@@ -474,7 +476,7 @@ router.post('/:id/settle', mutatingLimiter, requireRole('admin'), idParam('invoi
     return rejectPrecondition(req, res, preconditionRejection, 'invoice.settle');
   }
   const before = { fundedAmount: invoice.fundedAmount, status: invoice.status };
-  if (invoice.status !== 'funded') {
+  if (!canTransition(invoice.status, ACTION.SETTLE)) {
     return audit.reject(409, `Invoice is ${invoice.status}; only funded invoices can be settled`, before);
   }
   const updated = store.settle(invoice);
@@ -497,7 +499,7 @@ router.post('/:id/cancel', mutatingLimiter, requireRole('sme', 'admin'), idParam
   if (ownership !== true) {
     return ownership;
   }
-  if (invoice.status !== 'open' && invoice.status !== 'funded') {
+  if (!canTransition(invoice.status, ACTION.CANCEL)) {
     return audit.reject(409, `Invoice is ${invoice.status}; only open or funded invoices can be cancelled`, before);
   }
   const updated = store.cancel(invoice);

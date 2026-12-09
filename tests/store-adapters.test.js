@@ -125,12 +125,13 @@ function runContractSuite(adapterName, createAdapter) {
     });
 
     test('settle and cancel update invoice status', () => {
-      const inv = adapter.getInvoice('INV_0001');
-      adapter.settleInvoice(inv);
-      expect(inv.status).toBe('settled');
+      const funded = adapter.getInvoice('INV_0003');
+      adapter.settleInvoice(funded);
+      expect(funded.status).toBe('settled');
 
-      adapter.cancelInvoice(inv);
-      expect(inv.status).toBe('cancelled');
+      const open = adapter.getInvoice('INV_0001');
+      adapter.cancelInvoice(open);
+      expect(open.status).toBe('cancelled');
     });
 
     test('linkEscrow links contractId and rejects conflicts', () => {

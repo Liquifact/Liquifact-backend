@@ -8,8 +8,14 @@
 const assert = require('node:assert');
 const { formatAmount, toMinorUnits, parseAmount } = require('../lib/money');
 const config = require('../config');
+const {
+  STATUS,
+  STATUSES,
+  ACTION,
+  assertTransition,
+  InvalidStateTransitionError,
+} = require('../domain/invoice-state');
 
-const STATUSES = ['open', 'funded', 'settled', 'cancelled'];
 const INVOICE_ID_PATTERN = /^[A-Za-z0-9_]{1,32}$/;
 const DEMO_INVESTOR = 'GB46PNGL3W2G66OWSPBQOWWJWMEKO34HBZDAYAIZOKNPAU7PAZW7QHEE';
 
@@ -242,7 +248,7 @@ class MemoryAdapter {
     }
     for (const id of ids) {
       const invoice = this.invoicesById.get(id);
-      if (invoice && invoice.status !== 'cancelled') {
+      if (invoice && invoice.status !== STATUS.CANCELLED) {
         return invoice;
       }
     }
@@ -287,7 +293,7 @@ class MemoryAdapter {
     const record = {
       id,
       fundedAmountMinor: 0n,
-      status: 'open',
+      status: STATUS.OPEN,
       escrowContractId: null,
       createdAt: new Date().toISOString(),
       duplicateOverride: invoice.confirmNotDuplicate === true,
@@ -303,6 +309,7 @@ class MemoryAdapter {
   }
 
   fundInvoice(invoice, amount, investor) {
+    const targetStatus = assertTransition(invoice?.status, ACTION.FUND);
     const amountMinor = toMinorUnits(amount);
     if (!(amountMinor <= remaining(invoice))) {
       throw new Error('fund() called with amount exceeding remaining capacity');
@@ -311,7 +318,7 @@ class MemoryAdapter {
     this.recordContribution({ invoiceId: invoice.id, investor, amountMinor });
     invoice.fundedAmountMinor = this.sumContributionsForInvoice(invoice.id);
     if (invoice.fundedAmountMinor >= invoice.amountMinor) {
-      invoice.status = 'funded';
+      invoice.status = targetStatus;
     }
     assert.strictEqual(
       invoice.fundedAmountMinor,
@@ -323,13 +330,13 @@ class MemoryAdapter {
   }
 
   settleInvoice(invoice) {
-    invoice.status = 'settled';
+    invoice.status = assertTransition(invoice?.status, ACTION.SETTLE);
     this.persist();
     return invoice;
   }
 
   cancelInvoice(invoice) {
-    invoice.status = 'cancelled';
+    invoice.status = assertTransition(invoice?.status, ACTION.CANCEL);
     this.persist();
     return invoice;
   }
@@ -403,6 +410,7 @@ module.exports = {
   STATUSES,
   DEMO_INVESTOR,
   DuplicateInvoiceError,
+  InvalidStateTransitionError,
   normalizeIdentity,
   compositeKey,
   exactKey,
