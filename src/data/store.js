@@ -7,6 +7,11 @@
 
 const { getAdapter, setAdapter, resetAdapter } = require('./adapter-registry');
 const {
+  ACTION,
+  assertTransition,
+  InvalidStateTransitionError,
+} = require('../domain/invoice-state');
+const {
   STATUSES,
   DuplicateInvoiceError,
   normalizeIdentity,
@@ -32,14 +37,17 @@ function create(invoice) {
 }
 
 function fund(invoice, amount, investor) {
+  assertTransition(invoice?.status, ACTION.FUND);
   return getAdapter().fundInvoice(invoice, amount, investor);
 }
 
 function settle(invoice) {
+  assertTransition(invoice?.status, ACTION.SETTLE);
   return getAdapter().settleInvoice(invoice);
 }
 
 function cancel(invoice) {
+  assertTransition(invoice?.status, ACTION.CANCEL);
   return getAdapter().cancelInvoice(invoice);
 }
 
@@ -72,6 +80,7 @@ module.exports = {
   isValidInvoiceId,
   generateInvoiceId,
   DuplicateInvoiceError,
+  InvalidStateTransitionError,
   list,
   get,
   findExactDuplicate,

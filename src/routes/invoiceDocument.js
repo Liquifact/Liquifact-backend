@@ -16,6 +16,7 @@ const crypto = require('crypto');
 const express = require('express');
 const multer = require('multer');
 const store = require('../data/store');
+const { ACTION, canTransition } = require('../domain/invoice-state');
 const { defaultDocumentStore } = require('../data/documentStore');
 
 const { requireRole, assertOwnerOrAdmin } = require('../middleware/auth');
@@ -128,7 +129,8 @@ router.post('/', requireRole('sme', 'admin'), (req, res, next) => {
   const { id } = req.params;
   const invoice = store.get(id);
 
-  if (invoice.status !== 'open') {
+  // Invoice must be open
+  if (!canTransition(invoice.status, ACTION.UPLOAD_DOCUMENT)) {
     return sendProblem(req, res, 'DOCUMENT_EXISTS', {
       detail: `Invoice is '${invoice.status}'; documents can only be uploaded to open invoices.`,
     });

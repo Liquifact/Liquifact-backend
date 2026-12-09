@@ -195,6 +195,36 @@ const ERROR_CATALOG = {
     status: 409,
     description: 'The requested transition is not allowed from the current invoice state.',
   },
+  WEBHOOK_NOT_FOUND: {
+    title: 'Webhook Not Found',
+    status: 404,
+    description: 'No webhook subscription exists with the given identifier.',
+  },
+  INDEXER_BUSY: {
+    title: 'Indexer Busy',
+    status: 409,
+    description: 'An indexer run is already in progress; retry the request later.',
+  },
+  IDEMPOTENCY_KEY_REQUIRED: {
+    title: 'Idempotency Key Required',
+    status: 400,
+    description: 'An Idempotency-Key header is required when IDEMPOTENCY_REQUIRED=true.',
+  },
+  INVALID_IDEMPOTENCY_KEY: {
+    title: 'Invalid Idempotency Key',
+    status: 400,
+    description: 'The Idempotency-Key header must be 8-128 characters using letters, digits, underscore or hyphen.',
+  },
+  IDEMPOTENCY_IN_PROGRESS: {
+    title: 'Idempotency Key In Progress',
+    status: 409,
+    description: 'A request with this Idempotency-Key is still in progress; retry after the delay in Retry-After.',
+  },
+  IDEMPOTENCY_KEY_REUSED: {
+    title: 'Idempotency Key Reused',
+    status: 422,
+    description: 'The Idempotency-Key was already used with a different request payload.',
+  },
 };
 
 class ApiError extends Error {
