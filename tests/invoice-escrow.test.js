@@ -154,3 +154,86 @@ describe('verified invoice escrow linking (#1553)', () => {
     expect(res.body.components.schemas.Invoice.properties).toHaveProperty('escrowContractId');
   });
 });
+
+describe('on-chain escrow verification on settle and cancel (#1799)', () => {
+  const fullEscrow = (overrides = {}) => ({
+    invoice_id: 'INV_0001',
+    admin: 'GADMINXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX',
+    sme_address: 'GBNORTHWINDDEMOADDRESSXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX',
+    amount: '1000000000',
+    funding_target: '1000000000',
+    funded_amount: '1000000000',
+    yield_bps: 650,
+    maturity: 1893456000,
+    status: 1,
+    ...overrides,
+  });
+
+  function fundedLinkedInvoice() {
+    const inv = store.create({ sme: 'SME', debtor: 'Buyer', amount: 100, yieldBps: 650, smeAddress: null });
+    store.fund(inv, '100.0000000', 'GINVESTORXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX');
+    store.linkEscrow(inv, CONTRACT_A);
+    return store.get(inv.id);
+  }
+
+  test('settling a linked invoice whose escrow is still funded returns 409 ESCROW_STATE_MISMATCH', async () => {
+    const inv = fundedLinkedInvoice();
+    read.mockResolvedValue({ native: fullEscrow({ invoice_id: inv.id, status: 1 }) });
+    const res = await request(app).post(`/api/invoices/${inv.id}/settle`).set(authHeader('admin')).send({});
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe('ESCROW_STATE_MISMATCH');
+    expect(res.body.onChainStatus).toBe('funded');
+    expect(store.get(inv.id).status).toBe('funded');
+  });
+
+  test('settling a linked invoice succeeds after on-chain settlement', async () => {
+    const inv = fundedLinkedInvoice();
+    read.mockResolvedValue({ native: fullEscrow({ invoice_id: inv.id, status: 2 }) });
+    const res = await request(app).post(`/api/invoices/${inv.id}/settle`).set(authHeader('admin')).send({});
+    expect(res.status).toBe(200);
+    expect(res.body.data.status).toBe('settled');
+  });
+
+  test('admin force override with reason succeeds on mismatch', async () => {
+    const inv = fundedLinkedInvoice();
+    read.mockResolvedValue({ native: fullEscrow({ invoice_id: inv.id, status: 1 }) });
+    const res = await request(app)
+      .post(`/api/invoices/${inv.id}/settle`)
+      .set(authHeader('admin'))
+      .send({ force: true, reason: 'Manual treasury reconciliation confirmed' });
+    expect(res.status).toBe(200);
+    expect(res.body.data.status).toBe('settled');
+  });
+
+  test('cancelling a linked invoice succeeds when escrow is open with zero funded amount and rejects when funded', async () => {
+    const inv = fundedLinkedInvoice();
+    read.mockResolvedValueOnce({ native: fullEscrow({ invoice_id: inv.id, status: 1, funded_amount: '50000000' }) });
+    const blocked = await request(app).post(`/api/invoices/${inv.id}/cancel`).set(authHeader('admin')).send({});
+    expect(blocked.status).toBe(409);
+    expect(blocked.body.code).toBe('ESCROW_STATE_MISMATCH');
+
+    read.mockResolvedValueOnce({ native: fullEscrow({ invoice_id: inv.id, status: 0, funded_amount: '0' }) });
+    const allowed = await request(app).post(`/api/invoices/${inv.id}/cancel`).set(authHeader('admin')).send({});
+    expect(allowed.status).toBe(200);
+    expect(allowed.body.data.status).toBe('cancelled');
+  });
+
+  test('unlinked invoice keeps existing settle behavior without RPC read', async () => {
+    const inv = store.create({ sme: 'SME', debtor: 'Buyer', amount: 100, yieldBps: 650, smeAddress: null });
+    store.fund(inv, '100.0000000', 'GINVESTORXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX');
+    read.mockClear();
+    const res = await request(app).post(`/api/invoices/${inv.id}/settle`).set(authHeader('admin')).send({});
+    expect(res.status).toBe(200);
+    expect(res.body.data.status).toBe('settled');
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  test('RPC failure returns 503 ESCROW_READ_FAILED', async () => {
+    const inv = fundedLinkedInvoice();
+    read.mockRejectedValueOnce(new Error('Soroban RPC timeout'));
+    const res = await request(app).post(`/api/invoices/${inv.id}/settle`).set(authHeader('admin')).send({});
+    expect(res.status).toBe(503);
+    expect(res.body.code).toBe('ESCROW_READ_FAILED');
+    expect(store.get(inv.id).status).toBe('funded');
+  });
+});

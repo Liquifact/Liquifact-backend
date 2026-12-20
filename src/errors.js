@@ -185,6 +185,11 @@ const ERROR_CATALOG = {
     status: 502,
     description: 'The Soroban RPC read operation failed.',
   },
+  ESCROW_STATE_MISMATCH: {
+    title: 'Escrow State Mismatch',
+    status: 409,
+    description: 'The linked on-chain escrow status does not permit this invoice transition.',
+  },
   FUNDING_EXCEEDS_CAPACITY: {
     title: 'Funding Exceeds Capacity',
     status: 422,

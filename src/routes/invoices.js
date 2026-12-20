@@ -12,6 +12,7 @@ const { ApiError, badRequest, notFound, conflict, unprocessable, sendProblem } =
 const { parseInvoiceQuery, queryInvoices, InvoiceQueryError } = require('../services/invoice-query');
 const { requireAdminToken } = require('../middleware/require-admin-token');
 const escrowReader = require('./escrow');
+const { decodeEscrow } = require('../stellar/escrow-decoder');
 const { CreateInvoiceBody, FundInvoiceBodyShape, InvoiceIdParam } = require('../schemas');
 const { validate } = require('../middleware/validate');
 const emitter = require('../webhooks/emitter');
@@ -453,18 +454,77 @@ router.get('/:id/contributions', idParam(), (req, res) => {
 function transitionAudit(req, res, action) {
   const record = (details) => req.audit({ action, resourceType: 'invoice', resourceId: req.params.id, ...details });
   return {
-    reject(statusCode, error, before = null) {
-      record({ outcome: 'rejected', statusCode, before, metadata: { error } });
-      return sendProblem(req, res, statusCode === 404 ? 'INVOICE_NOT_FOUND' : 'INVALID_STATE_TRANSITION', { detail: error });
+    reject(statusCode, error, before = null, code = null, extra = undefined, metadata = undefined) {
+      const resolvedCode = code || (statusCode === 404 ? 'INVOICE_NOT_FOUND' : 'INVALID_STATE_TRANSITION');
+      record({ outcome: 'rejected', statusCode, before, metadata: { error, ...(metadata || {}) } });
+      return sendProblem(req, res, resolvedCode, { status: statusCode, detail: error, extra });
     },
-    success(before, updated) {
-      record({ outcome: 'success', statusCode: 200, before, after: { fundedAmount: updated.fundedAmount, status: updated.status } });
+    success(before, updated, metadata = undefined) {
+      const entry = { outcome: 'success', statusCode: 200, before, after: { fundedAmount: updated.fundedAmount, status: updated.status } };
+      if (metadata !== undefined) {
+        entry.metadata = metadata;
+      }
+      record(entry);
       return res.json({ data: present(updated) });
     },
   };
 }
 
-router.post('/:id/settle', mutatingLimiter, requireRole('admin'), idParam('invoice.settle'), (req, res) => {
+/**
+ * Checks linked on-chain escrow status before allowing settle/cancel transitions.
+ * Unlinked invoices pass immediately. Admins may override mismatches with
+ * `{ force: true, reason: "..." }`, which is recorded in the audit log.
+ */
+async function verifyEscrowForTransition(req, res, invoice, action, audit, before) {
+  if (!invoice.escrowContractId) {
+    return { ok: true, metadata: undefined };
+  }
+  let escrow;
+  try {
+    const raw = await readEscrow(invoice.escrowContractId);
+    escrow = decodeEscrow(raw);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Unable to read linked escrow on chain';
+    audit.reject(503, `Failed to read linked escrow state: ${msg}`, before, 'ESCROW_READ_FAILED');
+    return { ok: false };
+  }
+
+  const fundedStroops = BigInt(escrow.fundedAmount || '0');
+  const permitted = action === ACTION.SETTLE
+    ? escrow.status === 'settled'
+    : (escrow.status === 'cancelled' || (escrow.status === 'open' && fundedStroops === 0n));
+
+  if (permitted) {
+    return { ok: true, metadata: { onChainStatus: escrow.status } };
+  }
+
+  const body = req.body || {};
+  const isAdmin = req.principal?.role === 'admin';
+  const reason = typeof body.reason === 'string' ? body.reason.trim() : '';
+  if (isAdmin && body.force === true && reason.length > 0) {
+    return {
+      ok: true,
+      metadata: {
+        forced: true,
+        forceReason: reason,
+        onChainStatus: escrow.status,
+      },
+    };
+  }
+
+  const expected = action === ACTION.SETTLE ? 'settled' : 'cancelled (or open with zero funded amount)';
+  audit.reject(
+    409,
+    `Linked escrow is ${escrow.status}; expected ${expected}`,
+    before,
+    'ESCROW_STATE_MISMATCH',
+    { onChainStatus: escrow.status },
+    { onChainStatus: escrow.status },
+  );
+  return { ok: false };
+}
+
+router.post('/:id/settle', mutatingLimiter, requireRole('admin'), idParam('invoice.settle'), async (req, res) => {
   const audit = transitionAudit(req, res, 'invoice.settle');
   const invoice = store.get(req.params.id);
   if (!invoice) {
@@ -478,12 +538,16 @@ router.post('/:id/settle', mutatingLimiter, requireRole('admin'), idParam('invoi
   if (!canTransition(invoice.status, ACTION.SETTLE)) {
     return audit.reject(409, `Invoice is ${invoice.status}; only funded invoices can be settled`, before);
   }
+  const escrowCheck = await verifyEscrowForTransition(req, res, invoice, ACTION.SETTLE, audit, before);
+  if (!escrowCheck.ok) {
+    return undefined;
+  }
   const updated = store.settle(invoice);
   emitter.emit('invoice.settled', present(updated));
-  return audit.success(before, updated);
+  return audit.success(before, updated, escrowCheck.metadata);
 });
 
-router.post('/:id/cancel', mutatingLimiter, requireRole('sme', 'admin'), idParam('invoice.cancel'), (req, res) => {
+router.post('/:id/cancel', mutatingLimiter, requireRole('sme', 'admin'), idParam('invoice.cancel'), async (req, res) => {
   const audit = transitionAudit(req, res, 'invoice.cancel');
   const invoice = store.get(req.params.id);
   if (!invoice) {
@@ -501,9 +565,13 @@ router.post('/:id/cancel', mutatingLimiter, requireRole('sme', 'admin'), idParam
   if (!canTransition(invoice.status, ACTION.CANCEL)) {
     return audit.reject(409, `Invoice is ${invoice.status}; only open or funded invoices can be cancelled`, before);
   }
+  const escrowCheck = await verifyEscrowForTransition(req, res, invoice, ACTION.CANCEL, audit, before);
+  if (!escrowCheck.ok) {
+    return undefined;
+  }
   const updated = store.cancel(invoice);
   emitter.emit('invoice.cancelled', present(updated));
-  return audit.success(before, updated);
+  return audit.success(before, updated, escrowCheck.metadata);
 });
 
 /**
