@@ -476,6 +476,18 @@ function loadConfig(env = process.env) {
   const webhookFailureThreshold = envInt(env.WEBHOOK_FAILURE_THRESHOLD, 10, 1);
   const webhookCooldownMs = envInt(env.WEBHOOK_COOLDOWN_MS, 300000, 0);
 
+  // Allowlist check mode for off-chain funding of escrow-linked invoices (on | off, default on).
+  let allowlistCheck = 'on';
+  if (env.ALLOWLIST_CHECK !== undefined && env.ALLOWLIST_CHECK.trim() !== '') {
+    const normalizedAllowlist = env.ALLOWLIST_CHECK.trim().toLowerCase();
+    if (normalizedAllowlist !== 'on' && normalizedAllowlist !== 'off') {
+      errors.push(`ALLOWLIST_CHECK must be "on" or "off" (got "${env.ALLOWLIST_CHECK}")`);
+    } else {
+      allowlistCheck = normalizedAllowlist;
+    }
+  }
+  const allowlistCacheTtlMs = envInt(env.ALLOWLIST_CACHE_TTL_MS, 15000, 0);
+
   // Express trust proxy setting (default: 1 hop on Vercel, false otherwise).
   const trustProxy = parseTrustProxy(env.TRUST_PROXY, env, errors);
 
@@ -519,6 +531,8 @@ function loadConfig(env = process.env) {
     // Optimistic concurrency: when true, fund/settle/cancel/escrow-link
     // mutations must send an If-Match header (428 Precondition Required otherwise).
     requireIfMatch: envBool(env.REQUIRE_IF_MATCH, false),
+    allowlistCheck,
+    allowlistCacheTtlMs,
     trustProxy,
     // Readiness probe: per-check timeout, maximum accepted ledger age and how
     // long a probe result may be reused before the RPC is called again.

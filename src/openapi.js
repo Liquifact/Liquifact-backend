@@ -932,6 +932,7 @@ function createSpec(baseUrl) {
             { name: 'id', in: 'path', required: true, schema: { type: 'string' } },
             { name: 'amount', in: 'query', required: true, description: 'Positive decimal contribution, with at most 7 fractional digits', schema: { type: 'string', pattern: '^(?:0|[1-9]\\d*)(?:\\.\\d{1,7})?$' } },
             { name: 'asOf', in: 'query', required: false, description: 'Valuation date in UTC; defaults to today UTC', schema: { type: 'string', format: 'date' } },
+            { name: 'investor', in: 'query', required: false, description: 'Optional Stellar investor G-address to check allowlist eligibility against a linked escrow', schema: { type: 'string' } },
           ],
           responses: {
             200: { description: 'Investment quote; monetary values are decimal strings', ...json({
@@ -946,6 +947,17 @@ function createSpec(baseUrl) {
                 protocolFeeBps: { type: 'integer', minimum: 0 }, daysToMaturity: { type: 'integer', minimum: 1 },
                 simpleAnnualisedBps: { type: 'integer', minimum: 0 }, effectiveAnnualisedBps: { type: 'integer', minimum: 0 },
                 maturity: { type: 'string', format: 'date' }, asOf: { type: 'string', format: 'date' },
+                eligibility: {
+                  type: 'object',
+                  description: 'Present when the investor query parameter is supplied',
+                  properties: {
+                    checked: { type: 'boolean' },
+                    active: { type: 'boolean' },
+                    allowlisted: { type: 'boolean', nullable: true },
+                    eligible: { type: 'boolean', nullable: true },
+                    reason: { type: 'string', enum: ['ALLOWLIST_UNAVAILABLE'] },
+                  },
+                },
               },
             }) },
             400: { description: 'Invalid amount or asOf', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
@@ -972,6 +984,10 @@ function createSpec(baseUrl) {
                 'unknown body key or invalid id (VALIDATION_FAILED), or IDEMPOTENCY_KEY_REQUIRED / INVALID_IDEMPOTENCY_KEY',
               ...json(FundingError),
             },
+            403: {
+              description: 'Investor is not allowlisted on the linked escrow contract (INVESTOR_NOT_ALLOWLISTED)',
+              ...problemJson({ $ref: '#/components/schemas/Problem' }),
+            },
             404: { description: 'Not found', ...json(ErrorBody) },
             409: {
               description: 'Invoice not open, or IDEMPOTENCY_IN_PROGRESS (retry after Retry-After)',
@@ -982,6 +998,10 @@ function createSpec(baseUrl) {
             422: {
               description: 'Contribution exceeds remaining capacity, self-funding not allowed, or IDEMPOTENCY_KEY_REUSED',
               ...json(FundingError),
+            },
+            503: {
+              description: 'Linked escrow allowlist could not be read from Soroban RPC (ALLOWLIST_UNAVAILABLE)',
+              ...problemJson({ $ref: '#/components/schemas/Problem' }),
             },
           },
         },

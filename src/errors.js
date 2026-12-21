@@ -115,6 +115,16 @@ const ERROR_CATALOG = {
     status: 422,
     description: 'The SME cannot fund their own invoice.',
   },
+  INVESTOR_NOT_ALLOWLISTED: {
+    title: 'Investor Not Allowlisted',
+    status: 403,
+    description: 'The investor address is not allowlisted on the linked escrow contract.',
+  },
+  ALLOWLIST_UNAVAILABLE: {
+    title: 'Allowlist Check Unavailable',
+    status: 503,
+    description: 'Unable to verify investor allowlist status against the linked escrow contract.',
+  },
   INVALID_AMOUNT: {
     title: 'Invalid Amount',
     status: 400,

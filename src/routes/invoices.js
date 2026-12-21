@@ -2,7 +2,7 @@
 
 const express = require('express');
 const config = require('../config');
-const { StrKey } = require('@stellar/stellar-sdk');
+const { Address, StrKey } = require('@stellar/stellar-sdk');
 const store = require('../data/store');
 const { auditContext } = require('../audit/middleware');
 const contributions = require('../data/contributions');
@@ -12,6 +12,7 @@ const { ApiError, badRequest, notFound, conflict, unprocessable, sendProblem } =
 const { parseInvoiceQuery, queryInvoices, InvoiceQueryError } = require('../services/invoice-query');
 const { requireAdminToken } = require('../middleware/require-admin-token');
 const escrowReader = require('./escrow');
+const contractReader = require('../stellar/contract-reader');
 const { CreateInvoiceBody, FundInvoiceBodyShape, InvoiceIdParam } = require('../schemas');
 const { validate } = require('../middleware/validate');
 const emitter = require('../webhooks/emitter');
@@ -155,7 +156,60 @@ router.get('/:id', idParam(), (req, res) => {
   return res.json({ data: present(invoice) });
 });
 
-router.get('/:id/quote', idParam(), (req, res) => {
+const ALLOWLIST_CACHE_LIMIT = 1000;
+const allowlistCache = new Map();
+
+/**
+ * Returns whether on-chain allowlist enforcement is active.
+ * Respects runtime `ALLOWLIST_CHECK` override as well as startup `config.allowlistCheck`.
+ *
+ * @returns {boolean}
+ */
+function isAllowlistCheckEnabled() {
+  const raw = process.env.ALLOWLIST_CHECK;
+  if (raw !== undefined && raw.trim() !== '') {
+    return raw.trim().toLowerCase() !== 'off';
+  }
+  return config.allowlistCheck !== 'off';
+}
+
+/**
+ * Checks whether an investor is eligible to fund an escrow contract, with a
+ * short-TTL per-(contract, investor) cache. Throws on RPC failure (never cached).
+ *
+ * @param {string} contractId Stellar escrow contract ID
+ * @param {string} investor Stellar investor public key
+ * @returns {Promise<{ active: boolean, allowlisted: boolean, eligible: boolean, cached: boolean }>}
+ */
+async function checkAllowlist(contractId, investor) {
+  const ttlMs = config.allowlistCacheTtlMs ?? 15000;
+  const cacheKey = `${contractId}:${investor}`;
+  const now = Date.now();
+  if (ttlMs > 0) {
+    const cached = allowlistCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      return { ...cached.value, cached: true };
+    }
+    allowlistCache.delete(cacheKey);
+  }
+  const active = Boolean(await contractReader.simulateRead('is_allowlist_active', [], { contractId, timeoutMs: 5000 }));
+  let allowlisted = false;
+  if (active) {
+    const addressScVal = new Address(investor).toScVal();
+    allowlisted = Boolean(await contractReader.simulateRead('is_investor_allowlisted', [addressScVal], { contractId, timeoutMs: 5000 }));
+  }
+  const value = { active, allowlisted, eligible: !active || allowlisted };
+  if (ttlMs > 0) {
+    allowlistCache.delete(cacheKey);
+    allowlistCache.set(cacheKey, { value, expiresAt: Date.now() + ttlMs });
+    while (allowlistCache.size > ALLOWLIST_CACHE_LIMIT) {
+      allowlistCache.delete(allowlistCache.keys().next().value);
+    }
+  }
+  return { ...value, cached: false };
+}
+
+router.get('/:id/quote', idParam(), async (req, res) => {
   const invoice = store.get(req.params.id);
   if (!invoice) {
     throw notFound('INVOICE_NOT_FOUND');
@@ -163,9 +217,12 @@ router.get('/:id/quote', idParam(), (req, res) => {
   if (!canTransition(invoice.status, ACTION.FUND)) {
     throw conflict('INVOICE_NOT_OPEN');
   }
-  const { amount, asOf } = req.query;
+  const { amount, asOf, investor } = req.query;
   if (typeof amount !== 'string' || !/^(?:0|[1-9]\d*)(?:\.\d{1,7})?$/.test(amount)) {
     throw badRequest('INVALID_AMOUNT');
+  }
+  if (investor !== undefined && (typeof investor !== 'string' || !StrKey.isValidEd25519PublicKey(investor))) {
+    throw badRequest('INVALID_INVESTOR_ADDRESS');
   }
   const parsedAsOf = typeof asOf === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(asOf)
     ? new Date(`${asOf}T00:00:00.000Z`)
@@ -194,7 +251,7 @@ router.get('/:id/quote', idParam(), (req, res) => {
   }
   const coupon = couponMinor(principalMinor, invoice.yieldBps);
   const { simpleAnnualisedBps, effectiveAnnualisedBps } = annualisedBps(invoice.yieldBps, daysToMaturity);
-  return res.json({
+  const response = {
     invoiceId: invoice.id,
     currency: invoice.currency,
     principal: fromMinor(principalMinor),
@@ -207,7 +264,34 @@ router.get('/:id/quote', idParam(), (req, res) => {
     effectiveAnnualisedBps,
     maturity: invoice.dueDate,
     asOf: quoteAsOf,
-  });
+  };
+  if (investor !== undefined) {
+    if (invoice.escrowContractId && isAllowlistCheckEnabled()) {
+      try {
+        const result = await checkAllowlist(invoice.escrowContractId, investor);
+        response.eligibility = {
+          checked: true,
+          active: result.active,
+          allowlisted: result.allowlisted,
+          eligible: result.eligible,
+        };
+      } catch {
+        response.eligibility = {
+          checked: false,
+          eligible: null,
+          reason: 'ALLOWLIST_UNAVAILABLE',
+        };
+      }
+    } else {
+      response.eligibility = {
+        checked: false,
+        active: false,
+        allowlisted: null,
+        eligible: true,
+      };
+    }
+  }
+  return res.json(response);
 });
 
 /**
@@ -293,7 +377,7 @@ router.post('/', mutatingLimiter, requireRole('sme', 'admin'), idempotency, vali
   return res.status(201).json({ data: present(invoice) });
 });
 
-router.post('/:id/fund', mutatingLimiter, requireRole('investor', 'admin'), idempotency, validate({ params: InvoiceIdParam, body: FundInvoiceBodyShape, audit: 'invoice.fund' }), (req, res) => {
+router.post('/:id/fund', mutatingLimiter, requireRole('investor', 'admin'), idempotency, validate({ params: InvoiceIdParam, body: FundInvoiceBodyShape, audit: 'invoice.fund' }), async (req, res) => {
   const record = (details) =>
     req.audit({ action: 'invoice.fund', resourceType: 'invoice', resourceId: req.params.id, ...details });
   const reject = (statusCode, error, details, extra = {}) => {
@@ -368,6 +452,32 @@ router.post('/:id/fund', mutatingLimiter, requireRole('investor', 'admin'), idem
     }
     acceptedMinor = remainingMinor;
   }
+
+  let allowlistMeta;
+  if (invoice.escrowContractId && isAllowlistCheckEnabled()) {
+    let allowlist;
+    try {
+      allowlist = await checkAllowlist(invoice.escrowContractId, investor);
+    } catch (err) {
+      return reject(503, 'ALLOWLIST_UNAVAILABLE', {
+        before,
+        metadata: { ...requested, investor, contractId: invoice.escrowContractId, reason: err.message },
+      });
+    }
+    if (!allowlist.eligible) {
+      return reject(403, 'INVESTOR_NOT_ALLOWLISTED', {
+        before,
+        metadata: { ...requested, investor, contractId: invoice.escrowContractId, allowlistActive: allowlist.active },
+      });
+    }
+    allowlistMeta = {
+      allowlistChecked: true,
+      allowlistActive: allowlist.active,
+      allowlistEligible: true,
+      allowlistCached: allowlist.cached,
+    };
+  }
+
   const partial = acceptedMinor !== amountMinor;
   const accepted = formatAmount(acceptedMinor);
   const rejected = formatAmount(amountMinor - acceptedMinor);
@@ -383,7 +493,10 @@ router.post('/:id/fund', mutatingLimiter, requireRole('investor', 'admin'), idem
     statusCode: 200,
     before,
     after: { fundedAmount: updated.fundedAmount, status: updated.status },
-    metadata: partial ? { ...requested, accepted, rejected } : requested,
+    metadata: {
+      ...(partial ? { ...requested, accepted, rejected } : requested),
+      ...(allowlistMeta || {}),
+    },
   });
   if (partial) {
     return res.json({ data: present(updated), accepted, rejected });
@@ -670,3 +783,4 @@ router.get('/:id/escrow', idParam(), async (req, res) => {
 module.exports = router;
 module.exports.exactStroops = exactStroops;
 module.exports.validateInvoice = validateInvoice;
+module.exports.clearAllowlistCache = () => allowlistCache.clear();
