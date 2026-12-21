@@ -1,5 +1,7 @@
 # Invoice Lifecycle State Machine API
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 ## Overview
 
 The Invoice Lifecycle API implements a tenant-scoped state machine for managing invoice transitions through the LiquiFact platform. The state machine enforces strict transition rules and maintains a complete, append-only audit trail of every state change.

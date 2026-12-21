@@ -8,6 +8,10 @@
 - **API docs (Swagger UI):** https://liquifact-backend.vercel.app/docs
 - **Contract (testnet):** [`CDQCKR2YU6IVQ4GYPBMXBPZ4FGFQB5H25AI7ZSETHS2CZ5ZRCWQDSO6P`](https://stellar.expert/explorer/testnet/contract/CDQCKR2YU6IVQ4GYPBMXBPZ4FGFQB5H25AI7ZSETHS2CZ5ZRCWQDSO6P)
 
+## Documentation
+
+See the [documentation index](docs/README.md) for all backend guides grouped by area (API, invoices, escrow/indexer, webhooks, audit, configuration, operations, metrics, and data). Pages whose described modules or endpoints are not yet in `src/` are marked `Status: planned`.
+
 LiquiFact is an invoice liquidity network on Stellar: SMEs submit invoices,
 investors fund them, and a Soroban escrow contract holds funds until the debtor
 settles. This repository is the HTTP API: a small Express app that runs as a

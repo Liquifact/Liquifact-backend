@@ -1,5 +1,7 @@
 # Persistence (Job Queue)
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 This document covers the durable persistence contract for the background job queue: `createJobPersistence()` in `src/workers/jobPersistence.js`, and how `JobQueue` (`src/workers/jobQueue.js`) calls into it.
 
 There is no HTTP-facing `persistence` route in this codebase — persistence is an internal module contract used by the in-process job queue to survive restarts/crashes. This document describes that contract in full: function signatures, params, return/failure shapes, and exactly when each function is invoked.

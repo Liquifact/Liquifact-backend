@@ -1,5 +1,7 @@
 # Escrow-Read API Contract
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 > **Scope:** `Liquifact/Liquifact-backend`  
 > **Last updated:** 2026-07-27  
 > **Cross-reference:** `src/services/escrowRead.js` · `src/routes/v1/index.js` · `src/app.js` · `src/services/escrowDerived.js`  

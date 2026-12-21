@@ -1,5 +1,7 @@
 # Metrics Mutation Audit Log (issue #872)
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 ## Overview
 
 Prometheus metrics in `src/metrics.js` are mutated constantly via `.inc`,

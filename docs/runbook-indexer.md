@@ -1,5 +1,7 @@
 # Escrow Indexer Subsystem Operations Runbook
 
+> **Status: planned** — the service/table names in this runbook are planned; the current indexer code lives in `src/indexer/escrow-indexer.js` and is triggered at `/api/internal/indexer/run`.
+
 Operator runbook for the LiquiFact backend escrow indexer subsystem: the background process responsible for indexing on-chain escrow events from Soroban and syncing them into the relational persistence layer.
 
 > **Scope note.** This runbook covers the indexer pipeline implemented in [src/services/indexerService.js](../src/services/indexerService.js) and [src/services/escrowIndexer.js](../src/services/escrowIndexer.js). It applies to all background indexing cycles, RPC synchronization, and state reconciliation operations.

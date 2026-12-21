@@ -1,5 +1,7 @@
 # Post-upload MIME and size validation
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 After a client completes a presigned S3 upload, the API re-validates:
 
 1. Declared `Content-Type` matches the allowlist for invoice attachments

@@ -1,5 +1,7 @@
 # Invoice funding reconciliation
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 `runInvoiceFundingReconciliation` is a read-only job for finding drift inside invoice funding projections. It complements the existing escrow reconciliation job: escrow reconciliation compares a projection with the chain, while this job checks that the invoice total, funding rows, aggregate funded amount, currency, and lifecycle status agree with each other.
 
 ## Invariants

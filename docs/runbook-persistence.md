@@ -1,5 +1,7 @@
 # Persistence Subsystem Operations Runbook
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 Operator runbook for the LiquiFact backend **persistence subsystem**: the
 durable background-job persistence layer that lets the in-process job queue
 survive restarts and crashes. It covers configuration, common failure modes,
