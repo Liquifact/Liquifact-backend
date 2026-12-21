@@ -221,12 +221,13 @@ const ErrorBody = {
   type: 'object',
   properties: { error: { type: 'string' }, detail: { type: 'string' }, details: { type: 'array', items: { type: 'string' } } },
 };
-const DuplicateError = {
+const DuplicateProblem = {
   type: 'object',
-  required: ['code', 'existingId'],
+  required: ['type', 'title', 'status', 'code', 'instance', 'requestId', 'existingId'],
   properties: {
-    code: { type: 'string', enum: ['DUPLICATE_INVOICE', 'POSSIBLE_DUPLICATE'] },
-    existingId: { type: 'string', pattern: '^[A-Za-z0-9_]{1,32}$' },
+    ...Problem.properties,
+    code: { type: 'string', enum: ['DUPLICATE_INVOICE', 'POSSIBLE_DUPLICATE', 'IDEMPOTENCY_IN_PROGRESS'] },
+    existingId: { type: 'string', pattern: '^[A-Za-z0-9_]{1,32}$', description: 'ID of the invoice that collided' },
   },
 };
 
@@ -896,15 +897,15 @@ function createSpec(baseUrl) {
           responses: {
             201: { description: 'Created', headers: IdempotencyHeaders, ...json({ type: 'object', properties: { data: Invoice } }) },
             400: {
-              description: 'Validation failed (VALIDATION_FAILED, unknown keys rejected), or IDEMPOTENCY_KEY_REQUIRED / INVALID_IDEMPOTENCY_KEY',
-              ...IdempotencyProblem,
+              description: 'Validation failed (VALIDATION_FAILED, unknown keys rejected), SME_ID_REQUIRED (REQUIRE_SME_VERIFICATION=true without smeId), or IDEMPOTENCY_KEY_REQUIRED / INVALID_IDEMPOTENCY_KEY',
+              ...problemJson(authProblem(['VALIDATION_FAILED', 'SME_ID_REQUIRED', 'IDEMPOTENCY_KEY_REQUIRED', 'INVALID_IDEMPOTENCY_KEY'])),
             },
-            403: { description: 'SME_NOT_VERIFIED (REQUIRE_SME_VERIFICATION=true and the SME is not verified)', ...json(ref('ErrorResponse')) },
-            404: { description: 'SME_NOT_FOUND (unknown smeId)', ...json(ref('ErrorResponse')) },
+            403: { description: 'SME_NOT_VERIFIED (REQUIRE_SME_VERIFICATION=true and the SME is not verified)', ...problemJson(authProblem(['SME_NOT_VERIFIED'])) },
+            404: { description: 'SME_NOT_FOUND (unknown smeId)', ...problemJson(authProblem(['SME_NOT_FOUND'])) },
             409: {
-              description: 'Duplicate invoice or possible duplicate receivable, or IDEMPOTENCY_IN_PROGRESS (retry after Retry-After)',
+              description: 'Duplicate invoice (DUPLICATE_INVOICE) or possible duplicate receivable (POSSIBLE_DUPLICATE) with existingId, or IDEMPOTENCY_IN_PROGRESS (retry after Retry-After)',
               headers: { 'Retry-After': { description: 'Seconds to wait before retrying', schema: { type: 'string' } } },
-              ...json(DuplicateError),
+              ...problemJson(DuplicateProblem),
             },
             415: { description: 'Content-Type must be application/json (UNSUPPORTED_MEDIA_TYPE)', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
             422: IdempotencyErrors[422],
@@ -1174,19 +1175,20 @@ function createSpec(baseUrl) {
           },
           responses: {
             201: {
-              description: 'Document accepted; returns metadata including SHA-256 digest',
+              description: 'Document accepted; returns metadata including SHA-256 digest. When another invoice document was evicted, `warning` and `evictedInvoiceId` are included.',
               ...json({
                 type: 'object',
                 properties: {
                   data: DocumentMeta,
+                  warning: { type: 'string', enum: ['DOCUMENT_EVICTED'], description: 'Present when another invoice document was evicted to make room for this upload' },
+                  evictedInvoiceId: { type: 'string', description: 'ID of the invoice whose document metadata was cleared' },
                 },
               }),
             },
             400: { description: 'NO_FILE (missing file field) or UPLOAD_ERROR (extra file field)', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
             403: { description: 'NOT_INVOICE_OWNER', ...problemJson({ $ref: '#/components/schemas/NotInvoiceOwnerProblem' }) },
             404: { description: 'INVOICE_NOT_FOUND', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
-            409: { description: 'DOCUMENT_EXISTS (invoice not open)', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
-            410: { description: 'DOCUMENT_EVICTED (LRU eviction)', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
+            409: { description: 'CONFLICT (invoice not open)', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
             413: { description: 'FILE_TOO_LARGE (exceeds the 5 MiB limit)', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
             415: { description: 'UNSUPPORTED_MEDIA_TYPE (not a valid PDF)', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
             422: { description: 'UNSAFE_PDF (contains /JavaScript or /Launch)', ...problemJson({ $ref: '#/components/schemas/Problem' }) },

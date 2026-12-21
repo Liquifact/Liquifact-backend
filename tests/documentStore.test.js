@@ -29,7 +29,7 @@ describe('DocumentStore', () => {
 
       // Add a fourth entry, should evict inv-1 (least recently used)
       const evicted = store.save('inv-4', createMeta('4'), createBuffer('4'));
-      expect(evicted).toBe(true);
+      expect(evicted).toBe('inv-1');
       expect(store.size()).toBe(3);
       expect(store.has('inv-1')).toBe(false);
       expect(store.has('inv-2')).toBe(true);
@@ -46,7 +46,8 @@ describe('DocumentStore', () => {
       expect(smallStore.size()).toBe(2);
 
       // Add third entry, should evict inv-1
-      smallStore.save('inv-3', createMeta('3'), createBuffer('3'));
+      const evicted = smallStore.save('inv-3', createMeta('3'), createBuffer('3'));
+      expect(evicted).toBe('inv-1');
       expect(smallStore.size()).toBe(2);
       expect(smallStore.has('inv-1')).toBe(false);
       expect(smallStore.has('inv-2')).toBe(true);
@@ -134,7 +135,7 @@ describe('DocumentStore', () => {
 
       // Update existing entry - should not evict
       const evicted = store.save('inv-2', createMeta('2-updated'), createBuffer('2-updated'));
-      expect(evicted).toBe(false);
+      expect(evicted).toBeNull();
       expect(store.size()).toBe(3);
 
       // All entries should still exist
@@ -201,8 +202,27 @@ describe('DocumentStore', () => {
 
       // Should be able to add new entries without eviction
       const evicted = store.save('inv-4', createMeta('4'), createBuffer('4'));
-      expect(evicted).toBe(false);
+      expect(evicted).toBeNull();
       expect(store.size()).toBe(1);
+    });
+  });
+
+  describe('eviction reporting', () => {
+    test('filling the store to exactly maxDocs reports no eviction', () => {
+      expect(store.save('inv-1', createMeta('1'), createBuffer('1'))).toBeNull();
+      expect(store.save('inv-2', createMeta('2'), createBuffer('2'))).toBeNull();
+      expect(store.save('inv-3', createMeta('3'), createBuffer('3'))).toBeNull();
+      expect(store.size()).toBe(3);
+    });
+
+    test('the (maxDocs+1)th upload returns the evicted invoice id', () => {
+      store.save('inv-1', createMeta('1'), createBuffer('1'));
+      store.save('inv-2', createMeta('2'), createBuffer('2'));
+      store.save('inv-3', createMeta('3'), createBuffer('3'));
+
+      expect(store.save('inv-4', createMeta('4'), createBuffer('4'))).toBe('inv-1');
+      expect(store.has('inv-1')).toBe(false);
+      expect(store.size()).toBe(3);
     });
   });
 

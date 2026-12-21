@@ -114,7 +114,9 @@ function uploadSingle(req, res, next) {
  * POST /api/invoices/:id/document
  * Upload a PDF document for an invoice.
  * Allows re-uploads (replaces existing document for the same invoice).
- * Returns 410 DOCUMENT_EVICTED when an LRU eviction occurs.
+ * Always returns 201 on success; when another invoice's document is evicted,
+ * that invoice's `document` metadata is cleared and the response carries
+ * `warning: DOCUMENT_EVICTED` plus `evictedInvoiceId`.
  */
 router.post('/', requireRole('sme', 'admin'), (req, res, next) => {
   const { id } = req.params;
@@ -171,7 +173,15 @@ router.post('/', requireRole('sme', 'admin'), (req, res, next) => {
   invoice.document = meta;
 
   if (evicted) {
-    return sendProblem(req, res, 'DOCUMENT_EVICTED', { extra: { error: 'DOCUMENT_EVICTED' } });
+    const evictedInvoice = store.get(evicted);
+    if (evictedInvoice) {
+      delete evictedInvoice.document;
+    }
+    return res.status(201).json({
+      data: meta,
+      warning: 'DOCUMENT_EVICTED',
+      evictedInvoiceId: evicted,
+    });
   }
 
   return res.status(201).json({ data: meta });
