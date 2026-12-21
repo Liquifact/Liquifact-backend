@@ -244,6 +244,21 @@ const DocumentMeta = {
 const StroopString = { type: 'string', pattern: '^\\d+$', example: '1000000000' };
 
 /** Amount converted to whole units with a fixed 7 decimal places. */
+const Refund = {
+  type: 'object',
+  required: ['id', 'invoiceId', 'investor', 'amount', 'status', 'source', 'createdAt', 'completedAt'],
+  properties: {
+    id: { type: 'string', example: 'RFD_0001' },
+    invoiceId: { type: 'string', example: 'INV_0002' },
+    investor: { type: 'string', description: 'Stellar address owed the refund' },
+    amount: { type: 'string', pattern: '^\\d+(\\.\\d{1,7})?$', example: '18000', description: 'Total principal owed back, as a decimal string in the invoice currency' },
+    status: { type: 'string', enum: ['pending', 'completed'] },
+    source: { type: 'string', enum: ['api', 'chain'], description: 'Whether the API or an on-chain event cancelled the invoice' },
+    createdAt: { type: 'string', format: 'date-time' },
+    completedAt: { type: 'string', format: 'date-time', nullable: true },
+  },
+};
+
 const DecimalString = { type: 'string', pattern: '^\\d+\\.\\d{7}$', example: '100.0000000' };
 
 /**
@@ -496,7 +511,7 @@ const WebhookSubscription = {
       type: 'array',
       items: {
         type: 'string',
-        enum: ['invoice.created', 'invoice.funding_received', 'invoice.funded', 'invoice.settled', 'invoice.cancelled', 'invoice.reconciliation_drift'],
+        enum: ['invoice.created', 'invoice.funding_received', 'invoice.funded', 'invoice.settled', 'invoice.cancelled', 'invoice.refund_recorded', 'invoice.reconciliation_drift'],
       },
     },
     status: { type: 'string', enum: ['enabled', 'disabled', 'half-open'] },
@@ -609,6 +624,7 @@ const API_KEY_OPERATIONS = [
   ['/api/invoices/{id}/fund', 'post', ['investor', 'admin']],
   ['/api/invoices/{id}/settle', 'post', ['admin']],
   ['/api/invoices/{id}/cancel', 'post', ['sme', 'admin']],
+  ['/api/invoices/{id}/refunds/{refundId}/complete', 'post', ['admin']],
   ['/api/invoices/{id}/document', 'post', ['sme', 'admin']],
   ['/api/escrow/attestations/verify', 'post', ['sme', 'investor', 'admin']],
   ['/api/smes', 'post', ['sme', 'admin']],
@@ -741,6 +757,7 @@ function createSpec(baseUrl) {
         Escrow,
         LinkError,
         InvestorPosition,
+        Refund,
         DecodedEscrowEvent: {
           type: 'object',
           properties: {
@@ -1043,13 +1060,55 @@ function createSpec(baseUrl) {
         post: {
           tags: ['Invoices'],
           summary: 'Cancel an open or funded invoice',
-          description: 'Every attempt, accepted or rejected, is recorded in the audit log as `invoice.cancel`.',
+          description:
+            'Every attempt, accepted or rejected, is recorded in the audit log as `invoice.cancel`. ' +
+            'Records one pending refund per investor, each audited as `invoice.refund.record` and emitted as `invoice.refund_recorded`.',
           parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
           responses: {
             200: { description: 'Invoice cancelled', ...json({ type: 'object', properties: { data: Invoice } }) },
             403: { description: 'NOT_INVOICE_OWNER', ...problemJson({ $ref: '#/components/schemas/NotInvoiceOwnerProblem' }) },
             404: { description: 'Not found', ...json(ErrorBody) },
             409: { description: 'Invoice not cancellable', ...json(ErrorBody) },
+          },
+        },
+      },
+      '/api/invoices/{id}/refunds': {
+        get: {
+          tags: ['Invoices'],
+          summary: 'List investor refunds of a cancelled invoice',
+          description: 'One refund per investor, recorded when the invoice was cancelled. Empty for invoices that are not cancelled or had no contributions.',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: {
+            200: {
+              description: 'Refunds in the order they were recorded',
+              ...json({
+                type: 'object',
+                required: ['data', 'decimals'],
+                properties: {
+                  data: { type: 'array', items: { $ref: '#/components/schemas/Refund' } },
+                  decimals: { type: 'integer', example: 7 },
+                },
+              }),
+            },
+            400: { description: 'Invalid invoice id', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
+            404: { description: 'Not found', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
+          },
+        },
+      },
+      '/api/invoices/{id}/refunds/{refundId}/complete': {
+        post: {
+          tags: ['Invoices'],
+          summary: 'Mark an investor refund as completed',
+          description: 'Every attempt, accepted or rejected, is recorded in the audit log as `invoice.refund.complete`.',
+          parameters: [
+            { name: 'id', in: 'path', required: true, schema: { type: 'string' } },
+            { name: 'refundId', in: 'path', required: true, schema: { type: 'string' } },
+          ],
+          responses: {
+            200: { description: 'Refund completed', ...json({ type: 'object', properties: { data: { $ref: '#/components/schemas/Refund' } } }) },
+            400: { description: 'Invalid invoice id', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
+            404: { description: 'INVOICE_NOT_FOUND or REFUND_NOT_FOUND', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
+            409: { description: 'REFUND_ALREADY_COMPLETED', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
           },
         },
       },
@@ -1126,12 +1185,18 @@ function createSpec(baseUrl) {
                         dueDate: { type: 'string', format: 'date' },
                         expectedCoupon: { oneOf: [{ type: 'number' }, { type: 'string' }] },
                         expectedPayout: { type: 'number' },
+                        refundStatus: {
+                          type: 'string',
+                          enum: ['refundPending', 'refunded'],
+                          description: 'Present only on cancelled positions',
+                        },
                       },
                     },
                   },
                   nextCursor: { type: 'string', nullable: true, description: 'Invoice ID for the next page, or null when no more positions remain' },
                   totalsByCurrency: {
                     type: 'object',
+                    description: 'Outstanding totals; cancelled positions are excluded',
                     additionalProperties: {
                       type: 'object',
                       properties: {
@@ -1782,7 +1847,7 @@ function createSpec(baseUrl) {
                   type: 'array',
                   items: {
         type: 'string',
-        enum: ['invoice.created', 'invoice.funding_received', 'invoice.funded', 'invoice.settled', 'invoice.cancelled', 'invoice.reconciliation_drift'],
+        enum: ['invoice.created', 'invoice.funding_received', 'invoice.funded', 'invoice.settled', 'invoice.cancelled', 'invoice.refund_recorded', 'invoice.reconciliation_drift'],
       },
                   example: ['invoice.created', 'invoice.funded'],
                 },

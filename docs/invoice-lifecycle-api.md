@@ -158,6 +158,60 @@ Returns the full, tenant-scoped audit trail for an invoice, most recent first.
 }
 ```
 
+## Investor Refunds
+
+Cancelling an `open` or `funded` invoice records what each investor is owed back. Implemented in [`src/routes/invoices.js`](../src/routes/invoices.js) and stored by the invoice storage adapter, so refunds survive restarts when `DATA_FILE` is set. These endpoints use API keys, not the tenant headers described above.
+
+- One refund is created per investor, adding up all of their contributions. The refunds of an invoice sum to its `fundedAmount`. An invoice with no contributions gets no refunds.
+- `source` is `api` when `POST /api/invoices/:id/cancel` cancelled the invoice, or `chain` when a `refunded` or `funding_cancelled` escrow event did. Whichever arrives first records the refunds; later events for the same invoice add nothing.
+- Refunds start as `pending`, whatever the source. Only an admin can move them to `completed`.
+- Each new refund emits an `invoice.refund_recorded` webhook event with the refund in `data.invoice.refund`.
+
+### List refunds
+
+**`GET /api/invoices/:id/refunds`** (public)
+
+```json
+{
+  "data": [
+    {
+      "id": "RFD_0001",
+      "invoiceId": "INV_0002",
+      "investor": "GB46PNGL3W2G66OWSPBQOWWJWMEKO34HBZDAYAIZOKNPAU7PAZW7QHEE",
+      "amount": "18000",
+      "status": "pending",
+      "source": "api",
+      "createdAt": "2026-12-21T10:00:00.000Z",
+      "completedAt": null
+    }
+  ],
+  "decimals": 7
+}
+```
+
+### Complete a refund
+
+**`POST /api/invoices/:id/refunds/:refundId/complete`** (API key with the `admin` role)
+
+Takes no body and returns the updated refund in `data`. This records that the investor has been paid back; it does not move funds.
+
+| Code | Description | HTTP Status |
+|------|-------------|-------------|
+| `INVOICE_NOT_FOUND` | Invoice does not exist | 404 |
+| `REFUND_NOT_FOUND` | The invoice has no refund with this id | 404 |
+| `REFUND_ALREADY_COMPLETED` | The refund was already completed | 409 |
+
+### Portfolio
+
+In `GET /api/investors/:address/portfolio`, positions in cancelled invoices carry `refundStatus`: `refundPending` or `refunded`. They stay in `positions` but are excluded from `totalsByCurrency`.
+
+### Audit actions
+
+| Action | Recorded when |
+|--------|---------------|
+| `invoice.refund.record` | A refund is created (actor is the API key id, or `indexer` for chain events) |
+| `invoice.refund.complete` | A completion is accepted or rejected |
+
 ## PATCH Field Validation
 
 `PATCH /v1/invoices/:id` enforces **strict field-level validation** via the

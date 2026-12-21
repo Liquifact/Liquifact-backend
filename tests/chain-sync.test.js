@@ -212,4 +212,50 @@ describe('chain-sync.applyEvents', () => {
     expect(res.applied).toBe(0);
     expect(Object.keys(res.ignoredReasons).some((k) => k.startsWith('unknownType:'))).toBe(true);
   });
+
+  test.each(['refunded', 'funding_cancelled'])('%s records one chain refund per investor without duplicates', (type) => {
+    const inv = linkInvoice('INV_0002');
+    const events = [];
+    const listener = (payload) => events.push(payload.refund);
+    emitter.on('invoice.refund_recorded', listener);
+    try {
+      chainSync.applyEvents([
+        evt({ id: 'c1', type: 'funded', ledger: 1, data: { investor: 'G1', amount: '500' } }),
+        evt({ id: 'c2', type: 'funded', ledger: 2, data: { investor: 'G1', amount: '250' } }),
+        evt({ id: 'c3', type, ledger: 3 }),
+        evt({ id: 'c4', type: 'refunded', ledger: 4 }),
+        evt({ id: 'c5', type: 'funding_cancelled', ledger: 5 }),
+      ]);
+      // Replay after a restart, when the applied-id set is gone.
+      chainSync.resetAppliedIdsForTests();
+      chainSync.applyEvents([evt({ id: 'c3', type, ledger: 3 })]);
+    } finally {
+      emitter.off('invoice.refund_recorded', listener);
+    }
+
+    const refunds = store.listRefundsByInvoice(inv.id);
+    expect(refunds.map((r) => [r.investor, r.amount, r.status, r.source])).toEqual([
+      [contributions.DEMO_INVESTOR, '18000', 'pending', 'chain'],
+      ['G1', '750', 'pending', 'chain'],
+    ]);
+    expect(refunds.reduce((acc, r) => acc + r.amountMinor, 0n)).toBe(inv.fundedAmountMinor);
+    expect(events.map((r) => r.id)).toEqual(refunds.map((r) => r.id));
+
+    const audited = auditLog.auditLog.entries().filter((e) => e.action === 'invoice.refund.record');
+    expect(audited).toHaveLength(2);
+    expect(audited[0]).toEqual(expect.objectContaining({ actor: 'indexer', resourceId: inv.id }));
+    expect(audited[0].metadata.eventId).toBe('c3');
+  });
+
+  test('a chain refund event after an API cancel keeps the existing refunds', () => {
+    const inv = linkInvoice('INV_0003');
+    store.cancel(inv, { source: 'api' });
+    const before = store.listRefundsByInvoice(inv.id).map((r) => ({ ...r }));
+
+    const res = chainSync.applyEvents([evt({ id: 'late-1', type: 'refunded' })]);
+
+    expect(res.ignoredReasons.duplicate).toBe(1);
+    expect(store.listRefundsByInvoice(inv.id).map((r) => ({ ...r }))).toEqual(before);
+    expect(before).toEqual([expect.objectContaining({ source: 'api', amount: '42000' })]);
+  });
 });

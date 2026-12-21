@@ -71,6 +71,8 @@ this remains an in-memory demo, with no database-level pagination or FX.
 | POST | `/api/invoices` | Submit an invoice (`sme`, `debtor`, `amount`, `dueDate`, optional `currency`, `yieldBps`, `smeAddress`) |
 | POST | `/api/invoices/:id/fund` | Record an investor contribution (`{ "amount": 100, "investor": "G..." }`) |
 | GET | `/api/invoices/:id/contributions` | List contributions for an invoice (`?limit=50&cursor=...`) |
+| GET | `/api/invoices/:id/refunds` | List investor refunds of a cancelled invoice |
+| POST | `/api/invoices/:id/refunds/:refundId/complete` | Admin: mark an investor refund as completed |
 | GET | `/api/investors/:address/portfolio` | Investor portfolio summary and expected returns |
 | GET | `/api/escrow` | Deployed escrow contract metadata |
 | GET | `/api/escrow/live` | Live `get_escrow` read from Soroban RPC |

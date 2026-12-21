@@ -8,6 +8,7 @@ const { auditContext } = require('../audit/middleware');
 const contributions = require('../data/contributions');
 const { toMinor, fromMinor, couponMinor, daysBetween, daysToMaturity, annualisedBps } = require('../domain/returns');
 const { STATUS, ACTION, canTransition } = require('../domain/invoice-state');
+const { REFUND_STATUS, REFUND_SOURCE, presentRefund, announceRefunds } = require('../domain/refunds');
 const { ApiError, badRequest, notFound, conflict, unprocessable, sendProblem } = require('../errors');
 const { parseInvoiceQuery, queryInvoices, InvoiceQueryError } = require('../services/invoice-query');
 const { requireAdminToken } = require('../middleware/require-admin-token');
@@ -501,9 +502,43 @@ router.post('/:id/cancel', mutatingLimiter, requireRole('sme', 'admin'), idParam
   if (!canTransition(invoice.status, ACTION.CANCEL)) {
     return audit.reject(409, `Invoice is ${invoice.status}; only open or funded invoices can be cancelled`, before);
   }
-  const updated = store.cancel(invoice);
+  const updated = store.cancel(invoice, { source: REFUND_SOURCE.API });
   emitter.emit('invoice.cancelled', present(updated));
+  announceRefunds(present(updated), store.listRefundsByInvoice(updated.id), { emitter, audit: req.audit });
   return audit.success(before, updated);
+});
+
+router.get('/:id/refunds', idParam(), (req, res) => {
+  const invoice = store.get(req.params.id);
+  if (!invoice) {
+    throw notFound('INVOICE_NOT_FOUND');
+  }
+  return res.json({ data: store.listRefundsByInvoice(invoice.id).map(presentRefund), decimals: 7 });
+});
+
+router.post('/:id/refunds/:refundId/complete', mutatingLimiter, requireRole('admin'), idParam('invoice.refund.complete'), (req, res) => {
+  const { id, refundId } = req.params;
+  const record = (details) =>
+    req.audit({ action: 'invoice.refund.complete', resourceType: 'invoice', resourceId: id, ...details });
+  const reject = (statusCode, code, before = null) => {
+    record({ outcome: 'rejected', statusCode, before, metadata: { code, refundId } });
+    return sendProblem(req, res, code);
+  };
+
+  if (!store.get(id)) {
+    return reject(404, 'INVOICE_NOT_FOUND');
+  }
+  const refund = store.getRefund(id, refundId);
+  if (!refund) {
+    return reject(404, 'REFUND_NOT_FOUND');
+  }
+  const before = presentRefund(refund);
+  if (refund.status === REFUND_STATUS.COMPLETED) {
+    return reject(409, 'REFUND_ALREADY_COMPLETED', before);
+  }
+  const after = presentRefund(store.completeRefund(id, refundId));
+  record({ outcome: 'success', statusCode: 200, before, after, metadata: { refundId } });
+  return res.json({ data: after });
 });
 
 /**

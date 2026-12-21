@@ -46,9 +46,21 @@ function settle(invoice) {
   return getAdapter().settleInvoice(invoice);
 }
 
-function cancel(invoice) {
+function cancel(invoice, options) {
   assertTransition(invoice?.status, ACTION.CANCEL);
-  return getAdapter().cancelInvoice(invoice);
+  return getAdapter().cancelInvoice(invoice, options);
+}
+
+function listRefundsByInvoice(invoiceId) {
+  return getAdapter().listRefundsByInvoice(invoiceId);
+}
+
+function getRefund(invoiceId, refundId) {
+  return getAdapter().getRefund(invoiceId, refundId);
+}
+
+function completeRefund(invoiceId, refundId) {
+  return getAdapter().completeRefund(invoiceId, refundId);
 }
 
 function linkEscrow(invoice, contractId) {
@@ -91,6 +103,9 @@ module.exports = {
   minorOf,
   settle,
   cancel,
+  listRefundsByInvoice,
+  getRefund,
+  completeRefund,
   linkEscrow,
   reset,
   flush,

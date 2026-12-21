@@ -3,7 +3,7 @@
 /**
  * JSON File Storage Adapter.
  *
- * Persists invoices and contributions to a local JSON file with:
+ * Persists invoices, contributions and refunds to a local JSON file with:
  *  - BigInt-safe string serialization for minor unit fields
  *  - Atomic write via temporary file rename (POSIX atomic replacement)
  *  - Debounced writes to prevent I/O thrashing under burst workloads
@@ -16,6 +16,7 @@ const {
   MemoryAdapter,
   withDerivedOnChain,
   withMoney,
+  withRefundMoney,
 } = require('./memory-adapter');
 
 class JsonFileAdapter extends MemoryAdapter {
@@ -64,6 +65,11 @@ class JsonFileAdapter extends MemoryAdapter {
       this.contributions = (parsed.contributions || []).map((c) => ({
         ...c,
         amountMinor: BigInt(c.amountMinor),
+      }));
+
+      this.refunds = (parsed.refunds || []).map((r) => withRefundMoney({
+        ...r,
+        amountMinor: BigInt(r.amountMinor),
       }));
 
       this.invoices = (parsed.invoices || []).map((inv) => {
@@ -134,10 +140,22 @@ class JsonFileAdapter extends MemoryAdapter {
       amountMinor: c.amountMinor.toString(),
     }));
 
+    const serializedRefunds = this.refunds.map((r) => ({
+      id: r.id,
+      invoiceId: r.invoiceId,
+      investor: r.investor,
+      status: r.status,
+      source: r.source,
+      createdAt: r.createdAt,
+      completedAt: r.completedAt,
+      amountMinor: r.amountMinor.toString(),
+    }));
+
     const data = JSON.stringify(
       {
         invoices: serializedInvoices,
         contributions: serializedContributions,
+        refunds: serializedRefunds,
       },
       null,
       2,

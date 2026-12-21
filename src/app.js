@@ -98,6 +98,8 @@ const ENDPOINTS = [
   { method: 'POST', path: '/api/invoices/:id/fund', description: 'Record an investor contribution' },
   { method: 'POST', path: '/api/invoices/:id/settle', description: 'Admin: mark a funded invoice as settled' },
   { method: 'POST', path: '/api/invoices/:id/cancel', description: 'Cancel an open or funded invoice' },
+  { method: 'GET', path: '/api/invoices/:id/refunds', description: 'List investor refunds of a cancelled invoice' },
+  { method: 'POST', path: '/api/invoices/:id/refunds/:refundId/complete', description: 'Admin: mark an investor refund as completed' },
   { method: 'POST', path: '/api/invoices/:id/escrow', description: 'Admin: link a verified escrow contract' },
   { method: 'GET', path: '/api/invoices/:id/escrow', description: 'Read the invoice\'s linked on-chain escrow' },
   { method: 'GET', path: '/api/audit', description: 'Audit log entries (admin; ?resourceId=&action=&limit=&after=)' },

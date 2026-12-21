@@ -7,6 +7,7 @@ const contributions = require('../data/contributions');
 const { formatAmount } = require('../lib/money');
 const { badRequest } = require('../errors');
 const { STATUS, STATUSES } = require('../domain/invoice-state');
+const { REFUND_STATUS } = require('../domain/refunds');
 
 const router = express.Router();
 const PORTFOLIO_STATUSES = STATUSES;
@@ -16,6 +17,19 @@ const MAX_PORTFOLIO_LIMIT = 100;
 const { couponMinor } = require('../domain/returns');
 
 const computeCouponMinor = couponMinor;
+
+/**
+ * Refund state of an investor's position in a cancelled invoice. Principal is
+ * reported as pending until a refund record says otherwise.
+ *
+ * @param {string} invoiceId cancelled invoice id
+ * @param {string} investor investor address
+ * @returns {'refundPending'|'refunded'} refund state
+ */
+function refundStatusOf(invoiceId, investor) {
+  const refund = store.listRefundsByInvoice(invoiceId).find((r) => r.investor === investor);
+  return refund?.status === REFUND_STATUS.COMPLETED ? 'refunded' : 'refundPending';
+}
 
 router.get('/:address/portfolio', (req, res) => {
   const { address } = req.params;
@@ -91,6 +105,7 @@ router.get('/:address/portfolio', (req, res) => {
       dueDate: invoice.dueDate,
       expectedCoupon,
       expectedPayout,
+      ...(isCancelled ? { refundStatus: refundStatusOf(invoice.id, address) } : {}),
     });
 
     // Totals intentionally cover the full status-filtered set, not just this page.
@@ -101,6 +116,11 @@ router.get('/:address/portfolio', (req, res) => {
         couponMinor: 0n,
         payoutMinor: 0n,
       };
+    }
+
+    // Cancelled positions are owed back (or already refunded), not outstanding.
+    if (isCancelled) {
+      continue;
     }
 
     totalsByCurrency[curr].principalMinor += principalMinor;

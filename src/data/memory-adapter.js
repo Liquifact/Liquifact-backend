@@ -1,7 +1,7 @@
 'use strict';
 
 /**
- * In-memory storage adapter for invoices and contributions.
+ * In-memory storage adapter for invoices, contributions and refunds.
  * Implements the standard storage repository interface.
  */
 
@@ -15,6 +15,7 @@ const {
   assertTransition,
   InvalidStateTransitionError,
 } = require('../domain/invoice-state');
+const { REFUND_STATUS, REFUND_SOURCE } = require('../domain/refunds');
 
 const INVOICE_ID_PATTERN = /^[A-Za-z0-9_]{1,32}$/;
 const DEMO_INVESTOR = 'GB46PNGL3W2G66OWSPBQOWWJWMEKO34HBZDAYAIZOKNPAU7PAZW7QHEE';
@@ -77,6 +78,17 @@ function withDerivedOnChain(invoice) {
     },
   });
   return invoice;
+}
+
+function withRefundMoney(record) {
+  Object.defineProperty(record, 'amountMinor', { value: record.amountMinor, enumerable: false });
+  Object.defineProperty(record, 'amount', {
+    enumerable: true,
+    get() {
+      return formatAmount(this.amountMinor);
+    },
+  });
+  return record;
 }
 
 function withMoney(record) {
@@ -207,6 +219,7 @@ class MemoryAdapter {
     this.filePath = options.filePath || null;
     this.invoices = [];
     this.contributions = [];
+    this.refunds = [];
     this.invoicesById = new Map();
     this.exactIndex = new Map();
     this.fuzzyIndex = new Map();
@@ -335,8 +348,16 @@ class MemoryAdapter {
     return invoice;
   }
 
-  cancelInvoice(invoice) {
+  /**
+   * Cancels an invoice and records what each investor is owed back.
+   *
+   * @param {object} invoice invoice record
+   * @param {{ source?: 'api'|'chain' }} [options] what triggered the cancellation
+   * @returns {object} the cancelled invoice
+   */
+  cancelInvoice(invoice, { source = REFUND_SOURCE.API } = {}) {
     invoice.status = assertTransition(invoice?.status, ACTION.CANCEL);
+    this.recordRefunds(invoice.id, source);
     this.persist();
     return invoice;
   }
@@ -387,10 +408,64 @@ class MemoryAdapter {
     return item;
   }
 
+  // ── Refunds ────────────────────────────────────────────────────────────────
+
+  /**
+   * Records one pending refund per investor, aggregating their contributions.
+   * Investors that already have a refund on the invoice are skipped.
+   *
+   * @param {string} invoiceId cancelled invoice id
+   * @param {'api'|'chain'} source what triggered the refund
+   * @returns {void}
+   */
+  recordRefunds(invoiceId, source) {
+    const owed = new Map();
+    for (const c of this.listContributionsByInvoice(invoiceId)) {
+      owed.set(c.investor, (owed.get(c.investor) || 0n) + c.amountMinor);
+    }
+    const refunded = new Set(this.listRefundsByInvoice(invoiceId).map((r) => r.investor));
+    const createdAt = new Date().toISOString();
+    for (const [investor, amountMinor] of owed) {
+      if (amountMinor <= 0n || refunded.has(investor)) {
+        continue;
+      }
+      this.refunds.push(withRefundMoney({
+        id: `RFD_${String(this.refunds.length + 1).padStart(4, '0')}`,
+        invoiceId,
+        investor,
+        amountMinor,
+        status: REFUND_STATUS.PENDING,
+        source,
+        createdAt,
+        completedAt: null,
+      }));
+    }
+  }
+
+  listRefundsByInvoice(invoiceId) {
+    return this.refunds.filter((r) => r.invoiceId === invoiceId);
+  }
+
+  getRefund(invoiceId, refundId) {
+    return this.refunds.find((r) => r.invoiceId === invoiceId && r.id === refundId) || null;
+  }
+
+  completeRefund(invoiceId, refundId) {
+    const refund = this.getRefund(invoiceId, refundId);
+    if (!refund || refund.status === REFUND_STATUS.COMPLETED) {
+      return refund;
+    }
+    refund.status = REFUND_STATUS.COMPLETED;
+    refund.completedAt = new Date().toISOString();
+    this.persist();
+    return refund;
+  }
+
   // ── Lifecycle ──────────────────────────────────────────────────────────────
 
   reset() {
     this.contributions = seedContributions();
+    this.refunds = [];
     this.invoices = seedInvoices().map((record) => withDerivedOnChain(withMoney(record)));
     this.rebuildIndexes();
     this.persist();
@@ -420,6 +495,7 @@ module.exports = {
   generateInvoiceId,
   withDerivedOnChain,
   withMoney,
+  withRefundMoney,
   minorOf,
   remaining,
   seedInvoices,

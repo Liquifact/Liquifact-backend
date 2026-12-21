@@ -11,6 +11,8 @@ The `/api/webhooks` subscription API supports these invoice events:
 - `invoice.funded` — an invoice became fully funded.
 - `invoice.settled` — a funded invoice was successfully settled.
 - `invoice.cancelled` — an open or funded invoice was successfully cancelled.
+- `invoice.refund_recorded` — cancelling an invoice recorded an investor refund
+  (one event per investor; the refund is in `data.invoice.refund`).
 - `invoice.reconciliation_drift` — reconciliation detected an invoice drift.
 
 Settlement and cancellation events are emitted only after the invoice state
