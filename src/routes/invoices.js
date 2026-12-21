@@ -596,13 +596,25 @@ async function readEscrow(contractId) {
 }
 
 router.post('/:id/escrow', requireAdminToken, mutatingLimiter, idParam(), async (req, res) => {
+  const reject = (statusCode, code, detail, extra) => {
+    req.audit({
+      action: 'invoice.escrow.link',
+      resourceType: 'invoice',
+      resourceId: req.params.id,
+      outcome: 'rejected',
+      statusCode,
+      metadata: { code },
+    });
+    return sendProblem(req, res, code, { status: statusCode, detail, extra });
+  };
+
   const { contractId } = req.body || {};
   if (typeof contractId !== 'string' || !StrKey.isValidContract(contractId)) {
-    return res.status(400).json({ code: 'INVALID_CONTRACT_ID', error: 'Invalid Stellar contract ID' });
+    return reject(400, 'INVALID_CONTRACT_ID', 'Invalid Stellar contract ID');
   }
   const invoice = store.get(req.params.id);
   if (!invoice) {
-    return res.status(404).json({ code: 'INVOICE_NOT_FOUND', error: 'Invoice not found' });
+    return reject(404, 'INVOICE_NOT_FOUND', 'Invoice not found');
   }
   if (invoice.escrowContractId === contractId) {
     return res.json({ data: present(invoice) });
@@ -612,32 +624,33 @@ router.post('/:id/escrow', requireAdminToken, mutatingLimiter, idParam(), async 
     return rejectPrecondition(req, res, preconditionRejection, 'invoice.escrow.link');
   }
   if (invoice.escrowContractId) {
-    return res.status(409).json({ code: 'ALREADY_LINKED', error: 'Invoice already linked to another escrow' });
+    return reject(409, 'ALREADY_LINKED', 'Invoice already linked to another escrow');
   }
   if (store.list().some((i) => i.id !== invoice.id && i.escrowContractId === contractId)) {
-    return res.status(409).json({ code: 'CONTRACT_IN_USE', error: 'Contract already linked to another invoice' });
+    return reject(409, 'CONTRACT_IN_USE', 'Contract already linked to another invoice');
   }
   let escrow;
   try {
     escrow = await readEscrow(contractId);
   } catch {
-    return res.status(422).json({ code: 'ESCROW_NOT_FOUND', error: 'Contract escrow could not be read' });
+    // Deliberately omit the RPC exception message from both the response and audit log.
+    return reject(422, 'ESCROW_NOT_FOUND', 'Contract escrow could not be read');
   }
   if (!escrow || typeof escrow !== 'object' || Array.isArray(escrow)) {
-    return res.status(422).json({ code: 'ESCROW_NOT_FOUND', error: 'Contract is not an escrow' });
+    return reject(422, 'ESCROW_NOT_FOUND', 'Contract is not an escrow');
   }
   // Reject arbitrary contract return values masquerading as escrow structs.
   if (['invoice_id', 'amount', 'yield_bps', 'status'].some((key) => escrow[key] === undefined || escrow[key] === null)
     || (invoice.smeAddress && (escrow.sme_address === undefined || escrow.sme_address === null))) {
-    return res.status(422).json({ code: 'ESCROW_NOT_FOUND', error: 'Contract returned an invalid escrow' });
+    return reject(422, 'ESCROW_NOT_FOUND', 'Contract returned an invalid escrow');
   }
   const mismatches = validateEscrowTerms(invoice, escrow);
   if (mismatches.length) {
-    return res.status(422).json({ code: 'ESCROW_TERMS_MISMATCH', mismatches });
+    return reject(422, 'ESCROW_TERMS_MISMATCH', undefined, { mismatches });
   }
   const linkConflict = store.linkEscrow(invoice, contractId);
   if (linkConflict) {
-    return res.status(409).json({ code: linkConflict, error: 'Escrow link conflict' });
+    return reject(409, linkConflict, 'Escrow link conflict');
   }
   req.audit({
     action: 'invoice.escrow.link',
@@ -654,16 +667,17 @@ router.post('/:id/escrow', requireAdminToken, mutatingLimiter, idParam(), async 
 router.get('/:id/escrow', idParam(), async (req, res) => {
   const invoice = store.get(req.params.id);
   if (!invoice) {
-    return res.status(404).json({ code: 'INVOICE_NOT_FOUND', error: 'Invoice not found' });
+    return sendProblem(req, res, 'INVOICE_NOT_FOUND');
   }
   if (!invoice.escrowContractId) {
-    return res.status(404).json({ code: 'NOT_LINKED', error: 'Invoice has no linked escrow' });
+    return sendProblem(req, res, 'NOT_LINKED');
   }
   try {
     const escrow = await readEscrow(invoice.escrowContractId);
     return res.json({ contractId: invoice.escrowContractId, escrow: jsonSafe(escrow) });
   } catch {
-    return res.status(422).json({ code: 'ESCROW_NOT_FOUND', error: 'Linked escrow could not be read' });
+    // Do not expose details from the upstream RPC exception.
+    return sendProblem(req, res, 'ESCROW_NOT_FOUND', { detail: 'Linked escrow could not be read' });
   }
 });
 
