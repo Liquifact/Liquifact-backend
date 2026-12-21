@@ -629,20 +629,25 @@ function applyApiKeySecurity(spec) {
     }
     operation.security = [{ ApiKeyAuth: [] }];
     operation.description = `${operation.description ? `${operation.description} ` : ''}Requires an API key with role: ${roles.join(' or ')}.`;
-    // Keep any route-specific 403 (e.g. SME_NOT_VERIFIED) alongside FORBIDDEN.
+    // Keep any route-specific 403 codes (e.g. SME_NOT_VERIFIED) alongside FORBIDDEN.
     const existing403 = operation.responses[403];
-    const extraCode = existing403 && /^[A-Z_]+/.exec(existing403.description);
+    const extraCodes = existing403
+      ? [...new Set(existing403.description.match(/\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b/g) || [])]
+      : [];
     const ownershipScoped = path === '/api/invoices/{id}/cancel' || path === '/api/invoices/{id}/document';
-    const forbiddenCodes = ownershipScoped
-      ? ['FORBIDDEN', 'NOT_INVOICE_OWNER', ...(extraCode ? [extraCode[0]] : [])]
-      : (extraCode ? ['FORBIDDEN', extraCode[0]] : ['FORBIDDEN']);
+    const forbiddenCodes = [
+      ...new Set([
+        'FORBIDDEN',
+        ...(ownershipScoped ? ['NOT_INVOICE_OWNER'] : []),
+        ...extraCodes,
+      ]),
+    ];
     operation.responses = {
       ...operation.responses,
       401: { description: 'Missing, malformed or unknown API key', ...problemJson(authProblem(['UNAUTHENTICATED'])) },
       403: {
         description: `API key role not allowed (needs ${roles.join(' or ')})${existing403 ? `; or ${existing403.description}` : ''}`,
         ...problemJson(authProblem(forbiddenCodes)),
-        ...problemJson(authProblem(extraCode ? ['FORBIDDEN', extraCode[0]] : ['FORBIDDEN'])),
       },
       503: { description: 'API_KEYS not configured in production (fail closed)', ...problemJson(authProblem(['AUTH_NOT_CONFIGURED'])) },
     };
@@ -899,7 +904,7 @@ function createSpec(baseUrl) {
               description: 'Validation failed (VALIDATION_FAILED, unknown keys rejected), or IDEMPOTENCY_KEY_REQUIRED / INVALID_IDEMPOTENCY_KEY',
               ...IdempotencyProblem,
             },
-            403: { description: 'SME_NOT_VERIFIED (REQUIRE_SME_VERIFICATION=true and the SME is not verified)', ...json(ref('ErrorResponse')) },
+            403: { description: 'SME_KEY_MISMATCH, SME_KEY_BINDING_REQUIRED or SME_NOT_VERIFIED', ...json(ref('ErrorResponse')) },
             404: { description: 'SME_NOT_FOUND (unknown smeId)', ...json(ref('ErrorResponse')) },
             409: {
               description: 'Duplicate invoice or possible duplicate receivable, or IDEMPOTENCY_IN_PROGRESS (retry after Retry-After)',

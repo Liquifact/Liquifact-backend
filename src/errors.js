@@ -215,6 +215,16 @@ const ERROR_CATALOG = {
     status: 403,
     description: 'Only the SME key that created the invoice may mutate it.',
   },
+  SME_KEY_MISMATCH: {
+    title: 'SME Key Mismatch',
+    status: 403,
+    description: 'The API key is bound to a different SME than the requested smeId.',
+  },
+  SME_KEY_BINDING_REQUIRED: {
+    title: 'SME Key Binding Required',
+    status: 403,
+    description: 'SME API keys must be bound to an SME when REQUIRE_SME_KEY_BINDING=true.',
+  },
   MALFORMED_JSON: {
     title: 'Malformed JSON',
     status: 400,
