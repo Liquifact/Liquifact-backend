@@ -161,7 +161,11 @@ const TWENTY_FIVE_ENTRY_LOG = Array.from({ length: 25 }, (_, i) => ({
 // ---------------------------------------------------------------------------
 
 const app = require('../src/app');
-const { clearCache } = require('../src/routes/attestation');
+const {
+  clearCache,
+  _cache,
+  _CACHE_MAX_ENTRIES,
+} = require('../src/routes/attestation');
 
 beforeEach(() => {
   clearCache();
@@ -229,11 +233,58 @@ describe('GET /api/escrow/attestations', () => {
     expect(res.body.code).toBe('INVALID_CURSOR');
   });
 
+  test.each(['5abc', '1.5', '', ' 1', '0x10'])(
+    'returns 400 INVALID_CURSOR for cursor=%p',
+    async (cursor) => {
+      const res = await request(app).get(`/api/escrow/attestations?cursor=${encodeURIComponent(cursor)}`);
+      expect(res.status).toBe(400);
+      expect(res.body.code).toBe('INVALID_CURSOR');
+      expect(res.headers['content-type']).toMatch(/application\/problem\+json/);
+    },
+  );
+
+  test.each(['3.9', '5abc', '0', ''])(
+    'returns 400 INVALID_LIMIT for limit=%p',
+    async (limit) => {
+      const res = await request(app).get(`/api/escrow/attestations?limit=${encodeURIComponent(limit)}`);
+      expect(res.status).toBe(400);
+      expect(res.body.code).toBe('INVALID_LIMIT');
+      expect(res.headers['content-type']).toMatch(/application\/problem\+json/);
+    },
+  );
+
   test('returns 502 on RPC failure', async () => {
     global.__simResponder = () => { throw new Error('network error'); };
     const res = await request(app).get('/api/escrow/attestations');
     expect(res.status).toBe(502);
     expect(res.body.code).toBe('ESCROW_READ_FAILED');
+  });
+});
+
+// ===========================================================================
+// Attestation cache bounds
+// ===========================================================================
+
+describe('attestation cache', () => {
+  test('never exceeds the cap after many distinct cursors and evicts oldest first', async () => {
+    setMockResponder(null, []);
+    const count = _CACHE_MAX_ENTRIES + 5;
+    for (let cursor = 0; cursor < count; cursor++) {
+      const res = await request(app).get(`/api/escrow/attestations?cursor=${cursor}&limit=20`);
+      expect(res.status).toBe(200);
+    }
+    expect(_CACHE_MAX_ENTRIES).toBe(500);
+    expect(_cache.size).toBeLessThanOrEqual(_CACHE_MAX_ENTRIES);
+    expect(_cache.has('log:0:20')).toBe(false);
+    expect(_cache.has(`log:${count - 1}:20`)).toBe(true);
+  }, 30000);
+
+  test('drops expired entries on write', async () => {
+    setMockResponder(null, []);
+    _cache.set('stale', { value: [], ts: Date.now() - 20_000 });
+    const res = await request(app).get('/api/escrow/attestations?cursor=0&limit=20');
+    expect(res.status).toBe(200);
+    expect(_cache.has('stale')).toBe(false);
   });
 });
 

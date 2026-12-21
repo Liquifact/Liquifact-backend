@@ -30,6 +30,9 @@ const MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
 /** Cache TTL in milliseconds. */
 const CACHE_TTL_MS = 10_000;
 
+/** Maximum number of entries retained in the in-process cache. */
+const CACHE_MAX_ENTRIES = 500;
+
 // ---------------------------------------------------------------------------
 // Simple in-process cache
 // ---------------------------------------------------------------------------
@@ -47,7 +50,16 @@ function cacheGet(key) {
 }
 
 function cacheSet(key, value) {
-  _cache.set(key, { value, ts: Date.now() });
+  const now = Date.now();
+  for (const [k, entry] of _cache) {
+    if (now - entry.ts > CACHE_TTL_MS) { _cache.delete(k); }
+  }
+  // Refresh insertion order so re-set keys count as newest.
+  _cache.delete(key);
+  _cache.set(key, { value, ts: now });
+  while (_cache.size > CACHE_MAX_ENTRIES) {
+    _cache.delete(_cache.keys().next().value);
+  }
 }
 
 /** Clears the attestation cache (used in tests to reset between cases). */
@@ -178,8 +190,12 @@ async function fetchAttestationPage(start, limit) {
 
 router.get('/', async (req, res) => {
   // Parse cursor (zero-based start index) from query, default 0
-  const cursor = parseInt(req.query.cursor ?? '0', 10);
-  const limit = Math.min(parseInt(req.query.limit ?? String(MAX_PAGE), 10), MAX_PAGE);
+  const cursorRaw = req.query.cursor ?? '0';
+  const limitRaw = req.query.limit ?? String(MAX_PAGE);
+  const cursor = typeof cursorRaw === 'string' && /^\d+$/.test(cursorRaw) ? Number(cursorRaw) : NaN;
+  const limit = typeof limitRaw === 'string' && /^\d+$/.test(limitRaw)
+    ? Math.min(Number(limitRaw), MAX_PAGE)
+    : NaN;
 
   if (!Number.isFinite(cursor) || cursor < 0) {
     throw badRequest('INVALID_CURSOR');
@@ -373,3 +389,5 @@ module.exports.clearCache = clearCache;
 module.exports._decodeOptionalHash = decodeOptionalHash;
 module.exports._decodeDigestVec = decodeDigestVec;
 module.exports._isValidHex = isValidHex;
+module.exports._cache = _cache;
+module.exports._CACHE_MAX_ENTRIES = CACHE_MAX_ENTRIES;
