@@ -610,6 +610,8 @@ const API_KEY_OPERATIONS = [
   ['/api/invoices/{id}/settle', 'post', ['admin']],
   ['/api/invoices/{id}/cancel', 'post', ['sme', 'admin']],
   ['/api/invoices/{id}/document', 'post', ['sme', 'admin']],
+  ['/api/invoices/{id}/document', 'get', ['sme', 'investor', 'admin']],
+  ['/api/invoices/{id}/document/meta', 'get', ['sme', 'investor', 'admin']],
   ['/api/escrow/attestations/verify', 'post', ['sme', 'investor', 'admin']],
   ['/api/smes', 'post', ['sme', 'admin']],
 ];
@@ -632,7 +634,10 @@ function applyApiKeySecurity(spec) {
     // Keep any route-specific 403 (e.g. SME_NOT_VERIFIED) alongside FORBIDDEN.
     const existing403 = operation.responses[403];
     const extraCode = existing403 && /^[A-Z_]+/.exec(existing403.description);
-    const ownershipScoped = path === '/api/invoices/{id}/cancel' || path === '/api/invoices/{id}/document';
+    const ownershipScoped =
+      path === '/api/invoices/{id}/cancel' ||
+      path === '/api/invoices/{id}/document' ||
+      path === '/api/invoices/{id}/document/meta';
     const forbiddenCodes = ownershipScoped
       ? ['FORBIDDEN', 'NOT_INVOICE_OWNER', ...(extraCode ? [extraCode[0]] : [])]
       : (extraCode ? ['FORBIDDEN', extraCode[0]] : ['FORBIDDEN']);
@@ -642,7 +647,6 @@ function applyApiKeySecurity(spec) {
       403: {
         description: `API key role not allowed (needs ${roles.join(' or ')})${existing403 ? `; or ${existing403.description}` : ''}`,
         ...problemJson(authProblem(forbiddenCodes)),
-        ...problemJson(authProblem(extraCode ? ['FORBIDDEN', extraCode[0]] : ['FORBIDDEN'])),
       },
       503: { description: 'API_KEYS not configured in production (fail closed)', ...problemJson(authProblem(['AUTH_NOT_CONFIGURED'])) },
     };
