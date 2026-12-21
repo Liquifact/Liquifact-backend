@@ -1329,8 +1329,9 @@ function createSpec(baseUrl) {
           tags: ['Escrow'],
           summary: 'Query an investor position from the deployed Soroban escrow',
           description:
-            'Seven read-only contract view simulations plus the latest ledger; responses are cached for 5 seconds per ' +
-            'address (maximum 1000 addresses).',
+            'Seven read-only contract view simulations plus the latest ledger. Concurrent cache misses for the same ' +
+            'address share a single in-flight read (single-flight); responses are cached for 5 seconds per address ' +
+            '(maximum 1000 addresses). X-Cache reports hit, miss or coalesced.',
           parameters: [{
             name: 'address',
             in: 'path',
@@ -1339,15 +1340,16 @@ function createSpec(baseUrl) {
             description: 'Stellar G-account or C-contract address (muxed addresses rejected)',
           }],
           responses: {
-            200: { description: 'Investor position snapshot', ...json({ $ref: '#/components/schemas/InvestorPosition' }) },
-            400: { description: 'INVALID_ADDRESS', ...json({ type: 'object', properties: { code: { type: 'string', enum: ['INVALID_ADDRESS'] } } }) },
+            200: {
+              description: 'Investor position snapshot',
+              ...json({ $ref: '#/components/schemas/InvestorPosition' }),
+              headers: { 'X-Cache': { description: 'hit, miss or coalesced', schema: { type: 'string', enum: ['hit', 'miss', 'coalesced'] } } },
+            },
+            400: { description: 'INVALID_INVESTOR_ADDRESS', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
             502: {
               description: 'ESCROW_READ_FAILED (no partial data)',
-              ...json({
-                type: 'object',
-                required: ['code', 'method'],
-                properties: { code: { type: 'string', enum: ['ESCROW_READ_FAILED'] }, method: { type: 'string' } },
-              }),
+              ...problemJson({ $ref: '#/components/schemas/Problem' }),
+              headers: { 'X-Cache': { description: 'miss or coalesced', schema: { type: 'string', enum: ['miss', 'coalesced'] } } },
             },
           },
         },
