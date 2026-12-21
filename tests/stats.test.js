@@ -64,6 +64,21 @@ test('supports tiny numeric fractions and exact half-up yield rounding', () => {
   expect(stats.byCurrency.USDC.weightedYieldBps).toBe(1);
 });
 
+test('handles legacy decimals with more than 7 fractional digits without throwing RangeError', () => {
+  const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    const stats = computeStats([
+      invoice({ id: 'inv-exact', amount: '1.50000000', fundedAmount: '0.50000000', status: 'funded', yieldBps: 500 }),
+      invoice({ id: 'inv-lossy', amount: '2.00000005', fundedAmount: '0', status: 'open', yieldBps: 500 }),
+    ]);
+    expect(stats.byCurrency.USDC.faceValue).toBe('1.5');
+    expect(stats.byCurrency.USDC.funded).toBe('0.5');
+    expect(warnSpy).toHaveBeenCalled();
+  } finally {
+    warnSpy.mockRestore();
+  }
+});
+
 test('handles empty, zero-principal and cancelled-only groups without division by zero', () => {
   expect(computeStats([]).byCurrency).toEqual({});
   for (const row of [invoice({ amount: '0' }), invoice({ status: 'cancelled' })]) {
