@@ -497,6 +497,11 @@ const WebhookSubscription = {
       items: {
         type: 'string',
         enum: ['invoice.created', 'invoice.funding_received', 'invoice.funded', 'invoice.settled', 'invoice.cancelled', 'invoice.reconciliation_drift'],
+        'invoice.escrow_linked',
+'invoice.document_uploaded',
+'sme.verified',
+'sme.rejected',
+'sme.suspended',
       },
     },
     status: { type: 'string', enum: ['enabled', 'disabled', 'half-open'] },
