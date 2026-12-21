@@ -24,6 +24,7 @@ const VALID_EVENTS = [
   'invoice.settled',
   'invoice.cancelled',
   'invoice.reconciliation_drift',
+  'invoice.overdue',
 ];
 const MAX_DELIVERIES_PER_WEBHOOK = 50;
 const MAX_RAW_BODY_BYTES = 64 * 1024;

@@ -12,6 +12,7 @@ The `/api/webhooks` subscription API supports these invoice events:
 - `invoice.settled` — a funded invoice was successfully settled.
 - `invoice.cancelled` — an open or funded invoice was successfully cancelled.
 - `invoice.reconciliation_drift` — reconciliation detected an invoice drift.
+- `invoice.overdue` — a funded invoice passed its due date unsettled (sent once per invoice, see [ops-reconcile.md](./ops-reconcile.md#maturity-sweep)).
 
 Settlement and cancellation events are emitted only after the invoice state
 transition succeeds. Rejected transitions do not emit an event. Deliveries use

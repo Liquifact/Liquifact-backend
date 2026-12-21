@@ -353,6 +353,19 @@ class MemoryAdapter {
     return null;
   }
 
+  /**
+   * Records when the overdue alert for an invoice was sent.
+   *
+   * @param {object} invoice stored invoice
+   * @param {string} timestamp ISO timestamp
+   * @returns {object} the updated invoice
+   */
+  setOverdueNotifiedAt(invoice, timestamp) {
+    invoice.overdueNotifiedAt = timestamp;
+    this.persist();
+    return invoice;
+  }
+
   // ── Contributions ──────────────────────────────────────────────────────────
 
   listContributions() {

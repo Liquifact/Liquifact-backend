@@ -250,6 +250,11 @@ const ERROR_CATALOG = {
     status: 409,
     description: 'An indexer run is already in progress; retry the request later.',
   },
+  MATURITY_BUSY: {
+    title: 'Maturity Sweep Busy',
+    status: 409,
+    description: 'A maturity sweep is already in progress; retry the request later.',
+  },
   IDEMPOTENCY_KEY_REQUIRED: {
     title: 'Idempotency Key Required',
     status: 400,

@@ -122,6 +122,7 @@ class JsonFileAdapter extends MemoryAdapter {
       createdAt: inv.createdAt,
       invoiceNumber: inv.invoiceNumber,
       duplicateOverride: inv.duplicateOverride,
+      overdueNotifiedAt: inv.overdueNotifiedAt,
       amountMinor: inv.amountMinor.toString(),
       fundedAmountMinor: inv.fundedAmountMinor.toString(),
     }));

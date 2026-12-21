@@ -410,6 +410,7 @@ function startListening() {
   emitter.on('invoice.cancelled', (invoice) => dispatch('invoice.cancelled', invoice));
   emitter.on(RECONCILIATION_DRIFT_EVENT, (invoice) =>
     dispatch(RECONCILIATION_DRIFT_EVENT, invoice));
+  emitter.on('invoice.overdue', (invoice) => dispatch('invoice.overdue', invoice));
 }
 
 // Exported for tests

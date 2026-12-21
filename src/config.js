@@ -509,6 +509,8 @@ function loadConfig(env = process.env) {
     corsOrigins,
     txWaitMs,
     protocolFeeBps,
+    // Days after an invoice's due date before the maturity sweep reports it as overdue.
+    graceDays: envInt(env.MATURITY_GRACE_DAYS, 0, 0),
     indexerStateFile: env.INDEXER_STATE_FILE?.trim() || null,
     shutdownTimeoutMs,
     logLevel,
