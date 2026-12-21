@@ -1,8 +1,19 @@
 # Audit Log Service
 
 ## Overview
-The Audit Log Service manages immutable audit records for invoice mutations,
+The Audit Log Service manages immutable audit records for invoice and webhook mutations,
 backed by the `audit_log_events` table.
+
+## Webhook Administration Events
+
+The webhook administration routes record `webhook.create`, `webhook.delete`,
+`webhook.enable`, `webhook.rotate_secret`, and `webhook.replay` events. Successful
+entries include the webhook resource ID and HTTP status; rejected operations
+(such as missing resources, invalid URLs, unavailable replay payloads, or a
+reached subscription limit) are recorded with outcome `rejected` and their
+HTTP status code. Creation metadata may include the validated URL host only.
+Webhook audit records never include the webhook secret, full or pinned URL, or
+raw delivery body.
 
 ## Page Size Cap
 
