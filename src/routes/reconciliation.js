@@ -41,7 +41,12 @@ function resetLatestReport() {
 async function fetchEscrow(contractId) {
   try {
     const result = await escrowRoute.readEscrowOnChain(contractId);
-    return { data: result ? result.native : result };
+    // `readEscrowOnChain` returns `{ native, latestLedger }`, but some callers
+    // and tests stub it with the bare escrow struct. Accept both shapes.
+    const data = result && typeof result === 'object' && result.native !== undefined
+      ? result.native
+      : result;
+    return { data };
   } catch (err) {
     return { error: err.message || String(err) };
   }

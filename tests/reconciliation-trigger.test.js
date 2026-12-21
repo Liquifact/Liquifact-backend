@@ -120,8 +120,7 @@ describe('POST /api/internal/reconciliation/run — cron guard', () => {
   });
 });
 
-// TODO(ci): re-enable — reconciliation summary reports inSync=0/alerts=0 for the seeded fixtures; fixtures or reconciliation logic drifted
-describe.skip('scheduled reconciliation — transitions and dedupe', () => {
+describe('scheduled reconciliation — transitions and dedupe', () => {
   let originalCronSecret;
   let originalAdminToken;
   let emitSpy;
@@ -145,7 +144,10 @@ describe.skip('scheduled reconciliation — transitions and dedupe', () => {
     webhookStore.reset();
     reconciliation.resetLatestReport();
     escrowRoute.readEscrowOnChain.mockReset();
-    escrowRoute.readEscrowOnChain.mockResolvedValue({ ...DEPLOY_SNAPSHOT });
+    escrowRoute.readEscrowOnChain.mockResolvedValue({
+      native: { ...DEPLOY_SNAPSHOT },
+      latestLedger: 123456,
+    });
     emitSpy = jest.spyOn(emitter, 'emit');
   });
 
