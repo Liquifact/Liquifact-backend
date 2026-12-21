@@ -1156,8 +1156,18 @@ function createSpec(baseUrl) {
             'Accepts a single `multipart/form-data` upload with field name `file`. ' +
             'Validates PDF magic bytes (`%PDF-` header and `%%EOF` trailer) and rejects unsafe ' +
             'PDFs containing `/JavaScript` or `/Launch` actions. Computes a SHA-256 digest. ' +
-            'Only allowed while the invoice is `open` and has no document yet.',
-          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' }, description: 'Invoice ID' }],
+            'Only allowed while the invoice is `open`. A second upload for an invoice that already ' +
+            'has a document returns 409 `DOCUMENT_EXISTS` unless `replace=true` is supplied.',
+          parameters: [
+            { name: 'id', in: 'path', required: true, schema: { type: 'string' }, description: 'Invoice ID' },
+            {
+              name: 'replace',
+              in: 'query',
+              required: false,
+              schema: { type: 'boolean', default: false },
+              description: 'Replace an existing document (admin or owning SME only).',
+            },
+          ],
           requestBody: {
             required: true,
             content: {
@@ -1185,7 +1195,7 @@ function createSpec(baseUrl) {
             400: { description: 'NO_FILE (missing file field) or UPLOAD_ERROR (extra file field)', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
             403: { description: 'NOT_INVOICE_OWNER', ...problemJson({ $ref: '#/components/schemas/NotInvoiceOwnerProblem' }) },
             404: { description: 'INVOICE_NOT_FOUND', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
-            409: { description: 'DOCUMENT_EXISTS (invoice not open)', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
+            409: { description: 'CONFLICT (invoice not open) or DOCUMENT_EXISTS (document already uploaded; pass replace=true to overwrite)', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
             410: { description: 'DOCUMENT_EVICTED (LRU eviction)', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
             413: { description: 'FILE_TOO_LARGE (exceeds the 5 MiB limit)', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
             415: { description: 'UNSUPPORTED_MEDIA_TYPE (not a valid PDF)', ...problemJson({ $ref: '#/components/schemas/Problem' }) },

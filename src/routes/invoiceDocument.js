@@ -113,7 +113,8 @@ function uploadSingle(req, res, next) {
 /**
  * POST /api/invoices/:id/document
  * Upload a PDF document for an invoice.
- * Allows re-uploads (replaces existing document for the same invoice).
+ * Rejects a second upload with 409 DOCUMENT_EXISTS unless `?replace=true` is
+ * supplied (admin or owning SME only), in which case the existing document is replaced.
  * Returns 410 DOCUMENT_EVICTED when an LRU eviction occurs.
  */
 router.post('/', requireRole('sme', 'admin'), (req, res, next) => {
@@ -155,6 +156,14 @@ router.post('/', requireRole('sme', 'admin'), (req, res, next) => {
     return sendProblem(req, res, code, {
       extra: { error: code },
       detail: validation.reason,
+    });
+  }
+
+  const replace = req.query.replace === 'true';
+  if (!replace && defaultDocumentStore.getMeta(id)) {
+    return sendProblem(req, res, 'DOCUMENT_EXISTS', {
+      extra: { error: 'DOCUMENT_EXISTS' },
+      detail: 'A document already exists for this invoice. Pass replace=true to replace it.',
     });
   }
 

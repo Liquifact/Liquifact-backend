@@ -616,18 +616,43 @@ describe('invoice document: upload (POST /api/invoices/:id/document)', () => {
     expect(res.body.error).toBe('CONFLICT');
   });
 
-  // TODO(ci): re-enable — route documents and implements re-uploads (replaces the stored PDF); decide whether a second upload must return 409 DOCUMENT_EXISTS and align route + test.
-  test.skip('returns 409 DOCUMENT_EXISTS on second upload', async () => {
+  test('returns 409 DOCUMENT_EXISTS on second upload and leaves stored file unchanged', async () => {
     await request(app)
       .post('/api/invoices/INV_0001/document').set(authHeader())
       .attach('file', FIXTURE_BYTES, { filename: 'sample.pdf', contentType: 'application/pdf' });
 
+    const secondBytes = Buffer.from('%PDF-1.4\nsecond document\n%%EOF');
     const res = await request(app)
       .post('/api/invoices/INV_0001/document').set(authHeader())
-      .attach('file', FIXTURE_BYTES, { filename: 'sample.pdf', contentType: 'application/pdf' });
+      .attach('file', secondBytes, { filename: 'second.pdf', contentType: 'application/pdf' });
 
     expect(res.status).toBe(409);
     expect(res.body.error).toBe('DOCUMENT_EXISTS');
+
+    const metaRes = await request(app).get('/api/invoices/INV_0001/document/meta');
+    expect(metaRes.body.data.sha256Hex).toBe(FIXTURE_SHA256);
+  });
+
+  test('replace=true replaces the document and returns 201 with new metadata', async () => {
+    await request(app)
+      .post('/api/invoices/INV_0001/document').set(authHeader())
+      .attach('file', FIXTURE_BYTES, { filename: 'sample.pdf', contentType: 'application/pdf' });
+
+    const replacementBytes = Buffer.from('%PDF-1.4\nreplacement document\n%%EOF');
+    const replacementSha = crypto.createHash('sha256').update(replacementBytes).digest('hex');
+    const res = await request(app)
+      .post('/api/invoices/INV_0001/document?replace=true').set(authHeader())
+      .attach('file', replacementBytes, { filename: 'replacement.pdf', contentType: 'application/pdf' });
+
+    expect(res.status).toBe(201);
+    expect(res.body.data.sha256Hex).toBe(replacementSha);
+    expect(res.body.data.sha256Hex).not.toBe(FIXTURE_SHA256);
+    expect(res.body.data.sizeBytes).toBe(replacementBytes.length);
+    expect(res.body.data.originalName).toBe('replacement.pdf');
+
+    const metaRes = await request(app).get('/api/invoices/INV_0001/document/meta');
+    expect(metaRes.body.data.sha256Hex).toBe(replacementSha);
+    expect(metaRes.body.data.attestationHash).toBe(replacementSha);
   });
 
   test('returns 400 when no file is provided', async () => {
@@ -795,6 +820,13 @@ describe('openapi.json: document routes are present', () => {
     const postOp = spec.paths['/api/invoices/{id}/document'].post;
     expect(postOp.requestBody.content['multipart/form-data']).toBeDefined();
     expect(postOp.requestBody.content['multipart/form-data'].schema.properties.file).toBeDefined();
+  });
+
+  test('POST document documents replace query parameter', () => {
+    const postOp = spec.paths['/api/invoices/{id}/document'].post;
+    const replaceParam = postOp.parameters.find((p) => p.name === 'replace' && p.in === 'query');
+    expect(replaceParam).toBeDefined();
+    expect(replaceParam.schema.type).toBe('boolean');
   });
 
   test('spec documents 201, 400, 404, 409, 413, 415, 422 on POST document', () => {
