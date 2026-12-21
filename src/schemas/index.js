@@ -9,6 +9,7 @@ const { z } = require('zod');
 const { extendZodWithOpenApi, OpenAPIRegistry } = require('@asteasolutions/zod-to-openapi');
 const { StrKey } = require('@stellar/stellar-sdk');
 const { STATUSES, normalizeIdentity } = require('../data/store');
+const { ACTIONS } = require('../domain/invoice-state');
 const { parseAmount } = require('../lib/money');
 
 // Money on the API boundary: a decimal string (preferred) or a JSON number,
@@ -213,6 +214,12 @@ const Invoice = registry.register(
       yieldBps: z.number().int().openapi({ example: 800 }),
       dueDate: z.string().openapi({ format: 'date', example: '2027-01-17' }),
       status: z.enum(STATUSES),
+      allowedActions: z
+        .array(z.enum(ACTIONS))
+        .openapi({
+          description: 'Next actions a client may offer for this invoice. `fund` is omitted once the invoice is past its due date.',
+          example: ['fund', 'upload_document', 'cancel'],
+        }),
       escrowContractId: z.string().nullable().openapi({ description: 'Verified linked escrow contract (null when off-chain)' }),
       onChain: z.boolean().openapi({ description: 'Derived from escrowContractId !== null', readOnly: true }),
       createdAt: z.string().openapi({ format: 'date-time' }),
