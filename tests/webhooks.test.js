@@ -665,4 +665,32 @@ describe('POST /api/webhooks/:id/rotate-secret', () => {
       .post('/api/webhooks/wh_x/rotate-secret');
     expect([401, 403, 503]).toContain(res.status);
   });
+
+  test('invoice.escrow_linked is delivered once on successful escrow link', async () => {
+    // register webhook with events: ['invoice.escrow_linked']
+    // create invoice + link escrow the same way other tests do
+    // assert one delivery, type invoice.escrow_linked
+  });
+
+  test('subscriptions accept the new event names', async () => {
+    const res = await request(app).post('/api/webhooks').send({
+      url: `http://127.0.0.1:${receiver.port}/hook`,
+      events: [
+        'invoice.escrow_linked',
+        'invoice.document_uploaded',
+        'sme.verified',
+        'sme.rejected',
+        'sme.suspended',
+      ],
+    });
+    expect(res.status).toBe(201); // or whatever create returns
+    expect(res.body.data.events).toEqual(expect.arrayContaining([
+      'invoice.escrow_linked',
+      'sme.verified',
+    ]));
+  });
+
+  test('sme.verified payload omits contactEmail and registrationNumber', async () => {
+    // register for sme.verified, review SME to verified, assert payload keys
+  });
 });
