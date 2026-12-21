@@ -155,6 +155,54 @@ describe('chain-sync.applyEvents', () => {
     expect(second.ignoredReasons.duplicate).toBe(1);
   });
 
+  describe('payout allocations', () => {
+    const claim = (id, investor, extra = {}) => ({
+      ...evt({ id, type: 'investor_payout_claimed', ledger: 200, data: investor ? { investor } : {} }), ...extra,
+    });
+
+    test('settled records allocations and audits their totals', () => {
+      const inv = linkInvoice('INV_0003');
+      chainSync.applyEvents([evt({ id: 'pa-settle', type: 'settled' })]);
+      const rows = store.listPayouts(inv.id);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ investor: contributions.DEMO_INVESTOR, claimed: false });
+      const entry = auditLog.auditLog.entries().find((e) => e.metadata?.eventId === 'pa-settle');
+      expect(entry.metadata.payouts).toMatchObject({ principal: '42000', coupon: '3024', investors: 1 });
+    });
+
+    test('claim marks only that investor claimed, is audited, and replays are duplicates', () => {
+      const inv = linkInvoice('INV_0002');
+      store.fund(inv, 7000, 'GOTHER');
+      const res = chainSync.applyEvents([
+        claim('pa-claim', 'GOTHER', { ledgerClosedAt: '2026-12-31T00:00:00Z', txHash: 'abc' }),
+        evt({ id: 'pa-settle', type: 'settled', ledger: 100 }),
+      ]);
+      expect(res.applied).toBe(2);
+      expect(store.getPayout(inv.id, 'GOTHER')).toMatchObject({
+        claimed: true, claimedAt: '2026-12-31T00:00:00Z', claimTxHash: 'abc',
+      });
+      expect(store.getPayout(inv.id, contributions.DEMO_INVESTOR).claimed).toBe(false);
+      const entry = auditLog.auditLog.entries().find((e) => e.metadata?.eventId === 'pa-claim');
+      expect(entry).toMatchObject({ actor: 'indexer', metadata: { investor: 'GOTHER', payoutMinor: '74550000000' } });
+
+      // Applied event ids are lost on restart; the persisted claim still blocks a replay.
+      chainSync.resetAppliedIdsForTests();
+      const replay = chainSync.applyEvents([claim('pa-claim', 'GOTHER', { txHash: 'other' })]);
+      expect(replay.ignoredReasons.duplicate).toBe(1);
+      expect(store.getPayout(inv.id, 'GOTHER').claimTxHash).toBe('abc');
+    });
+
+    test('claims that cannot be matched are ignored with a reason', () => {
+      linkInvoice('INV_0003');
+      const early = chainSync.applyEvents([claim('pa-early', contributions.DEMO_INVESTOR)]);
+      expect(early.ignoredReasons.stateConflict).toBe(1);
+      const res = chainSync.applyEvents([
+        evt({ id: 'pa-settle', type: 'settled' }), claim('pa-none'), claim('pa-unknown', 'GNOBODY'),
+      ]);
+      expect(res.ignoredReasons).toEqual({ malformedData: 1, unknownAllocation: 1 });
+    });
+  });
+
   test('refunded flips status to cancelled and emits invoice.cancelled', () => {
     const inv = linkInvoice('INV_0003');
     const received = [];

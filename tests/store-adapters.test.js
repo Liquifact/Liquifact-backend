@@ -134,6 +134,25 @@ function runContractSuite(adapterName, createAdapter) {
       expect(open.status).toBe('cancelled');
     });
 
+    test('settling stores payout allocations and claims update them', () => {
+      const funded = adapter.getInvoice('INV_0003');
+      expect(adapter.listPayoutsByInvoice(funded.id)).toEqual([]);
+      adapter.settleInvoice(funded, { protocolFeeBps: 50 });
+
+      const [row] = adapter.listPayoutsByInvoice(funded.id);
+      // 42000 + 3024 coupon = 45024 gross; 0.5% fee = 225.12.
+      expect(row).toMatchObject({ feeMinor: 2251200000n, payoutMinor: 447988800000n, claimed: false });
+      expect(adapter.getPayout(funded.id, 'GNOBODY')).toBeUndefined();
+
+      adapter.markPayoutClaimed(row, { txHash: 'tx' });
+      expect(adapter.getPayout(funded.id, row.investor)).toMatchObject({
+        claimed: true, claimedAt: expect.any(String), claimTxHash: 'tx',
+      });
+
+      adapter.reset();
+      expect(adapter.listPayoutsByInvoice(funded.id)).toEqual([]);
+    });
+
     test('linkEscrow links contractId and rejects conflicts', () => {
       const inv = adapter.createInvoice({
         sme: 'Escrow SME',
@@ -206,6 +225,24 @@ describe('Storage Adapters', () => {
       expect(typeof reloadedInv.amountMinor).toBe('bigint');
       expect(reloadedInv.amount).toBe('1234567.8901234');
       expect(reloadedInv.invoiceNumber).toBe('PERSIST-100');
+    });
+
+    test('payout allocations round-trip across restarts and default to empty in older files', async () => {
+      const adapter1 = new JsonFileAdapter({ filePath: tmpFile });
+      adapter1.settleInvoice(adapter1.getInvoice('INV_0003'), { protocolFeeBps: 33 });
+      adapter1.markPayoutClaimed(adapter1.listPayoutsByInvoice('INV_0003')[0], { txHash: 'tx' });
+      await adapter1.flush();
+
+      const adapter2 = new JsonFileAdapter({ filePath: tmpFile });
+      expect(adapter2.payoutAllocations).toEqual(adapter1.payoutAllocations);
+      expect(typeof adapter2.listPayoutsByInvoice('INV_0003')[0].payoutMinor).toBe('bigint');
+
+      const older = JSON.parse(fs.readFileSync(tmpFile, 'utf8'));
+      delete older.payoutAllocations;
+      fs.writeFileSync(tmpFile, JSON.stringify(older));
+      const adapter3 = new JsonFileAdapter({ filePath: tmpFile });
+      expect(adapter3.getInvoice('INV_0003').status).toBe('settled');
+      expect(adapter3.listPayoutsByInvoice('INV_0003')).toEqual([]);
     });
 
     test('duplicate-invoice detection works after file reload', async () => {

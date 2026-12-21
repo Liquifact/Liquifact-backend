@@ -8,6 +8,7 @@
 const assert = require('node:assert');
 const { formatAmount, toMinorUnits, parseAmount } = require('../lib/money');
 const config = require('../config');
+const { allocatePayouts } = require('../domain/returns');
 const {
   STATUS,
   STATUSES,
@@ -207,6 +208,7 @@ class MemoryAdapter {
     this.filePath = options.filePath || null;
     this.invoices = [];
     this.contributions = [];
+    this.payoutAllocations = [];
     this.invoicesById = new Map();
     this.exactIndex = new Map();
     this.fuzzyIndex = new Map();
@@ -329,8 +331,18 @@ class MemoryAdapter {
     return invoice;
   }
 
-  settleInvoice(invoice) {
-    invoice.status = assertTransition(invoice?.status, ACTION.SETTLE);
+  /**
+   * Settles an invoice and records its payout allocations in the same write.
+   *
+   * @param {object} invoice funded invoice record
+   * @param {{ protocolFeeBps?: number }} [options]
+   * @returns {object} the settled invoice
+   */
+  settleInvoice(invoice, { protocolFeeBps = config.protocolFeeBps } = {}) {
+    const targetStatus = assertTransition(invoice?.status, ACTION.SETTLE);
+    // Allocate before flipping the status so a failure leaves the invoice unsettled.
+    this.recordPayoutAllocations(invoice, { protocolFeeBps });
+    invoice.status = targetStatus;
     this.persist();
     return invoice;
   }
@@ -387,11 +399,51 @@ class MemoryAdapter {
     return item;
   }
 
+  // ── Payout allocations ─────────────────────────────────────────────────────
+
+  recordPayoutAllocations(invoice, { protocolFeeBps, createdAt = new Date().toISOString() }) {
+    const rows = allocatePayouts({
+      contributions: this.listContributionsByInvoice(invoice.id),
+      yieldBps: invoice.yieldBps,
+      protocolFeeBps,
+    });
+    for (const row of rows) {
+      this.payoutAllocations.push({
+        invoiceId: invoice.id,
+        ...row,
+        createdAt,
+        claimed: false,
+        claimedAt: null,
+        claimTxHash: null,
+      });
+    }
+  }
+
+  listPayoutsByInvoice(invoiceId) {
+    return this.payoutAllocations.filter((a) => a.invoiceId === invoiceId);
+  }
+
+  getPayout(invoiceId, investor) {
+    return this.payoutAllocations.find((a) => a.invoiceId === invoiceId && a.investor === investor);
+  }
+
+  markPayoutClaimed(allocation, { claimedAt = new Date().toISOString(), txHash = null } = {}) {
+    allocation.claimed = true;
+    allocation.claimedAt = claimedAt;
+    allocation.claimTxHash = txHash;
+    this.persist();
+    return allocation;
+  }
+
   // ── Lifecycle ──────────────────────────────────────────────────────────────
 
   reset() {
     this.contributions = seedContributions();
     this.invoices = seedInvoices().map((record) => withDerivedOnChain(withMoney(record)));
+    this.payoutAllocations = [];
+    for (const invoice of this.invoices.filter((inv) => inv.status === STATUS.SETTLED)) {
+      this.recordPayoutAllocations(invoice, { protocolFeeBps: 0, createdAt: `${invoice.dueDate}T00:00:00.000Z` });
+    }
     this.rebuildIndexes();
     this.persist();
   }
