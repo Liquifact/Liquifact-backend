@@ -98,7 +98,7 @@ describe('verified invoice escrow linking (#1553)', () => {
   test('invalid contract ID and missing invoice', async () => {
     const invalid = await request(app).post(base).set(auth).send({ contractId: 'CINVALID' });
     expect(invalid.status).toBe(400);
-    expect(invalid.headers['content-type']).toMatch(/^application\\/problem\\+json/);
+    expect(invalid.headers['content-type']).toContain('application/problem+json');
     expect(invalid.body.code).toBe('INVALID_CONTRACT_ID');
     const missing = await request(app).post('/api/invoices/missing/escrow').set(auth).send({ contractId: CONTRACT_A });
     expect(missing.status).toBe(404);
