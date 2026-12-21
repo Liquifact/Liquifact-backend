@@ -20,6 +20,7 @@ const { getReadiness } = require('./services/readiness');
 const { accessLogMiddleware } = require('./middleware/access-log');
 const { registry, CONTENT_TYPE: METRICS_CONTENT_TYPE, bodySizeLimitRejectionsTotal } = require('./metrics/registry');
 const { metricsMiddleware, requireMetricsAuth } = require('./middleware/metrics');
+const { mountRouter } = require('./utils/mountRouter');
 
 const app = express();
 app.use(accessLogMiddleware);
@@ -125,7 +126,9 @@ const ENDPOINTS = [
   { method: 'POST', path: '/api/smes/:id/review', description: 'Review an SME: verify | reject | suspend (admin)' },
   { method: 'POST', path: '/api/webhooks', description: 'Register a webhook subscription (admin)' },
   { method: 'GET', path: '/api/webhooks', description: 'List webhook subscriptions (admin)' },
+  { method: 'GET', path: '/api/webhooks/:id', description: 'Get a webhook subscription (admin)' },
   { method: 'POST', path: '/api/webhooks/:id/enable', description: 'Re-enable a webhook subscription (admin)' },
+  { method: 'POST', path: '/api/webhooks/:id/rotate-secret', description: 'Rotate a webhook signing secret (admin)' },
   { method: 'DELETE', path: '/api/webhooks/:id', description: 'Remove a webhook subscription (admin)' },
   { method: 'GET', path: '/api/webhooks/:id/deliveries', description: 'Last 50 delivery records for a webhook (admin)' },
   { method: 'POST', path: '/api/webhooks/:id/deliveries/:deliveryId/replay', description: 'Replay a webhook delivery (admin)' },
@@ -191,22 +194,22 @@ app.get('/errors/:code', (req, res) => {
   res.json({ code: req.params.code, ...entry, type: `${ERROR_BASE_URI}${req.params.code}` });
 });
 
-app.use('/api/invoices', require('./routes/invoices'));
-app.use('/api/audit', require('./routes/audit'));
-app.use('/api/investors', require('./routes/investors'));
-app.use('/api/invoices/:id/document', require('./routes/invoiceDocument'));
-app.use('/api/escrow', require('./routes/escrow'));
-app.use('/api/reconciliation', require('./routes/reconciliation'));
-app.use('/api/webhooks', require('./routes/webhooks'));
-app.use('/api/smes', require('./routes/smes'));
+mountRouter(app, '/api/invoices', require('./routes/invoices'));
+mountRouter(app, '/api/audit', require('./routes/audit'));
+mountRouter(app, '/api/investors', require('./routes/investors'));
+mountRouter(app, '/api/invoices/:id/document', require('./routes/invoiceDocument'));
+mountRouter(app, '/api/escrow', require('./routes/escrow'));
+mountRouter(app, '/api/reconciliation', require('./routes/reconciliation'));
+mountRouter(app, '/api/webhooks', require('./routes/webhooks'));
+mountRouter(app, '/api/smes', require('./routes/smes'));
 
 // Start webhook delivery listener (idempotent, safe to call multiple times)
 require('./webhooks/deliver').startListening();
 
 // Escrow event indexer routes (feat/escrow-event-indexer)
-app.use('/api/escrow/events', require('./routes/escrowEvents'));
-app.use('/api/internal/indexer', require('./routes/indexerTrigger'));
-app.use('/api/internal/reconciliation', require('./routes/reconciliationTrigger'));
+mountRouter(app, '/api/escrow/events', require('./routes/escrowEvents'));
+mountRouter(app, '/api/internal/indexer', require('./routes/indexerTrigger'));
+mountRouter(app, '/api/internal/reconciliation', require('./routes/reconciliationTrigger'));
 
 // 404 handler for unknown routes
 app.use((_req, _res, _next) => {

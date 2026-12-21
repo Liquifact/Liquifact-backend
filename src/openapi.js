@@ -1660,6 +1660,52 @@ function createSpec(baseUrl) {
           },
         },
       },
+      '/api/internal/indexer/run': {
+        post: {
+          tags: ['Internal'],
+          summary: 'Trigger one escrow event indexer pass',
+          description:
+            'Pages through Soroban RPC events, persists the indexer cursor, and returns a run summary. ' +
+            'Protected by Bearer CRON_SECRET; returns 404 when CRON_SECRET is unset.',
+          security: [{ cronBearer: [] }],
+          requestBody: {
+            required: false,
+            ...json({
+              type: 'object',
+              properties: {
+                maxPages: { type: 'integer', minimum: 1, maximum: 20, default: 5 },
+              },
+            }),
+          },
+          responses: {
+            200: {
+              description: 'Indexer run completed',
+              ...json({
+                type: 'object',
+                properties: {
+                  ingested: { type: 'integer' },
+                  skipped: { type: 'integer' },
+                  applied: { type: 'integer' },
+                  ignored: { type: 'integer' },
+                  decodeFailures: { type: 'integer' },
+                  cursor: { type: 'string', nullable: true },
+                  cursors: {
+                    type: 'object',
+                    additionalProperties: { type: 'string', nullable: true },
+                  },
+                  contracts: { type: 'array', items: { type: 'string' } },
+                  latestLedger: { type: 'integer' },
+                },
+              }),
+            },
+            400: { description: 'Invalid maxPages (must be an integer from 1 to 20)', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
+            401: { description: 'Missing or invalid CRON_SECRET bearer token', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
+            404: { description: 'Endpoint not available (CRON_SECRET not configured)', ...json(ErrorBody) },
+            409: { description: 'An indexer run is already in progress', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
+            500: { description: 'Indexer run failed', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
+          },
+        },
+      },
       '/api/smes': {
         get: {
           tags: ['SMEs'],
@@ -1812,6 +1858,20 @@ function createSpec(baseUrl) {
         },
       },
       '/api/webhooks/{id}': {
+        get: {
+          tags: ['Webhooks'],
+          summary: 'Get a webhook subscription',
+          security: adminSecurity,
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: {
+            200: {
+              description: 'Webhook subscription (secret not included)',
+              ...json({ type: 'object', properties: { data: WebhookSubscription } }),
+            },
+            404: { description: 'Webhook not found', ...json(ErrorBody) },
+            ...adminErrors,
+          },
+        },
         delete: {
           tags: ['Webhooks'],
           summary: 'Delete a webhook subscription',
@@ -1819,6 +1879,36 @@ function createSpec(baseUrl) {
           parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
           responses: {
             204: { description: 'Deleted' },
+            404: { description: 'Webhook not found', ...json(ErrorBody) },
+            ...adminErrors,
+          },
+        },
+      },
+      '/api/webhooks/{id}/rotate-secret': {
+        post: {
+          tags: ['Webhooks'],
+          summary: 'Rotate a webhook signing secret',
+          description: 'Returns the new secret exactly once; the previous secret stops signing immediately.',
+          security: adminSecurity,
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: {
+            200: {
+              description: 'Secret rotated; store the new secret securely',
+              ...json({
+                type: 'object',
+                properties: {
+                  data: {
+                    type: 'object',
+                    required: ['id', 'secret', 'rotatedAt'],
+                    properties: {
+                      id: { type: 'string' },
+                      secret: { type: 'string', description: 'Returned once; store securely' },
+                      rotatedAt: { type: 'string', format: 'date-time' },
+                    },
+                  },
+                },
+              }),
+            },
             404: { description: 'Webhook not found', ...json(ErrorBody) },
             ...adminErrors,
           },
