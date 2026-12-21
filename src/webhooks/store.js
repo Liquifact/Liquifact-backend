@@ -16,7 +16,6 @@
  */
 
 const crypto = require('crypto');
-
 const VALID_EVENTS = [
   'invoice.created',
   'invoice.funding_received',
@@ -24,6 +23,11 @@ const VALID_EVENTS = [
   'invoice.settled',
   'invoice.cancelled',
   'invoice.reconciliation_drift',
+  'invoice.escrow_linked',
+  'invoice.document_uploaded',
+  'sme.verified',
+  'sme.rejected',
+  'sme.suspended',
 ];
 const MAX_DELIVERIES_PER_WEBHOOK = 50;
 const MAX_RAW_BODY_BYTES = 64 * 1024;
