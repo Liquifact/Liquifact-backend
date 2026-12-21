@@ -1811,6 +1811,25 @@ function createSpec(baseUrl) {
           },
         },
       },
+      '/api/webhooks/{id}/ping': {
+        post: {
+          tags: ['Webhooks'],
+          summary: 'Send a signed test delivery to a webhook',
+          description: 'Queues a webhook.ping event signed with the webhook secret. Works for disabled webhooks and does not affect circuit-breaker state.',
+          security: adminSecurity,
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: {
+            202: {
+              description: 'Ping accepted and queued for asynchronous delivery',
+              ...json({ type: 'object', properties: { data: { type: 'object', properties: {
+                deliveryId: { type: 'string' }, eventId: { type: 'string' }, status: { type: 'string', enum: ['pending'] },
+              } } } }),
+            },
+            404: { description: 'Webhook not found', ...json(ErrorBody) },
+            ...adminErrors,
+          },
+        },
+      },
       '/api/webhooks/{id}': {
         delete: {
           tags: ['Webhooks'],
