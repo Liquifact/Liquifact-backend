@@ -26,6 +26,59 @@ const emitter = require('./emitter');
 const webhookQueue = require('./queue');
 const config = require('../config');
 
+function readPackageVersion() {
+  try {
+    const pkg = require('../../package.json');
+    if (pkg && typeof pkg.version === 'string' && pkg.version.trim() !== '') {
+      return pkg.version.trim();
+    }
+  } catch {
+    // Fall back to a safe placeholder if package metadata is unavailable.
+  }
+  return '0.0.0';
+}
+
+const PACKAGE_VERSION = readPackageVersion();
+
+/**
+ * Builds the outbound headers for a webhook delivery attempt.
+ *
+ * @param {object} opts
+ * @param {string} [opts.rawBody]
+ * @param {string} [opts.eventId]
+ * @param {string} [opts.eventType]
+ * @param {string} [opts.deliveryId]
+ * @param {number} [opts.attempt]
+ * @param {string} [opts.signatureHeader]
+ * @param {string} [opts.hostHeader]
+ * @returns {object}
+ */
+function buildDeliveryHeaders({
+  rawBody = '',
+  eventId,
+  eventType,
+  deliveryId,
+  attempt = 1,
+  signatureHeader,
+  hostHeader,
+} = {}) {
+  const body = rawBody == null ? '' : String(rawBody);
+  const headers = {
+    'Content-Type': 'application/json',
+    'Content-Length': Buffer.byteLength(body),
+    'LiquiFact-Signature': signatureHeader,
+    'LiquiFact-Event-Id': eventId,
+    'LiquiFact-Event-Type': eventType,
+    'LiquiFact-Delivery-Id': deliveryId,
+    'LiquiFact-Delivery-Attempt': String(attempt == null ? 1 : attempt),
+    'User-Agent': `LiquiFact-Webhooks/${PACKAGE_VERSION}`,
+  };
+  if (hostHeader != null && hostHeader !== '') {
+    headers.Host = hostHeader;
+  }
+  return headers;
+}
+
 const TIMEOUT_MS = 5000;
 const MAX_ATTEMPTS = 5;
 const RECONCILIATION_DRIFT_EVENT = 'invoice.reconciliation_drift';
@@ -127,9 +180,10 @@ const MAX_RESPONSE_BYTES = 1024 * 1024; // 1 MiB
  * @param {string} rawBody
  * @param {string} eventId
  * @param {string} signatureHeader
+ * @param {{ eventType?: string, deliveryId?: string, attempt?: number }} [meta]
  * @returns {Promise<{ status: number|null, durationMs: number, error?: string }>}
  */
-async function attempt(wh, rawBody, eventId, signatureHeader) {
+async function attempt(wh, rawBody, eventId, signatureHeader, meta = {}) {
   const start = Date.now();
   try {
     const targetUrl = wh.url || wh.pinnedUrl;
@@ -158,13 +212,15 @@ async function attempt(wh, rawBody, eventId, signatureHeader) {
           port,
           path,
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Content-Length': Buffer.byteLength(rawBody),
-            'LiquiFact-Signature': signatureHeader,
-            'LiquiFact-Event-Id': eventId,
-            Host: resolved.hostHeader,
-          },
+          headers: buildDeliveryHeaders({
+            rawBody,
+            eventId,
+            eventType: meta.eventType,
+            deliveryId: meta.deliveryId,
+            attempt: meta.attempt,
+            signatureHeader,
+            hostHeader: resolved.hostHeader,
+          }),
           // TLS: certificate verified against real hostname (not the IP).
           servername: isHttp ? undefined : hostname,
           // Connect to the IP we just validated; do not trust a second DNS lookup.
@@ -234,7 +290,11 @@ function executeDelivery(wh, deliveryRecord, rawBody, signatureHeader) {
     deliveryRecord,
     task: async () => {
       attemptCount++;
-      const result = await attempt(wh, rawBody, deliveryRecord.eventId, signatureHeader);
+      const result = await attempt(wh, rawBody, deliveryRecord.eventId, signatureHeader, {
+        eventType: deliveryRecord.eventType,
+        deliveryId: deliveryRecord.deliveryId,
+        attempt: attemptCount,
+      });
       const { retryAfterMs, ...publicResult } = result;
       const attemptLog = { attempt: attemptCount, ...publicResult };
       deliveryRecord.attempts.push(attemptLog);
@@ -417,6 +477,7 @@ module.exports = {
   dispatch,
   startListening,
   buildEnvelope,
+  buildDeliveryHeaders,
   deliverToWebhook,
   replayDelivery,
   sleep,
