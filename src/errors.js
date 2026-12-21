@@ -250,6 +250,16 @@ const ERROR_CATALOG = {
     status: 409,
     description: 'An indexer run is already in progress; retry the request later.',
   },
+  INDEXER_RUN_FAILED: {
+    title: 'Indexer Run Failed',
+    status: 500,
+    description: 'The indexer run failed unexpectedly; check the server logs for details.',
+  },
+  RECONCILIATION_RUN_FAILED: {
+    title: 'Reconciliation Run Failed',
+    status: 500,
+    description: 'The reconciliation run failed unexpectedly; check the server logs for details.',
+  },
   IDEMPOTENCY_KEY_REQUIRED: {
     title: 'Idempotency Key Required',
     status: 400,
