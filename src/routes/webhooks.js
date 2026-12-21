@@ -10,6 +10,7 @@
  *   POST   /api/webhooks                                 Register a new subscription
  *   GET    /api/webhooks                                 List all subscriptions
  *   POST   /api/webhooks/:id/enable                      Re-enable a subscription
+ *   PATCH  /api/webhooks/:id                             Update URL and/or events
  *   DELETE /api/webhooks/:id                             Remove a subscription
  *   GET    /api/webhooks/:id/deliveries                  Last 50 delivery records
  *   POST   /api/webhooks/:id/deliveries/:deliveryId/replay  Replay a delivery
@@ -119,6 +120,69 @@ router.get('/:id', requireAdminToken, (req, res) => {
     return res.status(404).json({ error: 'Webhook not found' });
   }
   return res.json({ data: wh });
+});
+
+// ---------------------------------------------------------------------------
+// PATCH /api/webhooks/:id
+// Updates url and/or events in place. Keeps id, secret and delivery history;
+// a new URL is re-validated against the SSRF rules before it is stored.
+// ---------------------------------------------------------------------------
+
+router.patch('/:id', requireAdminToken, mutatingLimiter, async (req, res) => {
+  const body = req.body || {};
+  const hasUrl = Object.prototype.hasOwnProperty.call(body, 'url');
+  const hasEvents = Object.prototype.hasOwnProperty.call(body, 'events');
+  if (!hasUrl && !hasEvents) {
+    return res.status(400).json({ error: 'url and/or events must be provided' });
+  }
+
+  const updates = {};
+
+  if (hasEvents) {
+    if (!Array.isArray(body.events) || body.events.length === 0) {
+      return res.status(400).json({ error: 'events must be a non-empty array' });
+    }
+    const uniqueEvents = [...new Set(body.events)];
+    const invalid = uniqueEvents.filter((event) => !webhookStore.VALID_EVENTS.includes(event));
+    if (invalid.length > 0) {
+      return res.status(400).json({
+        error: `unknown event types: ${invalid.join(', ')}. Valid: ${webhookStore.VALID_EVENTS.join(', ')}`,
+        code: 'VALIDATION_FAILED',
+      });
+    }
+    updates.events = uniqueEvents;
+  }
+
+  if (hasUrl) {
+    if (typeof body.url !== 'string' || !body.url.trim()) {
+      return res.status(400).json({ error: 'url must be a non-empty string' });
+    }
+    let urlMeta;
+    try {
+      urlMeta = await validateWebhookUrl(body.url.trim());
+    } catch (err) {
+      return res.status(400).json({ error: `invalid webhook URL: ${err.message}` });
+    }
+    updates.url = urlMeta.url;
+    updates.pinnedUrl = urlMeta.pinnedUrl;
+    updates.host = urlMeta.host;
+  }
+
+  const updated = webhookStore.updateWebhook(req.params.id, updates);
+  if (!updated) {
+    return res.status(404).json({ error: 'Webhook not found', code: 'WEBHOOK_NOT_FOUND' });
+  }
+
+  if (typeof req.audit === 'function') {
+    req.audit({
+      action: 'webhook.update',
+      resourceType: 'webhook',
+      resourceId: req.params.id,
+      outcome: 'success',
+      statusCode: 200,
+    });
+  }
+  return res.json({ data: updated });
 });
 
 // ---------------------------------------------------------------------------

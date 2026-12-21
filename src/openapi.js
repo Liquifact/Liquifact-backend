@@ -504,6 +504,7 @@ const WebhookSubscription = {
     disabledAt: { type: 'string', format: 'date-time', nullable: true },
     disabledReason: { type: 'string', nullable: true },
     createdAt: { type: 'string', format: 'date-time' },
+    updatedAt: { type: 'string', format: 'date-time', description: 'Last URL/events update, when one has occurred' },
   },
 };
 
@@ -1812,6 +1813,50 @@ function createSpec(baseUrl) {
         },
       },
       '/api/webhooks/{id}': {
+        patch: {
+          tags: ['Webhooks'],
+          summary: 'Update a webhook subscription URL and/or events',
+          description:
+            'Requires `Authorization: Bearer <ADMIN_API_TOKEN>`. Changes the subscription in place: the id, ' +
+            'signing secret and delivery history are preserved. A new URL is re-validated against the SSRF ' +
+            'rules and its pinned IP/host are refreshed; private/reserved addresses are rejected with 400.',
+          security: adminSecurity,
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          requestBody: {
+            required: true,
+            ...json({
+              type: 'object',
+              minProperties: 1,
+              properties: {
+                url: {
+                  type: 'string',
+                  format: 'uri',
+                  description: 'New HTTPS endpoint (http only for localhost outside production). Re-validated for SSRF.',
+                  example: 'https://example.com/new-hook',
+                },
+                events: {
+                  type: 'array',
+                  minItems: 1,
+                  uniqueItems: true,
+                  items: {
+                    type: 'string',
+                    enum: ['invoice.created', 'invoice.funding_received', 'invoice.funded', 'invoice.settled', 'invoice.cancelled', 'invoice.reconciliation_drift'],
+                  },
+                  example: ['invoice.created', 'invoice.funded'],
+                },
+              },
+            }),
+          },
+          responses: {
+            200: {
+              description: 'Subscription updated; id, secret and deliveries unchanged',
+              ...json({ type: 'object', properties: { data: WebhookSubscription } }),
+            },
+            400: { description: 'Validation failed (bad URL, SSRF, invalid events, empty body)', ...json(ErrorBody) },
+            404: { description: 'Webhook not found', ...json(ErrorBody) },
+            ...adminErrors,
+          },
+        },
         delete: {
           tags: ['Webhooks'],
           summary: 'Delete a webhook subscription',

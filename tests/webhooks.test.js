@@ -666,3 +666,138 @@ describe('POST /api/webhooks/:id/rotate-secret', () => {
     expect([401, 403, 503]).toContain(res.status);
   });
 });
+
+// ===========================================================================
+// PATCH /api/webhooks/:id  (issue #1772)
+// ===========================================================================
+
+describe('PATCH /api/webhooks/:id', () => {
+  const ADMIN = 'patch-admin-token';
+  let original;
+
+  beforeAll(() => {
+    original = process.env.ADMIN_API_TOKEN;
+    process.env.ADMIN_API_TOKEN = ADMIN;
+  });
+  afterAll(() => {
+    if (original === undefined) { delete process.env.ADMIN_API_TOKEN; }
+    else { process.env.ADMIN_API_TOKEN = original; }
+  });
+  beforeEach(() => { webhookStore.reset(); });
+
+  function createSubscription(events = ['invoice.created']) {
+    return webhookStore.createWebhook({
+      url: 'https://example.com/hook',
+      pinnedUrl: 'https://93.184.216.34/hook',
+      host: 'example.com',
+      events,
+    });
+  }
+
+  test('updates events, de-duplicates, and keeps the id', async () => {
+    const created = createSubscription();
+    const res = await request(app)
+      .patch(`/api/webhooks/${created.id}`)
+      .set('Authorization', `Bearer ${ADMIN}`)
+      .send({ events: ['invoice.funded', 'invoice.settled', 'invoice.funded'] });
+
+    expect(res.status).toBe(200);
+    expect(res.body.data.id).toBe(created.id);
+    expect(res.body.data.events).toEqual(['invoice.funded', 'invoice.settled']);
+    expect(res.body.data.secret).toBeUndefined();
+    expect(res.body.data.updatedAt).toBeDefined();
+
+    const internal = webhookStore.getWebhookInternal(created.id);
+    expect(internal.secret).toBe(created.secret);
+    expect(internal.events).toEqual(['invoice.funded', 'invoice.settled']);
+  });
+
+  test('rejects unknown event types explicitly', async () => {
+    const created = createSubscription();
+    const res = await request(app)
+      .patch(`/api/webhooks/${created.id}`)
+      .set('Authorization', `Bearer ${ADMIN}`)
+      .send({ events: ['invoice.created', 'unknown.event'] });
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toContain('unknown event types: unknown.event');
+    expect(webhookStore.getWebhookInternal(created.id).events).toEqual(['invoice.created']);
+  });
+
+  test('rejects a private-IP URL with 400 and keeps the previous URL', async () => {
+    const created = createSubscription();
+    const res = await request(app)
+      .patch(`/api/webhooks/${created.id}`)
+      .set('Authorization', `Bearer ${ADMIN}`)
+      .send({ url: 'https://10.0.0.5/hook' });
+
+    expect(res.status).toBe(400);
+    const internal = webhookStore.getWebhookInternal(created.id);
+    expect(internal.url).toBe('https://example.com/hook');
+    expect(internal.pinnedUrl).toBe('https://93.184.216.34/hook');
+  });
+
+  test('updates URL, pinnedUrl and host together', async () => {
+    const created = createSubscription();
+    const res = await request(app)
+      .patch(`/api/webhooks/${created.id}`)
+      .set('Authorization', `Bearer ${ADMIN}`)
+      .send({ url: 'https://203.0.113.7/new-hook' });
+
+    expect(res.status).toBe(200);
+    const internal = webhookStore.getWebhookInternal(created.id);
+    expect(internal.url).toBe('https://203.0.113.7/new-hook');
+    expect(internal.pinnedUrl).toBe('https://203.0.113.7/new-hook');
+    expect(internal.host).toBe('203.0.113.7');
+    expect(internal.secret).toBe(created.secret);
+  });
+
+  test('keeps delivery history after an update', async () => {
+    const created = createSubscription();
+    webhookStore.appendDelivery(created.id, {
+      deliveryId: 'dlv_history',
+      eventId: 'evt_history',
+      eventType: 'invoice.created',
+      webhookId: created.id,
+      url: created.url,
+      attempts: [],
+      status: 'delivered',
+      createdAt: new Date().toISOString(),
+    });
+
+    const res = await request(app)
+      .patch(`/api/webhooks/${created.id}`)
+      .set('Authorization', `Bearer ${ADMIN}`)
+      .send({ events: ['invoice.settled'] });
+    expect(res.status).toBe(200);
+
+    const deliveries = await request(app)
+      .get(`/api/webhooks/${created.id}/deliveries`)
+      .set('Authorization', `Bearer ${ADMIN}`);
+    expect(deliveries.status).toBe(200);
+    expect(deliveries.body.data).toHaveLength(1);
+    expect(deliveries.body.data[0].deliveryId).toBe('dlv_history');
+  });
+
+  test('returns 400 for an empty body and 404 for an unknown id', async () => {
+    const created = createSubscription();
+    const empty = await request(app)
+      .patch(`/api/webhooks/${created.id}`)
+      .set('Authorization', `Bearer ${ADMIN}`)
+      .send({});
+    expect(empty.status).toBe(400);
+
+    const missing = await request(app)
+      .patch('/api/webhooks/wh_missing')
+      .set('Authorization', `Bearer ${ADMIN}`)
+      .send({ events: ['invoice.created'] });
+    expect(missing.status).toBe(404);
+  });
+
+  test('requires admin token', async () => {
+    const res = await request(app)
+      .patch('/api/webhooks/wh_x')
+      .send({ events: ['invoice.created'] });
+    expect([401, 403, 503]).toContain(res.status);
+  });
+});
