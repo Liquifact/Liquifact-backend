@@ -10,6 +10,7 @@
  *   POST   /api/webhooks                                 Register a new subscription
  *   GET    /api/webhooks                                 List all subscriptions
  *   POST   /api/webhooks/:id/enable                      Re-enable a subscription
+ *   POST   /api/webhooks/:id/rotate-secret               Rotate signing secret with grace window
  *   DELETE /api/webhooks/:id                             Remove a subscription
  *   GET    /api/webhooks/:id/deliveries                  Last 50 delivery records
  *   POST   /api/webhooks/:id/deliveries/:deliveryId/replay  Replay a delivery
@@ -134,7 +135,9 @@ router.delete('/:id', requireAdminToken, mutatingLimiter, (req, res) => {
 });
 // ---------------------------------------------------------------------------
 // POST /api/webhooks/:id/rotate-secret
-// Returns the new secret exactly once; old secret stops signing immediately.
+// Returns the new secret exactly once. The previous secret keeps signing for
+// `graceSeconds` (0-86400, default 3600) so receivers can rotate without
+// downtime; after the window only the new secret signs.
 // ---------------------------------------------------------------------------
 
 router.post('/:id/rotate-secret', requireAdminToken, mutatingLimiter, (req, res) => {
@@ -142,7 +145,20 @@ router.post('/:id/rotate-secret', requireAdminToken, mutatingLimiter, (req, res)
   if (!wh) {
     return res.status(404).json({ error: 'Webhook not found', code: 'WEBHOOK_NOT_FOUND' });
   }
-  const rotated = webhookStore.rotateSecret(req.params.id);
+
+  let graceSeconds = 3600;
+  if (req.body && req.body.graceSeconds !== undefined) {
+    if (!Number.isInteger(req.body.graceSeconds) ||
+        req.body.graceSeconds < 0 || req.body.graceSeconds > 86400) {
+      return res.status(400).json({
+        error: 'graceSeconds must be an integer between 0 and 86400',
+        code: 'VALIDATION_FAILED',
+      });
+    }
+    graceSeconds = req.body.graceSeconds;
+  }
+
+  const rotated = webhookStore.rotateSecret(req.params.id, graceSeconds);
   if (!rotated) {
     return res.status(404).json({ error: 'Webhook not found', code: 'WEBHOOK_NOT_FOUND' });
   }

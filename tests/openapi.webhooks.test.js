@@ -81,4 +81,17 @@ describe('OpenAPI spec includes webhook routes', () => {
     expect(post.security).toBeDefined();
     expect(post.security.length).toBeGreaterThan(0);
   });
+
+  test('/api/webhooks/{id}/rotate-secret documents the rotation grace window', () => {
+    const rotate = spec.paths['/api/webhooks/{id}/rotate-secret'].post;
+    expect(rotate).toBeDefined();
+    expect(rotate.description).toContain('v1=<new>,v1=<old>');
+    const grace = rotate.requestBody.content['application/json'].schema.properties.graceSeconds;
+    expect(grace.minimum).toBe(0);
+    expect(grace.maximum).toBe(86400);
+    expect(grace.default).toBe(3600);
+    expect(rotate.responses['200']).toBeDefined();
+    expect(rotate.responses['400']).toBeDefined();
+    expect(rotate.responses['404']).toBeDefined();
+  });
 });
