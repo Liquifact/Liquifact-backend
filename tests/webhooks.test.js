@@ -666,3 +666,53 @@ describe('POST /api/webhooks/:id/rotate-secret', () => {
     expect([401, 403, 503]).toContain(res.status);
   });
 });
+
+
+describe('webhook administration audit events (issue #1747)', () => {
+  const token = 'webhook-audit-admin';
+  beforeEach(() => {
+    webhookStore.reset();
+    require('../src/audit/audit-log').auditLog.resetForTests();
+    process.env.ADMIN_API_TOKEN = token;
+  });
+  afterEach(() => { delete process.env.ADMIN_API_TOKEN; });
+
+  function auditEntries() {
+    return require('../src/audit/audit-log').auditLog.entries();
+  }
+
+  test('records create and rejected create without storing URL or secret', async () => {
+    const created = await request(app).post('/api/webhooks')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ url: 'http://localhost:9999/private-hook', events: ['invoice.created'] });
+    expect(created.status).toBe(201);
+    const entry = auditEntries().find((item) => item.action === 'webhook.create');
+    expect(entry).toMatchObject({ resourceType: 'webhook', resourceId: created.body.data.id, outcome: 'success', statusCode: 201 });
+    expect(JSON.stringify(entry)).not.toContain(created.body.data.secret);
+    expect(JSON.stringify(entry)).not.toContain('private-hook');
+    expect(entry.metadata).toEqual({ host: 'localhost:9999' });
+
+    const rejected = await request(app).post('/api/webhooks')
+      .set('Authorization', `Bearer ${token}`).send({ url: 'not a url', events: ['invoice.created'] });
+    expect(rejected.status).toBe(400);
+    expect(auditEntries().filter((item) => item.action === 'webhook.create').some((item) => item.outcome === 'rejected' && item.statusCode === 400)).toBe(true);
+  });
+
+  test('records enable, delete, rotate-secret and rejected replay', async () => {
+    const wh = webhookStore.createWebhook({ url: 'http://localhost:9999/hook', pinnedUrl: 'http://127.0.0.1:9999/hook', host: 'localhost:9999', events: ['invoice.created'] });
+    const headers = { Authorization: `Bearer ${token}` };
+    expect((await request(app).post(`/api/webhooks/${wh.id}/enable`).set(headers)).status).toBe(200);
+    expect((await request(app).post(`/api/webhooks/${wh.id}/rotate-secret`).set(headers)).status).toBe(200);
+    expect((await request(app).post(`/api/webhooks/${wh.id}/deliveries/missing/replay`).set(headers)).status).toBe(404);
+    expect((await request(app).delete(`/api/webhooks/${wh.id}`).set(headers)).status).toBe(204);
+    const actions = auditEntries().map((item) => [item.action, item.outcome, item.statusCode]);
+    expect(actions).toEqual(expect.arrayContaining([
+      ['webhook.enable', 'success', 200],
+      ['webhook.rotate_secret', 'success', 200],
+      ['webhook.replay', 'rejected', 404],
+      ['webhook.delete', 'success', 204],
+    ]));
+    expect(JSON.stringify(auditEntries())).not.toContain(wh.secret);
+    expect(JSON.stringify(auditEntries())).not.toContain('127.0.0.1:9999');
+  });
+});
