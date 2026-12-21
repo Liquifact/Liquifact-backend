@@ -42,6 +42,27 @@ function pickField(obj, names) {
 }
 
 /**
+ * Parses an on-chain i128 stroop amount into a positive BigInt (minor units).
+ * Returns null for non-integer, non-positive, or unsafe numeric inputs.
+ *
+ * @param {unknown} raw
+ * @returns {bigint|null}
+ */
+function parseStroops(raw) {
+  if (typeof raw === 'bigint') {
+    return raw > 0n ? raw : null;
+  }
+  if (typeof raw === 'number') {
+    return Number.isSafeInteger(raw) && raw > 0 ? BigInt(raw) : null;
+  }
+  if (typeof raw === 'string' && /^\d+$/.test(raw)) {
+    const val = BigInt(raw);
+    return val > 0n ? val : null;
+  }
+  return null;
+}
+
+/**
  * @param {object[]} events decoded events (any order)
  * @param {object} [opts]
  * @param {object} [opts.data]          invoice store (default: ../data/store)
@@ -87,11 +108,12 @@ function applyEvents(events, opts = {}) {
         if (terminal) { summary.ignored += 1; bumpIgnore('stateConflict'); continue; }
         const investor = pickField(evt.data, ['investor', 'investor_address', 'from', 'sender']);
         const rawAmount = pickField(evt.data, ['amount', 'amount_minor', 'amountMinor', 'amount_i128', 'amt']);
-        if (!investor || rawAmount === undefined) {
+        const amountMinor = parseStroops(rawAmount);
+        if (!investor || amountMinor === null) {
           summary.ignored += 1; bumpIgnore('malformedData'); continue;
         }
         try {
-          data.fund(invoice, Number(rawAmount), String(investor));
+          data.fund(invoice, amountMinor, String(investor));
         } catch {
           summary.ignored += 1; bumpIgnore('fundRejected'); continue;
         }
