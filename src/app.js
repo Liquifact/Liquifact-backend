@@ -114,6 +114,8 @@ const ENDPOINTS = [
   { method: 'POST', path: '/api/escrow/attestations/verify', description: 'Verify a document digest against on-chain attestations' },
   { method: 'GET', path: '/errors/:code', description: 'Error catalog entry by code' },
   { method: 'GET', path: '/api/escrow/events', description: 'Query decoded escrow contract events (paginated)' },
+  { method: 'GET', path: '/api/escrow/events/quarantine', description: 'List quarantined undecodable escrow events (admin, paginated)' },
+  { method: 'POST', path: '/api/escrow/events/quarantine/:id/retry', description: 'Re-decode and ingest a quarantined escrow event (admin)' },
   { method: 'POST', path: '/api/internal/indexer/run', description: 'Manually trigger escrow event indexer (internal, Bearer CRON_SECRET)' },
   { method: 'POST', path: '/api/internal/reconciliation/run', description: 'Run scheduled reconciliation and emit drift alerts (internal, Bearer CRON_SECRET)' },
   { method: 'GET', path: '/api/reconciliation', description: 'Reconcile all on-chain invoices against escrow state' },
