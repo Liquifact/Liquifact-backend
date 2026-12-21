@@ -403,12 +403,11 @@ function startListening() {
     return;
   }
   listening = true;
-  emitter.on('invoice.created', (invoice) => dispatch('invoice.created', invoice));
-  emitter.on('invoice.funding_received', (invoice) => dispatch('invoice.funding_received', invoice));
-  emitter.on('invoice.funded', (invoice) => dispatch('invoice.funded', invoice));
-  emitter.on('invoice.settled', (invoice) => dispatch('invoice.settled', invoice));
-  emitter.on('invoice.cancelled', (invoice) => dispatch('invoice.cancelled', invoice));
-  emitter.on(RECONCILIATION_DRIFT_EVENT, (invoice) =>
+  emitter.on('invoice.escrow_linked', (invoice) => dispatch('invoice.escrow_linked', invoice));
+  emitter.on('invoice.document_uploaded', (payload) => dispatch('invoice.document_uploaded', payload));
+  emitter.on('sme.verified', (sme) => dispatch('sme.verified', sme));
+  emitter.on('sme.rejected', (sme) => dispatch('sme.rejected', sme));
+  emitter.on('sme.suspended', (sme) => dispatch('sme.suspended', sme));
     dispatch(RECONCILIATION_DRIFT_EVENT, invoice));
 }
 
