@@ -510,6 +510,7 @@ function loadConfig(env = process.env) {
     txWaitMs,
     protocolFeeBps,
     indexerStateFile: env.INDEXER_STATE_FILE?.trim() || null,
+    documentStoreDir: env.DOCUMENT_STORE_DIR?.trim() || null,
     shutdownTimeoutMs,
     logLevel,
     auditMaxEntries: envInt(env.AUDIT_MAX_ENTRIES, 10000, 1),
