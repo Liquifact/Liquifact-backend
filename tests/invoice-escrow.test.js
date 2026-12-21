@@ -7,6 +7,7 @@ const app = require('../src/app');
 const store = require('../src/data/store');
 const escrowReader = require('../src/routes/escrow');
 const { exactStroops } = require('../src/routes/invoices');
+const { auditLog } = require('../src/audit/audit-log');
 
 const CONTRACT_A = StrKey.encodeContract(Buffer.alloc(32, 5));
 const CONTRACT_B = StrKey.encodeContract(Buffer.alloc(32, 6));
@@ -26,6 +27,7 @@ const terms = (overrides = {}) => ({
 let read;
 beforeEach(() => {
   store.reset();
+  auditLog.resetForTests();
   process.env.ADMIN_API_TOKEN = token;
   read = jest.spyOn(escrowReader, 'readEscrowOnChain').mockResolvedValue({ native: terms() });
 });
@@ -56,6 +58,7 @@ describe('verified invoice escrow linking (#1553)', () => {
     read.mockResolvedValue({ native: terms(change) });
     const res = await request(app).post(base).set(auth).send({ contractId: CONTRACT_A });
     expect(res.status).toBe(422);
+    expect(res.headers['content-type']).toMatch(/^application\\/problem\\+json/);
     expect(res.body.code).toBe('ESCROW_TERMS_MISMATCH');
     expect(res.body.mismatches).toEqual(expect.arrayContaining([expect.objectContaining({ field })]));
     expect(store.get('INV_0002').onChain).toBe(false);
@@ -66,6 +69,7 @@ describe('verified invoice escrow linking (#1553)', () => {
     for (const contractId of [CONTRACT_A, CONTRACT_B]) {
       const res = await request(app).post(base).set(auth).send({ contractId });
       expect(res.status).toBe(422);
+      expect(res.headers['content-type']).toMatch(/^application\\/problem\\+json/);
       expect(res.body.code).toBe('ESCROW_NOT_FOUND');
     }
   });
@@ -78,6 +82,7 @@ describe('verified invoice escrow linking (#1553)', () => {
     expect(read).not.toHaveBeenCalled();
     const different = await request(app).post(base).set(auth).send({ contractId: CONTRACT_B });
     expect(different.status).toBe(409);
+    expect(different.headers['content-type']).toMatch(/^application\\/problem\\+json/);
     expect(different.body.code).toBe('ALREADY_LINKED');
   });
 
@@ -85,6 +90,7 @@ describe('verified invoice escrow linking (#1553)', () => {
     store.linkEscrow(store.get('INV_0003'), CONTRACT_A);
     const res = await request(app).post(base).set(auth).send({ contractId: CONTRACT_A });
     expect(res.status).toBe(409);
+    expect(res.headers['content-type']).toMatch(/^application\\/problem\\+json/);
     expect(res.body.code).toBe('CONTRACT_IN_USE');
     expect(read).not.toHaveBeenCalled();
   });
@@ -92,6 +98,7 @@ describe('verified invoice escrow linking (#1553)', () => {
   test('invalid contract ID and missing invoice', async () => {
     const invalid = await request(app).post(base).set(auth).send({ contractId: 'CINVALID' });
     expect(invalid.status).toBe(400);
+    expect(invalid.headers['content-type']).toMatch(/^application\\/problem\\+json/);
     expect(invalid.body.code).toBe('INVALID_CONTRACT_ID');
     const missing = await request(app).post('/api/invoices/missing/escrow').set(auth).send({ contractId: CONTRACT_A });
     expect(missing.status).toBe(404);
@@ -113,7 +120,26 @@ describe('verified invoice escrow linking (#1553)', () => {
   test('GET unlinked invoice returns NOT_LINKED', async () => {
     const res = await request(app).get(base);
     expect(res.status).toBe(404);
+    expect(res.headers['content-type']).toMatch(/^application\\/problem\\+json/);
     expect(res.body.code).toBe('NOT_LINKED');
+  });
+
+  test('every rejected escrow link is audited with its catalog code, including RPC failures', async () => {
+    read.mockRejectedValueOnce(new Error('private RPC details'));
+    const invalid = await request(app).post(base).set(auth).send({ contractId: 'CINVALID' });
+    const rpc = await request(app).post(base).set(auth).send({ contractId: CONTRACT_A });
+    const mismatch = await request(app).post(base).set(auth).send({ contractId: CONTRACT_B });
+    expect(invalid.status).toBe(400);
+    expect(rpc.status).toBe(422);
+    expect(rpc.text).not.toContain('private RPC details');
+    expect(mismatch.status).toBe(200);
+
+    const entries = auditLog.entries().filter((entry) => entry.action === 'invoice.escrow.link');
+    expect(entries.map((entry) => [entry.outcome, entry.statusCode, entry.metadata.code])).toEqual([
+      ['rejected', 400, 'INVALID_CONTRACT_ID'],
+      ['rejected', 422, 'ESCROW_NOT_FOUND'],
+      ['success', 200, undefined],
+    ]);
   });
 
   test('newly created invoice can become onChain after verification', async () => {
@@ -144,10 +170,12 @@ describe('verified invoice escrow linking (#1553)', () => {
     const paths = res.body.paths['/api/invoices/{id}/escrow'];
     expect(paths.post.requestBody.content['application/json'].schema.properties.contractId).toBeDefined();
     expect(paths.post.security).toEqual([{ adminBearer: [] }]);
-    for (const status of ['200', '400', '401', '404', '409', '422', '503']) {
+    for (const status of ['200', '400', '401', '404', '409', '412', '422', '428', '503']) {
       expect(paths.post.responses[status]).toBeDefined();
     }
     for (const status of ['200', '404', '422']) { expect(paths.get.responses[status]).toBeDefined(); }
+    expect(paths.post.responses['422'].content['application/problem+json']).toBeDefined();
+    expect(paths.get.responses['404'].content['application/problem+json']).toBeDefined();
     expect(res.body.components.schemas).toHaveProperty('Invoice');
     expect(res.body.components.schemas).toHaveProperty('Escrow');
     expect(res.body.components.schemas).toHaveProperty('LinkError');
