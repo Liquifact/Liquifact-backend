@@ -32,8 +32,29 @@ const MAX_DOCUMENT_BYTES = parseInt(process.env.MAX_DOCUMENT_BYTES || '', 10) ||
 /** PDF magic-byte header: %PDF- */
 const PDF_MAGIC = Buffer.from('%PDF-');
 
-/** Byte scan strings that indicate active JavaScript / Launch actions */
-const UNSAFE_PATTERNS = ['/JavaScript', '/JS', '/Launch'];
+/**
+ * Blocklist of PDF name objects that indicate active content, auto-run actions,
+ * embedded payloads, or external form/data actions.
+ */
+const UNSAFE_PDF_NAMES = new Set([
+  'JavaScript',
+  'JS',
+  'Launch',
+  'OpenAction',
+  'AA',
+  'EmbeddedFile',
+  'RichMedia',
+  'SubmitForm',
+  'ImportData',
+]);
+
+/**
+ * Matches PDF name objects per ISO 32000-1 §7.3.5: a leading '/' followed by
+ * one or more regular characters (anything other than PDF whitespace or
+ * delimiter characters).
+ */
+// eslint-disable-next-line no-control-regex
+const PDF_NAME_RE = /\/([^\x00\t\n\f\r ()<>[\]{}/%]+)/g;
 
 // ── Multer setup (memory storage, single file) ─────────────────────────────
 
@@ -65,7 +86,17 @@ function sanitiseName(name) {
 }
 
 /**
- * Validate a PDF buffer by magic bytes and trailer.
+ * Decode #xx hexadecimal escapes in a PDF name token (ISO 32000-1 §7.3.5).
+ *
+ * @param {string} raw - Raw PDF name without the leading '/'.
+ * @returns {string} Decoded name.
+ */
+function decodePdfName(raw) {
+  return raw.replace(/#([0-9A-Fa-f]{2})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+}
+
+/**
+ * Validate a PDF buffer by magic bytes, trailer, and active-content name scan.
  *
  * @param {Buffer} buf - File bytes.
  * @returns {{ ok: boolean, reason?: string }}
@@ -79,9 +110,12 @@ function validatePdf(buf) {
     return { ok: false, reason: 'File does not contain %%EOF trailer in the last 1 KiB' };
   }
   const content = buf.toString('latin1');
-  for (const pattern of UNSAFE_PATTERNS) {
-    if (content.includes(pattern)) {
-      return { ok: false, reason: `Unsafe PDF: contains '${pattern}' action` };
+  PDF_NAME_RE.lastIndex = 0;
+  let match;
+  while ((match = PDF_NAME_RE.exec(content)) !== null) {
+    const decoded = decodePdfName(match[1]);
+    if (UNSAFE_PDF_NAMES.has(decoded)) {
+      return { ok: false, reason: `Unsafe PDF: contains '/${decoded}' action` };
     }
   }
   return { ok: true };
