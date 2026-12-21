@@ -1,64 +1,109 @@
 'use strict';
 
 /**
- * Retry and backoff tests for the delivery engine.
+ * Retry, backoff, replay and production transport tests for the delivery engine.
  *
- * Uses Jest fake timers and mocked fetch to control retry timing without
- * waiting for real delays.
+ * Uses the test-only transport seam (setTransportForTests) plus Jest fake
+ * timers to control retry timing without real network calls.
  */
 
+const https = require('https');
+const { EventEmitter } = require('events');
 const request = require('supertest');
+
+jest.mock('../src/webhooks/ssrf', () => ({
+  resolveAndValidateForDelivery: jest.fn(async (url) => ({
+    address: '93.184.216.34',
+    family: 4,
+    hostHeader: new URL(url).host,
+  })),
+}));
+
 const app = require('../src/app');
 const webhookStore = require('../src/webhooks/store');
-const { deliverToWebhook } = require('../src/webhooks/deliver');
+const { resolveAndValidateForDelivery } = require('../src/webhooks/ssrf');
+const {
+  deliverToWebhook,
+  setTransportForTests,
+  queue,
+} = require('../src/webhooks/deliver');
 const { verifySignature } = require('../src/webhooks/signature');
 
-// TODO(ci): re-enable — deliveries never complete since webhooks moved to the DNS-pinned HTTPS client (#1728); tests mock global fetch and time out
-describe.skip('delivery retries', () => {
+async function flushMicrotasks(ticks = 20) {
+  for (let i = 0; i < ticks; i++) {
+    await Promise.resolve();
+  }
+}
+
+async function driveDelivery(promise, rounds = 30) {
+  let settled = false;
+  promise.then(() => { settled = true; }, () => { settled = true; });
+  for (let i = 0; i < rounds && !settled; i++) {
+    await flushMicrotasks();
+    jest.runOnlyPendingTimers();
+  }
+  await promise;
+}
+
+function createExampleWebhook(events = ['invoice.created']) {
+  const created = webhookStore.createWebhook({
+    url: 'https://example.com/hook',
+    pinnedUrl: 'https://93.184.216.34/hook',
+    host: 'example.com',
+    events,
+  });
+  return { created, internal: webhookStore.getWebhookInternal(created.id) };
+}
+
+describe('delivery retries', () => {
+  let transport;
+
   beforeEach(() => {
     webhookStore.reset();
+    queue.reset();
+    transport = jest.fn();
     jest.useFakeTimers();
+    resolveAndValidateForDelivery.mockClear();
+    setTransportForTests(transport);
   });
 
   afterEach(() => {
+    setTransportForTests(null);
+    queue.reset();
     jest.useRealTimers();
     jest.restoreAllMocks();
   });
 
   test('500, 500, 200 → 3 attempts, status delivered', async () => {
-    // Use store's createWebhook to get a proper record, then override the internal fetch
-    const { createWebhook } = webhookStore;
-    const created = createWebhook({
-      url: 'https://example.com/hook',
-      pinnedUrl: 'https://93.184.216.34/hook',
-      host: 'example.com',
-      events: ['invoice.created'],
-    });
-    const internal = webhookStore.getWebhookInternal(created.id);
+    const { created, internal } = createExampleWebhook();
 
     let callCount = 0;
-    jest.spyOn(global, 'fetch').mockImplementation(async () => {
+    transport.mockImplementation(async () => {
       callCount++;
-      if (callCount <= 2) {
-        return { status: 500 };
-      }
-      return { status: 200 };
+      return { status: callCount <= 2 ? 500 : 200, headers: {} };
     });
 
-    // Run delivery — advances fake timers for each retry delay
-    const deliveryPromise = deliverToWebhook(internal, 'invoice.created', { id: 'INV_TEST' });
+    await driveDelivery(deliverToWebhook(internal, 'invoice.created', { id: 'INV_TEST' }));
 
-    // Drain timers for all retry delays (up to 5 attempts worth)
-    // We need to advance past each setTimeout in the retry loop
-    for (let i = 0; i < 10; i++) {
-      await Promise.resolve(); // flush microtasks
-      jest.runAllTimers();
-    }
-
-    await deliveryPromise;
+    expect(transport).toHaveBeenCalledTimes(3);
+    const ctx = transport.mock.calls[0][0];
+    expect(ctx).toEqual({
+      url: 'https://example.com/hook',
+      pinnedAddress: '93.184.216.34',
+      headers: expect.objectContaining({
+        'Content-Type': 'application/json',
+        Host: 'example.com',
+        'LiquiFact-Signature': expect.any(String),
+        'LiquiFact-Event-Id': expect.any(String),
+      }),
+      body: expect.stringContaining('"id":"INV_TEST"'),
+      timeoutMs: 5000,
+    });
+    // SSRF re-validation runs before every attempt.
+    expect(resolveAndValidateForDelivery).toHaveBeenCalledTimes(3);
+    expect(resolveAndValidateForDelivery).toHaveBeenCalledWith('https://example.com/hook');
 
     const log = webhookStore.getDeliveries(created.id);
-    expect(log).toBeDefined();
     expect(log.length).toBeGreaterThan(0);
 
     const record = log[0];
@@ -70,82 +115,41 @@ describe.skip('delivery retries', () => {
   });
 
   test('all 5 attempts fail → delivery status is failed', async () => {
-    const { createWebhook } = webhookStore;
-    const created = createWebhook({
-      url: 'https://example.com/hook',
-      pinnedUrl: 'https://93.184.216.34/hook',
-      host: 'example.com',
-      events: ['invoice.created'],
-    });
-    const internal = webhookStore.getWebhookInternal(created.id);
+    const { created, internal } = createExampleWebhook();
+    transport.mockResolvedValue({ status: 500, headers: {} });
 
-    jest.spyOn(global, 'fetch').mockResolvedValue({ status: 500 });
-
-    const deliveryPromise = deliverToWebhook(internal, 'invoice.created', { id: 'INV_FAIL' });
-
-    for (let i = 0; i < 15; i++) {
-      await Promise.resolve();
-      jest.runAllTimers();
-    }
-
-    await deliveryPromise;
+    await driveDelivery(deliverToWebhook(internal, 'invoice.created', { id: 'INV_FAIL' }));
 
     const log = webhookStore.getDeliveries(created.id);
     const record = log[0];
+    expect(transport).toHaveBeenCalledTimes(5);
+    expect(resolveAndValidateForDelivery).toHaveBeenCalledTimes(5);
     expect(record.attempts.length).toBe(5);
     expect(record.status).toBe('failed');
+    expect(record.reason).toBe('attempts_exhausted');
   });
 
-  test('network error (fetch throws) is recorded as attempt with error field', async () => {
-    const { createWebhook } = webhookStore;
-    const created = createWebhook({
-      url: 'https://example.com/hook',
-      pinnedUrl: 'https://93.184.216.34/hook',
-      host: 'example.com',
-      events: ['invoice.funded'],
-    });
-    const internal = webhookStore.getWebhookInternal(created.id);
+  test('network error (transport rejects) is recorded as attempt with error field', async () => {
+    const { created, internal } = createExampleWebhook(['invoice.funded']);
+    transport.mockRejectedValue(new Error('ECONNREFUSED'));
 
-    jest.spyOn(global, 'fetch').mockRejectedValue(new Error('ECONNREFUSED'));
-
-    const deliveryPromise = deliverToWebhook(internal, 'invoice.funded', { id: 'INV_NET' });
-
-    for (let i = 0; i < 15; i++) {
-      await Promise.resolve();
-      jest.runAllTimers();
-    }
-
-    await deliveryPromise;
+    await driveDelivery(deliverToWebhook(internal, 'invoice.funded', { id: 'INV_NET' }));
 
     const log = webhookStore.getDeliveries(created.id);
     const record = log[0];
+    expect(transport).toHaveBeenCalledTimes(5);
     expect(record.attempts.length).toBe(5);
     expect(record.attempts[0].error).toMatch(/ECONNREFUSED/);
     expect(record.status).toBe('failed');
   });
 
   test('410 permanent: exactly one attempt, reason permanent_4xx', async () => {
-    const created = webhookStore.createWebhook({
-      url: 'https://example.com/hook',
-      pinnedUrl: 'https://93.184.216.34/hook',
-      host: 'example.com',
-      events: ['invoice.created'],
-    });
-    const internal = webhookStore.getWebhookInternal(created.id);
+    const { created, internal } = createExampleWebhook();
+    transport.mockResolvedValue({ status: 410, headers: {} });
 
-    const fetchMock = jest.spyOn(global, 'fetch').mockResolvedValue({
-      status: 410,
-      headers: { get: () => null },
-    });
+    await driveDelivery(deliverToWebhook(internal, 'invoice.created', { id: 'INV_410' }));
 
-    const deliveryPromise = deliverToWebhook(internal, 'invoice.created', { id: 'INV_410' });
-    for (let i = 0; i < 10; i++) {
-      await Promise.resolve();
-      jest.runAllTimers();
-    }
-    await deliveryPromise;
-
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(transport).toHaveBeenCalledTimes(1);
     const record = webhookStore.getDeliveries(created.id)[0];
     expect(record.status).toBe('failed');
     expect(record.reason).toBe('permanent_4xx');
@@ -153,107 +157,146 @@ describe.skip('delivery retries', () => {
   });
 
   test('400 permanent: exactly one attempt (client error, not retryable)', async () => {
-    const created = webhookStore.createWebhook({
-      url: 'https://example.com/hook',
-      pinnedUrl: 'https://93.184.216.34/hook',
-      host: 'example.com',
-      events: ['invoice.created'],
-    });
-    const internal = webhookStore.getWebhookInternal(created.id);
+    const { created, internal } = createExampleWebhook();
+    transport.mockResolvedValue({ status: 400, headers: {} });
 
-    const fetchMock = jest.spyOn(global, 'fetch').mockResolvedValue({
-      status: 400,
-      headers: { get: () => null },
-    });
+    await driveDelivery(deliverToWebhook(internal, 'invoice.created', { id: 'INV_400' }));
 
-    const deliveryPromise = deliverToWebhook(internal, 'invoice.created', { id: 'INV_400' });
-    for (let i = 0; i < 10; i++) {
-      await Promise.resolve();
-      jest.runAllTimers();
-    }
-    await deliveryPromise;
-
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(transport).toHaveBeenCalledTimes(1);
     expect(webhookStore.getDeliveries(created.id)[0].reason).toBe('permanent_4xx');
   });
 
   test('429 with Retry-After: 2 waits ~2s before retrying', async () => {
-    const created = webhookStore.createWebhook({
-      url: 'https://example.com/hook',
-      pinnedUrl: 'https://93.184.216.34/hook',
-      host: 'example.com',
-      events: ['invoice.created'],
-    });
-    const internal = webhookStore.getWebhookInternal(created.id);
+    const { created, internal } = createExampleWebhook();
 
     let calls = 0;
-    const fetchMock = jest.spyOn(global, 'fetch').mockImplementation(async () => {
+    transport.mockImplementation(async () => {
       calls += 1;
       if (calls === 1) {
-        return { status: 429, headers: { get: (h) => (h === 'retry-after' ? '2' : null) } };
+        return { status: 429, headers: { 'retry-after': '2' } };
       }
-      return { status: 200, headers: { get: () => null } };
+      return { status: 200, headers: {} };
     });
 
     const deliveryPromise = deliverToWebhook(internal, 'invoice.created', { id: 'INV_429' });
-    await Promise.resolve();
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await flushMicrotasks();
+    expect(transport).toHaveBeenCalledTimes(1);
 
-    // Not yet: needs ~2000ms (with up to 25% jitter, so advance generously but less than jitter could stretch past 2000+500)
+    // Not yet: needs ~2000ms (with up to 25% jitter).
     jest.advanceTimersByTime(1900);
-    await Promise.resolve();
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await flushMicrotasks();
+    expect(transport).toHaveBeenCalledTimes(1);
 
-    // Now it should fire (2500 covers jitter up to +25% of 2000)
+    // 2600ms covers jitter up to +25% of 2000ms.
     jest.advanceTimersByTime(700);
-    for (let i = 0; i < 5; i++) {
-      await Promise.resolve();
-      jest.runAllTimers();
-    }
-    await deliveryPromise;
+    await driveDelivery(deliveryPromise);
 
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(transport).toHaveBeenCalledTimes(2);
     expect(webhookStore.getDeliveries(created.id)[0].status).toBe('delivered');
   });
 
   test('Retry-After HTTP-date is honored', async () => {
-    const created = webhookStore.createWebhook({
-      url: 'https://example.com/hook',
-      pinnedUrl: 'https://93.184.216.34/hook',
-      host: 'example.com',
-      events: ['invoice.created'],
-    });
-    const internal = webhookStore.getWebhookInternal(created.id);
+    const { internal } = createExampleWebhook();
 
     let calls = 0;
     const dateInTwoSecs = new Date(Date.now() + 2000).toUTCString();
-    jest.spyOn(global, 'fetch').mockImplementation(async () => {
+    transport.mockImplementation(async () => {
       calls += 1;
       if (calls === 1) {
-        return { status: 503, headers: { get: (h) => (h === 'retry-after' ? dateInTwoSecs : null) } };
+        return { status: 503, headers: { 'retry-after': dateInTwoSecs } };
       }
-      return { status: 200, headers: { get: () => null } };
+      return { status: 200, headers: {} };
     });
 
     const deliveryPromise = deliverToWebhook(internal, 'invoice.created', { id: 'INV_DATE' });
+    await flushMicrotasks();
     jest.advanceTimersByTime(1000);
-    await Promise.resolve();
+    await flushMicrotasks();
     // Still within the Retry-After window (2s), so still 1 attempt.
     expect(calls).toBe(1);
 
     jest.advanceTimersByTime(2000);
-    for (let i = 0; i < 5; i++) {
-      await Promise.resolve();
-      jest.runAllTimers();
-    }
-    await deliveryPromise;
+    await driveDelivery(deliveryPromise);
     expect(calls).toBe(2);
+  });
+
+  test('seam rejection of non-function values guards against accidental wiring', () => {
+    expect(() => setTransportForTests('not-a-function')).toThrow(TypeError);
+  });
+});
+
+describe('production pinned HTTPS transport', () => {
+  beforeEach(() => {
+    webhookStore.reset();
+    queue.reset();
+    resolveAndValidateForDelivery.mockClear();
+    setTransportForTests(null);
+  });
+
+  afterEach(() => {
+    setTransportForTests(null);
+    queue.reset();
+    jest.restoreAllMocks();
+  });
+
+  test('attempt pins the resolved IP while keeping servername and Host', async () => {
+    const { created, internal } = createExampleWebhook();
+
+    let capturedOptions;
+    const requestSpy = jest.spyOn(https, 'request').mockImplementation((options, callback) => {
+      capturedOptions = options;
+      const req = new EventEmitter();
+      req.write = jest.fn();
+      req.destroy = jest.fn();
+      req.end = jest.fn(() => {
+        const res = new EventEmitter();
+        res.statusCode = 200;
+        res.headers = {};
+        callback(res);
+        res.emit('data', Buffer.from('ok'));
+        res.emit('end');
+      });
+      return req;
+    });
+
+    await deliverToWebhook(internal, 'invoice.created', { id: 'INV_PINNED' });
+
+    expect(requestSpy).toHaveBeenCalledTimes(1);
+    expect(resolveAndValidateForDelivery).toHaveBeenCalledWith('https://example.com/hook');
+    expect(capturedOptions).toMatchObject({
+      protocol: 'https:',
+      hostname: 'example.com',
+      port: 443,
+      path: '/hook',
+      method: 'POST',
+      timeout: 5000,
+      // TLS verification uses the original hostname, not the pinned IP.
+      servername: 'example.com',
+    });
+    expect(capturedOptions.headers).toMatchObject({
+      'Content-Type': 'application/json',
+      Host: 'example.com',
+    });
+    expect(capturedOptions.headers['LiquiFact-Event-Id']).toMatch(/^evt_[0-9a-f]+$/);
+    expect(capturedOptions.headers['LiquiFact-Signature']).toMatch(/^t=\d+,v1=[0-9a-f]+$/);
+
+    // The custom lookup must return the vetted IP rather than re-resolving DNS.
+    const lookupResult = await new Promise((resolve) => {
+      capturedOptions.lookup('example.com', {}, (err, address, family) => {
+        resolve({ err, address, family });
+      });
+    });
+    expect(lookupResult).toEqual({ err: null, address: '93.184.216.34', family: 4 });
+
+    const record = webhookStore.getDeliveries(created.id)[0];
+    expect(record.status).toBe('delivered');
   });
 });
 
 describe('manual webhook delivery replay', () => {
   const ADMIN_TOKEN = 'test-admin-token-webhook-replay';
   let originalAdminToken;
+  let transport;
 
   beforeAll(() => {
     originalAdminToken = process.env.ADMIN_API_TOKEN;
@@ -266,46 +309,38 @@ describe('manual webhook delivery replay', () => {
 
   beforeEach(() => {
     webhookStore.reset();
+    queue.reset();
+    transport = jest.fn();
+    setTransportForTests(transport);
   });
 
   afterEach(() => {
+    setTransportForTests(null);
+    queue.reset();
     jest.useRealTimers();
     jest.restoreAllMocks();
   });
 
-  // TODO(ci): re-enable — replayed delivery never completes under the DNS-pinned HTTPS client (#1728); test mocks global fetch
-  test.skip('POST /api/webhooks/:id/deliveries/:deliveryId/replay returns 202, preserves eventId, and re-signs with a fresh timestamp', async () => {
+  test('POST /api/webhooks/:id/deliveries/:deliveryId/replay returns 202, preserves eventId, and re-signs with a fresh timestamp', async () => {
     jest.useFakeTimers();
     jest.setSystemTime(new Date('2026-01-01T00:00:00.000Z'));
 
-    const created = webhookStore.createWebhook({
-      url: 'https://example.com/hook',
-      pinnedUrl: 'https://93.184.216.34/hook',
-      host: 'example.com',
-      events: ['invoice.created'],
-    });
-    const internal = webhookStore.getWebhookInternal(created.id);
+    const { created, internal } = createExampleWebhook();
+    transport.mockResolvedValue({ status: 500, headers: {} });
 
-    const fetchMock = jest.spyOn(global, 'fetch').mockResolvedValue({ status: 500 });
-
-    const deliveryPromise = deliverToWebhook(internal, 'invoice.created', { id: 'INV_REPLAY' });
-    for (let i = 0; i < 15; i++) {
-      await Promise.resolve();
-      jest.runAllTimers();
-    }
-    await deliveryPromise;
+    await driveDelivery(deliverToWebhook(internal, 'invoice.created', { id: 'INV_REPLAY' }));
 
     const originalRecord = webhookStore.getDeliveries(created.id)[0];
     expect(originalRecord.status).toBe('failed');
-    const originalSig = fetchMock.mock.calls[0][1].headers['LiquiFact-Signature'];
+    const originalSig = transport.mock.calls[0][0].headers['LiquiFact-Signature'];
     const originalTs = parseInt(originalSig.split(',')[0].split('=')[1], 10);
 
     // Advance wall-clock time so the replay must produce a fresh signature timestamp
     jest.useRealTimers();
     const nowSpy = jest.spyOn(Date, 'now').mockReturnValue(new Date('2026-01-01T00:10:00.000Z').getTime());
 
-    fetchMock.mockClear();
-    fetchMock.mockResolvedValue({ status: 200 });
+    transport.mockClear();
+    transport.mockResolvedValue({ status: 200, headers: {} });
 
     const res = await request(app)
       .post(`/api/webhooks/${created.id}/deliveries/${originalRecord.deliveryId}/replay`)
@@ -318,12 +353,18 @@ describe('manual webhook delivery replay', () => {
     expect(res.body.data.replayedFrom).toBe(originalRecord.deliveryId);
 
     // Allow async replay delivery to complete
-    await new Promise((r) => setTimeout(r, 20));
+    for (let i = 0; i < 100; i++) {
+      const head = webhookStore.getDeliveries(created.id)[0];
+      if (head.status === 'delivered') { break; }
+      await new Promise((r) => setTimeout(r, 10));
+    }
 
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    const [, init] = fetchMock.mock.calls[0];
+    expect(transport).toHaveBeenCalledTimes(1);
+    const init = transport.mock.calls[0][0];
     expect(init.headers['LiquiFact-Event-Id']).toBe(originalRecord.eventId);
     expect(init.body).toBe(originalRecord.rawBody);
+    expect(init.url).toBe('https://example.com/hook');
+    expect(init.pinnedAddress).toBe('93.184.216.34');
 
     const replaySig = init.headers['LiquiFact-Signature'];
     const replayTs = parseInt(replaySig.split(',')[0].split('=')[1], 10);
@@ -340,12 +381,7 @@ describe('manual webhook delivery replay', () => {
   });
 
   test('returns 404 for unknown webhook id or unknown delivery id', async () => {
-    const created = webhookStore.createWebhook({
-      url: 'https://example.com/hook',
-      pinnedUrl: 'https://93.184.216.34/hook',
-      host: 'example.com',
-      events: ['invoice.created'],
-    });
+    const { created } = createExampleWebhook();
 
     const unknownWh = await request(app)
       .post('/api/webhooks/wh_does_not_exist/deliveries/dlv_missing/replay')
@@ -359,12 +395,7 @@ describe('manual webhook delivery replay', () => {
   });
 
   test('returns 409 while the original delivery is still pending', async () => {
-    const created = webhookStore.createWebhook({
-      url: 'https://example.com/hook',
-      pinnedUrl: 'https://93.184.216.34/hook',
-      host: 'example.com',
-      events: ['invoice.created'],
-    });
+    const { created } = createExampleWebhook();
 
     const pendingRecord = {
       deliveryId: 'dlv_pending123456',
