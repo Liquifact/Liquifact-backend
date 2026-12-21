@@ -144,7 +144,9 @@ Liquifact supports modular storage backends for invoices and investor contributi
 
 - **MemoryAdapter (`src/data/memory-adapter.js`)**: Default in-memory store initialized with seed records.
 - **JsonFileAdapter (`src/data/json-file-adapter.js`)**: Enabled when `DATA_FILE` is set to a file path. Persists data as a JSON snapshot with:
-  - Exact BigInt string encoding for 7-decimal minor units (`amountMinor`, `fundedAmountMinor`)
+  - `schemaVersion` (currently `1`) at the top level; legacy files without `schemaVersion` are still accepted and loaded
+  - Every enumerable invoice field (`createdBy`, `smeId`, `version`, `document`, `invoiceNumber`, status, contract link, timestamps, etc.), excluding the derived getters `amount`, `fundedAmount` and `onChain` which are recomputed on load
+  - Exact BigInt string encoding for 7-decimal minor units (`amountMinor`, `fundedAmountMinor`) and any other BigInt values
   - Atomic POSIX file replacement via temporary write and rename
   - Debounced writes to prevent file I/O contention during bursts
   - Fast index reconstruction (exact and fuzzy duplicate indexes) on cold starts and reloads
