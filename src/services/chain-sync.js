@@ -21,6 +21,7 @@
 const defaultAuditLog = require('../audit/audit-log');
 const defaultEmitter = require('../webhooks/emitter');
 const defaultData = require('../data/store');
+const { presentInvoice } = require('../domain/invoice-presenter');
 
 /** Process-lifetime set of event ids already applied. */
 const appliedEventIds = new Set();
@@ -90,12 +91,16 @@ function applyEvents(events, opts = {}) {
         if (!investor || rawAmount === undefined) {
           summary.ignored += 1; bumpIgnore('malformedData'); continue;
         }
+        const previousStatus = invoice.status;
         try {
           data.fund(invoice, Number(rawAmount), String(investor));
         } catch {
           summary.ignored += 1; bumpIgnore('fundRejected'); continue;
         }
-        em.emit('invoice.funding_received', invoice);
+        em.emit('invoice.funding_received', presentInvoice(invoice));
+        if (previousStatus !== 'funded' && invoice.status === 'funded') {
+          em.emit('invoice.funded', presentInvoice(invoice));
+        }
         mutated = true;
         break;
       }
@@ -108,7 +113,6 @@ function applyEvents(events, opts = {}) {
         if (invoice.status !== 'funded') {
           summary.ignored += 1; bumpIgnore('stateConflict'); continue;
         }
-        em.emit('invoice.funded', invoice);
         mutated = true;
         break;
       }
@@ -116,7 +120,7 @@ function applyEvents(events, opts = {}) {
         if (invoice.status === 'settled') { summary.ignored += 1; bumpIgnore('duplicate'); continue; }
         if (invoice.status === 'cancelled') { summary.ignored += 1; bumpIgnore('stateConflict'); continue; }
         data.settle(invoice);
-        em.emit('invoice.settled', invoice);
+        em.emit('invoice.settled', presentInvoice(invoice));
         mutated = true;
         break;
       }
@@ -125,7 +129,7 @@ function applyEvents(events, opts = {}) {
         if (invoice.status === 'cancelled') { summary.ignored += 1; bumpIgnore('duplicate'); continue; }
         if (invoice.status === 'settled') { summary.ignored += 1; bumpIgnore('stateConflict'); continue; }
         data.cancel(invoice);
-        em.emit('invoice.cancelled', invoice);
+        em.emit('invoice.cancelled', presentInvoice(invoice));
         mutated = true;
         break;
       }
