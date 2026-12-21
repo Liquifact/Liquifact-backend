@@ -12,6 +12,13 @@ The `/api/webhooks` subscription API supports these invoice events:
 - `invoice.settled` — a funded invoice was successfully settled.
 - `invoice.cancelled` — an open or funded invoice was successfully cancelled.
 - `invoice.reconciliation_drift` — reconciliation detected an invoice drift.
+- - `invoice.escrow_linked` — invoice successfully linked to an on-chain escrow contract.
+- `invoice.document_uploaded` — invoice PDF uploaded (metadata only: hash, size, timestamps; no file bytes).
+- `sme.verified` — SME passed review.
+- `sme.rejected` — SME rejected in review.
+- `sme.suspended` — verified SME suspended.
+
+SME payloads never include `contactEmail` or `registrationNumber`.
 
 Settlement and cancellation events are emitted only after the invoice state
 transition succeeds. Rejected transitions do not emit an event. Deliveries use
