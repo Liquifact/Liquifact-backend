@@ -4,6 +4,37 @@
 The Audit Log Service manages immutable audit records for invoice mutations,
 backed by the `audit_log_events` table.
 
+## SME Onboarding & KYB Review Events
+
+SME registration and KYB review routes record lifecycle events in the same
+tamper-evident audit chain:
+
+| Action | Outcome | Status | Recorded context |
+| --- | --- | --- | --- |
+| `sme.create` | `success` | `201` | `resourceId` = SME id; `after.status` = `pending` |
+| `sme.create` | `rejected` | `409` | `metadata.code` = `SME_DUPLICATE` |
+| `sme.review` | `success` | `200` | `before.status`, `after.status`, `metadata.decision`, `metadata.noteLength` |
+| `sme.review` | `rejected` | `409` | `before.status`, `metadata.code` = `INVALID_TRANSITION`, `metadata.decision`, `metadata.noteLength` |
+| `sme.review` | `rejected` | `404` | `metadata.code` = `SME_NOT_FOUND`, `metadata.decision`, `metadata.noteLength` |
+
+`POST /api/smes` and `POST /api/smes/:id/review` validate request bodies
+strictly. Audit entries for these routes never include `contactEmail`,
+`registrationNumber`, or the free-text review `note`: only the note's character
+length is stored. This is enforced by projecting the audited fields explicitly
+rather than relying on `redact()` in `src/audit/audit-log.js`, which only strips
+secret-like field names and would otherwise retain those PII fields.
+
+Query SME review history through the admin-only audit API:
+
+```bash
+curl -H "Authorization: Bearer $ADMIN_API_TOKEN" \
+  "$BASE/api/audit?action=sme.review"
+```
+
+The audit log also records `auth.denied` entries when a request to these routes
+fails authentication or role authorization, following the same rules as invoice
+routes.
+
 ## Page Size Cap
 
 `getAuditLogs` enforces a hard maximum page size of **100 records** per query
