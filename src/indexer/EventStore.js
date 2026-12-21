@@ -188,5 +188,4 @@ function createEventStore({ maxEvents = DEFAULT_MAX_EVENTS, onAppend } = {}) {
 /** Singleton store shared across the process lifetime. */
 const defaultStore = createEventStore();
 
-module.exports = { createEventStore, defaultStore, DEFAULT_MAX_EVENTS };
-module.exports = { createEventStore, defaultStore, DEFAULT_CURSOR_KEY };
+module.exports = { createEventStore, defaultStore, DEFAULT_MAX_EVENTS, DEFAULT_CURSOR_KEY };

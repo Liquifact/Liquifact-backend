@@ -6,8 +6,16 @@ const { randomUUID } = require('crypto');
 const { createEventStore, DEFAULT_MAX_EVENTS } = require('./EventStore');
 const logger = require('../logger');
 
+/** Page size for walking the retained events (the maximum `query()` allows). */
+const SNAPSHOT_PAGE_SIZE = 200;
+
 /**
- * Create an EventStore backed by an append-only NDJSON log and atomic cursor file.
+ * Create an EventStore backed by an NDJSON log and atomic cursor file.
+ *
+ * Events are appended to the log. Once it holds more than `2 * maxEvents` lines
+ * it is compacted: rewritten with only the retained events. All file access is
+ * synchronous, so an in-process append can never interleave with a compaction.
+ * The log must have a single writer; do not open the same path twice.
  *
  * @param {object} options
  * @param {string} options.path - Path to the event log (cursor is stored beside it).
@@ -21,20 +29,90 @@ function createFileEventStore({ path: filePath, maxEvents = DEFAULT_MAX_EVENTS }
 
   const resolvedPath = path.resolve(filePath);
   const cursorPath = `${resolvedPath}.cursor`;
+  // Fixed name, so a temp file orphaned by a crash is overwritten, not accumulated.
+  const compactionPath = `${resolvedPath}.compact.tmp`;
+  const maxLines = 2 * maxEvents;
   fs.mkdirSync(path.dirname(resolvedPath), { recursive: true });
+
+  let loading = true;
+  let lineCount = 0;
+  let compactAbove = maxLines;
 
   const store = createEventStore({
     maxEvents,
     onAppend: (event) => {
+      if (loading) {return;} // replayed events are already in the log
       const record = JSON.stringify(event);
       if (record === undefined) {
         throw new TypeError('Indexer event could not be serialized');
       }
       fs.appendFileSync(resolvedPath, `${record}\n`, 'utf8');
+      lineCount++;
     },
   });
   loadEvents();
+  loading = false;
+  compactIfOversized();
   loadCursor();
+
+  function append(events) {
+    if (!Array.isArray(events)) {return 0;}
+    let appended = 0;
+    // One at a time, so a large batch cannot push the log past its limit.
+    for (const event of events) {
+      appended += store.append([event]);
+      compactIfOversized();
+    }
+    return appended;
+  }
+
+  function retainedEvents() {
+    const retained = [];
+    let after;
+    do {
+      const page = store.query({ limit: SNAPSHOT_PAGE_SIZE, after });
+      retained.push(...page.data);
+      after = page.nextCursor === null ? null : String(page.nextCursor);
+    } while (after !== null);
+    return retained;
+  }
+
+  function compactIfOversized() {
+    if (lineCount <= compactAbove) {return;}
+
+    const before = lineCount;
+    try {
+      const retained = retainedEvents();
+      const contents = retained.map((event) => `${JSON.stringify(event)}\n`).join('');
+      const { mode } = fs.statSync(resolvedPath);
+      // Flush before renaming so a crash leaves either the old or the new log.
+      const descriptor = fs.openSync(compactionPath, 'w', mode);
+      try {
+        fs.writeFileSync(descriptor, contents, 'utf8');
+        fs.fsyncSync(descriptor);
+      } finally {
+        fs.closeSync(descriptor);
+      }
+      fs.renameSync(compactionPath, resolvedPath);
+      lineCount = retained.length;
+      compactAbove = maxLines;
+      logger.info('Compacted indexer event log', {
+        path: resolvedPath,
+        before,
+        after: lineCount,
+      });
+    } catch (err) {
+      // The old log is intact and still being appended to, so ingestion can go
+      // on. Wait for another maxEvents lines rather than retry on every append.
+      compactAbove = lineCount + maxEvents;
+      fs.rmSync(compactionPath, { force: true });
+      logger.error('Failed to compact indexer event log', {
+        path: resolvedPath,
+        lines: before,
+        error: err.message,
+      });
+    }
+  }
 
   function loadEvents() {
     let contents;
@@ -47,6 +125,8 @@ function createFileEventStore({ path: filePath, maxEvents = DEFAULT_MAX_EVENTS }
 
     const hasTrailingNewline = contents.endsWith('\n');
     const lines = contents.split('\n');
+    // Corrupt, blank and truncated lines occupy the file too, so count them all.
+    lineCount = hasTrailingNewline || contents.length === 0 ? lines.length - 1 : lines.length;
     if (hasTrailingNewline) {lines.pop();}
     else if (contents.length > 0) {
       lines.pop();
@@ -110,6 +190,8 @@ function createFileEventStore({ path: filePath, maxEvents = DEFAULT_MAX_EVENTS }
   function clear() {
     store.clear();
     fs.writeFileSync(resolvedPath, '', 'utf8');
+    lineCount = 0;
+    compactAbove = maxLines;
     try {
       fs.unlinkSync(cursorPath);
     } catch (err) {
@@ -118,7 +200,7 @@ function createFileEventStore({ path: filePath, maxEvents = DEFAULT_MAX_EVENTS }
   }
 
   return {
-    append: store.append,
+    append,
     query: store.query,
     getCursor: store.getCursor,
     setCursor,
