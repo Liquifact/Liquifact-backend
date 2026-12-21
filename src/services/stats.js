@@ -3,6 +3,7 @@
 const { STATUSES } = require('../data/store');
 const { parseDecimal, rescale } = require('../utils/decimal');
 const { formatAmount } = require('../lib/money');
+const { daysOverdue } = require('../domain/invoice-overdue');
 
 function invoiceMinor(invoice, minorKey, decimalKey) {
   if (typeof invoice[minorKey] === 'bigint') {
@@ -16,8 +17,12 @@ function computeStats(invoices, currency, now = new Date()) {
   const selected = currency ? invoices.filter((invoice) => invoice.currency === currency) : invoices;
   const byStatus = Object.fromEntries(STATUSES.map((status) => [status, 0]));
   const groups = new Map();
+  let overdue = 0;
   for (const invoice of selected) {
     byStatus[invoice.status] += 1;
+    if (daysOverdue(invoice) > 0) {
+      overdue += 1;
+    }
     if (!groups.has(invoice.currency)) {
       groups.set(invoice.currency, []);
     }
@@ -29,6 +34,8 @@ function computeStats(invoices, currency, now = new Date()) {
     let faceValue = 0n;
     let funded = 0n;
     let outstanding = 0n;
+    let overdueOutstanding = 0n;
+    let overdueCount = 0;
     let weightedYield = 0n;
     for (const row of active) {
       const amount = invoiceMinor(row, 'amountMinor', 'amount');
@@ -37,6 +44,10 @@ function computeStats(invoices, currency, now = new Date()) {
       funded += principal;
       if (row.status === 'funded') {
         outstanding += principal;
+        if (daysOverdue(row) > 0) {
+          overdueCount += 1;
+          overdueOutstanding += principal;
+        }
       }
       weightedYield += amount * BigInt(row.yieldBps);
     }
@@ -45,6 +56,8 @@ function computeStats(invoices, currency, now = new Date()) {
       faceValue: formatAmount(faceValue),
       funded: formatAmount(funded),
       outstanding: formatAmount(outstanding),
+      overdue: overdueCount,
+      overdueOutstanding: formatAmount(overdueOutstanding),
       weightedYieldBps: faceValue ? Number((2n * weightedYield + faceValue) / (2n * faceValue)) : 0,
     }];
   }));
@@ -63,6 +76,7 @@ function computeStats(invoices, currency, now = new Date()) {
   return {
     invoices: selected.length,
     open: byStatus.open,
+    overdue,
     byStatus,
     byCurrency,
     generatedAt: now.toISOString(),

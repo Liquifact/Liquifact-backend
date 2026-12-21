@@ -7,6 +7,8 @@ const store = require('../data/store');
 const { auditContext } = require('../audit/middleware');
 const contributions = require('../data/contributions');
 const { toMinor, fromMinor, couponMinor, daysBetween, daysToMaturity, annualisedBps } = require('../domain/returns');
+const { daysOverdue } = require('../domain/invoice-overdue');
+const { todayAsIso } = require('../utils/clock');
 const { STATUS, ACTION, canTransition } = require('../domain/invoice-state');
 const { ApiError, badRequest, notFound, conflict, unprocessable, sendProblem } = require('../errors');
 const { parseInvoiceQuery, queryInvoices, InvoiceQueryError } = require('../services/invoice-query');
@@ -78,17 +80,26 @@ function rejectPrecondition(req, res, rejection, action) {
 }
 
 /**
- * Adds the computed remainingCapacity field to an invoice representation.
+ * Adds computed capacity and overdue fields to an invoice representation.
  *
  * @param {object} invoice invoice record
- * @returns {object} invoice with remainingCapacity
+ * @returns {object} invoice with derived representation fields
  */
 function present(invoice) {
   if (!invoice) {
     return invoice;
   }
   // amount/fundedAmount are decimal strings (7 decimals, see lib/money.js).
-  return { ...invoice, version: invoice.version || 0, remainingCapacity: formatAmount(store.remaining(invoice)), decimals: 7 };
+  const today = todayAsIso();
+  const overdueDays = daysOverdue(invoice, today);
+  return {
+    ...invoice,
+    version: invoice.version || 0,
+    remainingCapacity: formatAmount(store.remaining(invoice)),
+    decimals: 7,
+    overdue: overdueDays > 0,
+    daysOverdue: overdueDays,
+  };
 }
 
 /**

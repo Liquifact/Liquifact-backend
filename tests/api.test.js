@@ -75,6 +75,8 @@ describe('system', () => {
     expect(fund.requestBody.content['application/json'].schema.properties.allowPartial).toBeDefined();
     const schemas = spec.body.components.schemas;
     expect(schemas.Invoice.properties.remainingCapacity).toBeDefined();
+    expect(schemas.Invoice.properties.overdue).toBeDefined();
+    expect(schemas.Invoice.properties.daysOverdue).toBeDefined();
     expect(schemas.FundingError).toBeDefined();
     expect(schemas.FundRequest).toBeDefined();
     expect(schemas.FundResponse).toBeDefined();

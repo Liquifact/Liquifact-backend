@@ -805,16 +805,18 @@ function createSpec(baseUrl) {
         get: {
           tags: ['System'],
           summary: 'Marketplace statistics grouped by asset (no FX conversion)',
+          description: 'Overdue counts and overdue outstanding principal include only funded invoices whose dueDate is before today UTC. Currencies are never combined.',
           parameters: [{ name: 'currency', in: 'query', schema: { type: 'string', pattern: '^[a-zA-Z0-9]{1,12}$' }, description: 'Exact asset code; an unknown valid code returns empty statistics. Repeated values are rejected.' }],
           responses: {
             200: {
               description: 'Statistics for the selected currency, or all currencies',
               ...json({
                 type: 'object',
-                required: ['invoices', 'open', 'byStatus', 'byCurrency', 'generatedAt', 'deprecated'],
+                required: ['invoices', 'open', 'overdue', 'byStatus', 'byCurrency', 'generatedAt', 'deprecated'],
                 properties: {
                   invoices: { type: 'integer', minimum: 0 },
                   open: { type: 'integer', minimum: 0 },
+                  overdue: { type: 'integer', minimum: 0, description: 'Count of funded invoices past their due date' },
                   byStatus: {
                     type: 'object',
                     required: ['open', 'funded', 'settled', 'cancelled'],
@@ -824,12 +826,14 @@ function createSpec(baseUrl) {
                     type: 'object',
                     additionalProperties: {
                       type: 'object',
-                      required: ['invoices', 'faceValue', 'funded', 'outstanding', 'weightedYieldBps'],
+                      required: ['invoices', 'faceValue', 'funded', 'outstanding', 'overdue', 'overdueOutstanding', 'weightedYieldBps'],
                       properties: {
                         invoices: { type: 'integer', minimum: 0, description: 'Includes cancelled invoices in this currency' },
                         faceValue: { type: 'string', pattern: '^\\d+(\\.\\d+)?$', description: 'Non-cancelled principal, as a decimal string' },
                         funded: { type: 'string', pattern: '^\\d+(\\.\\d+)?$', description: 'Non-cancelled funded principal' },
                         outstanding: { type: 'string', pattern: '^\\d+(\\.\\d+)?$', description: 'Funded principal of invoices currently in funded status' },
+                        overdue: { type: 'integer', minimum: 0, description: 'Funded invoices past their due date in this currency' },
+                        overdueOutstanding: { type: 'string', pattern: '^\\d+(\\.\\d+)?$', description: 'Funded principal of overdue invoices in this currency' },
                         weightedYieldBps: { type: 'integer', minimum: 0, maximum: 10000, description: 'Principal-weighted, rounded basis points; zero for zero principal' },
                       },
                     },
@@ -859,6 +863,7 @@ function createSpec(baseUrl) {
         get: {
           tags: ['Invoices'],
           summary: 'List invoices',
+          description: 'Each invoice includes derived `overdue` and `daysOverdue` fields. Use `overdue=true` to keep only funded invoices past their due date.',
           parameters: [
             { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 100, default: 20 } },
             { name: 'cursor', in: 'query', schema: { type: 'string', maxLength: 2048 }, description: 'Opaque base64url cursor from nextCursor; bound to sort. Reuse the same filters.' },
@@ -869,6 +874,7 @@ function createSpec(baseUrl) {
             ...['minYieldBps', 'maxYieldBps'].map((name) => ({ name, in: 'query', schema: { type: 'integer', minimum: 0, maximum: 10000 }, description: 'Inclusive yield bound in basis points' })),
             ...['dueBefore', 'dueAfter'].map((name) => ({ name, in: 'query', schema: { type: 'string', format: 'date' }, description: 'Inclusive real calendar date, YYYY-MM-DD' })),
             { name: 'onChain', in: 'query', schema: { type: 'boolean' } },
+            { name: 'overdue', in: 'query', schema: { type: 'boolean' }, description: 'true keeps only funded invoices past their due date; false keeps every other invoice' },
             { name: 'sort', in: 'query', schema: { type: 'string', enum: SORTS, default: '-createdAt' }, description: 'Primary order; ties always use ascending id. Unknown and repeated query parameters are rejected.' },
           ],
           responses: {
