@@ -172,23 +172,33 @@ function requireRole(...roles) {
         extra: { error: 'API key authentication is not configured' },
       });
     }
-    const extracted = extractKey(req);
-    if (extracted.state !== 'ok') {
-      res.set('WWW-Authenticate', 'Bearer');
-      if (extracted.state === 'missing') {
-        recordAuthDenied(req, { statusCode: 401, reason: 'missing_key' });
+
+    // Check if rate-limit middleware already authenticated this key successfully
+    let principal = null;
+    if (req.cachedAuth && typeof req.cachedAuth.extracted === 'string' && req.cachedAuth.extracted.length > 0 && req.cachedAuth.principal !== null) {
+      // Use the cached successful authentication result
+      principal = req.cachedAuth.principal;
+    } else {
+      // Need to authenticate (either no cache, or cache says it failed, or malformed)
+      const extracted = extractKey(req);
+      if (extracted.state !== 'ok') {
+        res.set('WWW-Authenticate', 'Bearer');
+        if (extracted.state === 'missing') {
+          recordAuthDenied(req, { statusCode: 401, reason: 'missing_key' });
+          return sendProblem(req, res, 'UNAUTHENTICATED', {
+            detail: 'API key required',
+            extra: { error: 'API key required' },
+          });
+        }
+        recordAuthDenied(req, { statusCode: 401, reason: 'malformed_credentials' });
         return sendProblem(req, res, 'UNAUTHENTICATED', {
-          detail: 'API key required',
-          extra: { error: 'API key required' },
+          detail: 'Malformed credentials; expected "Authorization: Bearer <key>"',
+          extra: { error: 'Malformed credentials; expected "Authorization: Bearer <key>"' },
         });
       }
-      recordAuthDenied(req, { statusCode: 401, reason: 'malformed_credentials' });
-      return sendProblem(req, res, 'UNAUTHENTICATED', {
-        detail: 'Malformed credentials; expected "Authorization: Bearer <key>"',
-        extra: { error: 'Malformed credentials; expected "Authorization: Bearer <key>"' },
-      });
+      principal = authenticate(extracted.key);
     }
-    const principal = authenticate(extracted.key);
+
     if (principal === null) {
       res.set('WWW-Authenticate', 'Bearer');
       recordAuthDenied(req, { statusCode: 401, reason: 'unknown_key' });
