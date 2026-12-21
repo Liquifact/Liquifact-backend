@@ -394,6 +394,9 @@ const Mismatch = {
   type: 'object',
   properties: {
     field: { type: 'string', example: 'fundedAmount' },
+    investor: { type: 'string', description: 'Investor address for an investorContribution mismatch' },
+    expected: { type: 'string', description: 'Expected contribution in stroops, summed from off-chain records' },
+    actual: { type: 'string', description: 'Actual contribution in stroops read from the linked contract' },
     offChain: { example: '1000000000' },
     onChain: { example: '0' },
     severity: { type: 'string', enum: ['critical', 'warning'] },
@@ -1573,7 +1576,8 @@ function createSpec(baseUrl) {
           summary: 'Reconcile all on-chain invoices against escrow state',
           description:
             'For every invoice with onChain: true, reads get_escrow from the Soroban RPC and reports ' +
-            'field-level mismatches. RPC reads are deduplicated per contract and bounded to 4 concurrent calls. ' +
+            'field-level mismatches, including per-investor get_contribution checks. RPC reads are deduplicated per ' +
+            'contract/investor pair and bounded to 4 concurrent calls. ' +
             'Always returns 200; individual RPC failures are reported per-invoice with status "error".',
           responses: {
             200: {
@@ -1587,7 +1591,17 @@ function createSpec(baseUrl) {
         get: {
           tags: ['Reconciliation'],
           summary: 'Reconcile one invoice against escrow state',
-          parameters: [{ name: 'invoiceId', in: 'path', required: true, schema: { type: 'string' } }],
+          description: 'Set `investors=true` to compare each off-chain investor contribution total with get_contribution on the invoice contract.',
+          parameters: [
+            { name: 'invoiceId', in: 'path', required: true, schema: { type: 'string' } },
+            {
+              name: 'investors',
+              in: 'query',
+              required: false,
+              schema: { type: 'boolean', default: false },
+              description: 'Include per-investor contribution checks against the linked contract.',
+            },
+          ],
           responses: {
             200: {
               description: 'Reconciliation result for the invoice',
