@@ -8,6 +8,7 @@
  */
 
 const { EventEmitter } = require('events');
+const logger = require('../logger');
 
 const emitter = new EventEmitter();
 // Prevent accidental memory leaks from test listener accumulation
@@ -24,7 +25,7 @@ function emit(type, invoice) {
     emitter.emit(type, invoice);
   } catch (err) {
     // Listeners must not crash the calling request
-    console.error(`[webhook-emitter] error in listener for ${type}:`, err);
+    logger.error('[webhook-emitter] error in listener', { type, err });
   }
 }
 
