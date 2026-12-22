@@ -1357,10 +1357,12 @@ function createSpec(baseUrl) {
         get: {
           tags: ['Escrow'],
           summary: 'List decoded escrow contract events',
-          description: 'Returns decoded Soroban escrow contract events stored by the indexer. Supports filtering by type, investor address, and fromLedger. Uses cursor-based pagination via limit and after parameters.',
+          description: 'Returns decoded Soroban escrow contract events stored by the indexer. Supports filtering by type, investor address, contractId, invoiceId, and fromLedger. Uses cursor-based pagination via limit and after parameters.',
           parameters: [
             { name: 'type', in: 'query', schema: { type: 'string', enum: EVENT_TYPES, description: 'Filter events by decoded event type.' } },
             { name: 'investor', in: 'query', schema: { type: 'string', description: 'Filter events by investor Stellar address (G...).' } },
+            { name: 'contractId', in: 'query', schema: { type: 'string', description: 'Filter events by originating escrow contract id (must be a valid Stellar C-address).' } },
+            { name: 'invoiceId', in: 'query', schema: { type: 'string', pattern: '^[A-Za-z0-9_]{1,32}$', description: 'Filter events by invoice id (1–32 alphanumeric/underscore characters).' } },
             { name: 'fromLedger', in: 'query', schema: { type: 'integer', minimum: 0, description: 'Include only events at or after this ledger sequence.' } },
             { name: 'toLedger', in: 'query', schema: { type: 'integer', minimum: 0, description: 'Include only events at or before this ledger sequence.' } },
             { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 200, default: 50, description: 'Maximum number of events to return (1-200).' } },
@@ -1387,7 +1389,7 @@ function createSpec(baseUrl) {
               }),
             },
             400: {
-              description: 'Invalid or evicted cursor',
+              description: 'Invalid query parameter (VALIDATION_FAILED, INVALID_LIMIT, INVALID_CURSOR, or INVALID_INVESTOR_ADDRESS)',
               ...problemJson({
                 type: 'object',
                 required: ['type', 'title', 'status', 'code', 'instance'],
@@ -1395,7 +1397,7 @@ function createSpec(baseUrl) {
                   type: { type: 'string', format: 'uri' },
                   title: { type: 'string' },
                   status: { type: 'integer' },
-                  code: { type: 'string', enum: ['INVALID_CURSOR'] },
+                  code: { type: 'string', enum: ['VALIDATION_FAILED', 'INVALID_LIMIT', 'INVALID_CURSOR', 'INVALID_INVESTOR_ADDRESS'] },
                   detail: { type: 'string' },
                   instance: { type: 'string', format: 'uri' },
                 },

@@ -124,13 +124,14 @@ function createEventStore({ maxEvents = DEFAULT_MAX_EVENTS, onAppend } = {}) {
    * @param {string} [params.type]       - Filter by event type.
    * @param {string} [params.investor]   - Filter by investor address in data.
    * @param {string} [params.contractId] - Filter by originating escrow contract id.
+   * @param {string} [params.invoiceId]  - Filter by invoice id (decoded from event data/topics).
    * @param {number} [params.fromLedger] - Include only events at or after this ledger.
    * @param {number} [params.toLedger]   - Include only events at or before this ledger.
    * @param {number} [params.limit=50]   - Maximum results to return (1–200).
    * @param {string} [params.after]      - Return events after this event id (cursor-based pagination).
    * @returns {{ data: object[], nextCursor: string | null }}
    */
-  function query({ type, investor, contractId, fromLedger, toLedger, limit = 50, after } = {}) {
+  function query({ type, investor, contractId, invoiceId, fromLedger, toLedger, limit = 50, after } = {}) {
     const maxLimit = Math.min(Math.max(1, Number(limit) || 50), 200);
     let startSequence = idBySequence.keys().next().value ?? nextSequence;
     if (after) {
@@ -150,6 +151,7 @@ function createEventStore({ maxEvents = DEFAULT_MAX_EVENTS, onAppend } = {}) {
       if (type && evt.type !== type) {continue;}
       if (investor && evt.data?.investor !== investor) {continue;}
       if (contractId && evt.contractId !== contractId) {continue;}
+      if (invoiceId && evt.invoiceId !== invoiceId) {continue;}
       if (fromLedger != null && evt.ledger < Number(fromLedger)) {continue;}
       if (toLedger != null && evt.ledger > Number(toLedger)) {continue;}
       matches.push(evt);
@@ -188,5 +190,4 @@ function createEventStore({ maxEvents = DEFAULT_MAX_EVENTS, onAppend } = {}) {
 /** Singleton store shared across the process lifetime. */
 const defaultStore = createEventStore();
 
-module.exports = { createEventStore, defaultStore, DEFAULT_MAX_EVENTS };
-module.exports = { createEventStore, defaultStore, DEFAULT_CURSOR_KEY };
+module.exports = { createEventStore, defaultStore, DEFAULT_MAX_EVENTS, DEFAULT_CURSOR_KEY };

@@ -111,30 +111,30 @@ describe('GET /api/escrow/events', () => {
 
   test('filters by originating contractId', async () => {
     defaultStore.append([
-      makeEvent({ id: '250-1', contractId: 'CCONTRACT_A' }),
-      makeEvent({ id: '250-2', contractId: 'CCONTRACT_B' }),
-      makeEvent({ id: '250-3', contractId: 'CCONTRACT_B' }),
+      makeEvent({ id: '250-1', contractId: 'CAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQC526' }),
+      makeEvent({ id: '250-2', contractId: 'CABAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAFNSZ' }),
+      makeEvent({ id: '250-3', contractId: 'CABAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAFNSZ' }),
     ]);
-    const res = await request(app).get('/api/escrow/events?contractId=CCONTRACT_B');
+    const res = await request(app).get('/api/escrow/events?contractId=CABAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAFNSZ');
     expect(res.status).toBe(200);
     expect(res.body.data).toHaveLength(2);
-    expect(res.body.data.every((e) => e.contractId === 'CCONTRACT_B')).toBe(true);
+    expect(res.body.data.every((e) => e.contractId === 'CABAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAFNSZ')).toBe(true);
   });
 
   test('returns empty array when contractId matches nothing', async () => {
-    defaultStore.append([makeEvent({ id: '251-1', contractId: 'CCONTRACT_A' })]);
-    const res = await request(app).get('/api/escrow/events?contractId=CMISSING');
+    defaultStore.append([makeEvent({ id: '251-1', contractId: 'CAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQC526' })]);
+    const res = await request(app).get('/api/escrow/events?contractId=CABQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGCK3');
     expect(res.status).toBe(200);
     expect(res.body.data).toHaveLength(0);
   });
 
   test('combines contractId + type filter', async () => {
     defaultStore.append([
-      makeEvent({ id: '252-1', type: 'funded', contractId: 'CCONTRACT_A' }),
-      makeEvent({ id: '252-2', type: 'settled', contractId: 'CCONTRACT_A' }),
-      makeEvent({ id: '252-3', type: 'funded', contractId: 'CCONTRACT_B' }),
+      makeEvent({ id: '252-1', type: 'funded', contractId: 'CAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQC526' }),
+      makeEvent({ id: '252-2', type: 'settled', contractId: 'CAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQC526' }),
+      makeEvent({ id: '252-3', type: 'funded', contractId: 'CABAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAFNSZ' }),
     ]);
-    const res = await request(app).get('/api/escrow/events?contractId=CCONTRACT_A&type=funded');
+    const res = await request(app).get('/api/escrow/events?contractId=CAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQC526&type=funded');
     expect(res.status).toBe(200);
     expect(res.body.data).toHaveLength(1);
     expect(res.body.data[0].id).toBe('252-1');
@@ -366,6 +366,120 @@ describe('GET /api/escrow/events', () => {
     expect(res.status).toBe(200);
     expect(res.body.data).toHaveLength(1);
     expect(res.body.data[0].id).toBe('700-1');
+  });
+
+  // ── invoiceId filter ──────────────────────────────────────────────────────
+
+  test('filters by invoiceId', async () => {
+    defaultStore.append([
+      makeEvent({ id: '800-1', invoiceId: 'INV_0001' }),
+      makeEvent({ id: '800-2', invoiceId: 'INV_0002' }),
+      makeEvent({ id: '800-3', invoiceId: 'INV_0001' }),
+    ]);
+    const res = await request(app).get('/api/escrow/events?invoiceId=INV_0001');
+    expect(res.status).toBe(200);
+    expect(res.body.data).toHaveLength(2);
+    expect(res.body.data.every((e) => e.invoiceId === 'INV_0001')).toBe(true);
+  });
+
+  test('returns empty array when invoiceId matches nothing', async () => {
+    defaultStore.append([makeEvent({ id: '801-1', invoiceId: 'INV_0001' })]);
+    const res = await request(app).get('/api/escrow/events?invoiceId=INV_9999');
+    expect(res.status).toBe(200);
+    expect(res.body.data).toHaveLength(0);
+  });
+
+  test('returns 400 for invoiceId that fails pattern validation', async () => {
+    const res = await request(app).get('/api/escrow/events?invoiceId=INV%20INVALID!');
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe('VALIDATION_FAILED');
+  });
+
+  test('returns 400 for invoiceId longer than 32 characters', async () => {
+    const longId = 'A'.repeat(33);
+    const res = await request(app).get(`/api/escrow/events?invoiceId=${longId}`);
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe('VALIDATION_FAILED');
+  });
+
+  test('returns 400 for repeated invoiceId query param', async () => {
+    const res = await request(app).get('/api/escrow/events?invoiceId=INV_0001&invoiceId=INV_0002');
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe('VALIDATION_FAILED');
+  });
+
+  test('combines invoiceId + type filter', async () => {
+    defaultStore.append([
+      makeEvent({ id: '802-1', type: 'funded', invoiceId: 'INV_0001' }),
+      makeEvent({ id: '802-2', type: 'settled', invoiceId: 'INV_0001' }),
+      makeEvent({ id: '802-3', type: 'funded', invoiceId: 'INV_0002' }),
+    ]);
+    const res = await request(app).get('/api/escrow/events?invoiceId=INV_0001&type=funded');
+    expect(res.status).toBe(200);
+    expect(res.body.data).toHaveLength(1);
+    expect(res.body.data[0].id).toBe('802-1');
+  });
+
+  test('invoiceId filter is documented in OpenAPI spec', async () => {
+    const res = await request(app).get('/openapi.json');
+    const params = res.body.paths['/api/escrow/events'].get.parameters;
+    const invoiceIdParam = params.find((p) => p.name === 'invoiceId');
+    expect(invoiceIdParam).toBeDefined();
+    expect(invoiceIdParam.schema.pattern).toBe('^[A-Za-z0-9_]{1,32}$');
+  });
+
+  // ── contractId validation (StrKey) ────────────────────────────────────────
+
+  test('returns 400 VALIDATION_FAILED for contractId that is not a valid Stellar C-address', async () => {
+    const res = await request(app).get('/api/escrow/events?contractId=NOTACONTRACT');
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe('VALIDATION_FAILED');
+  });
+
+  // ── catalog error codes ───────────────────────────────────────────────────
+
+  test('400 responses use ERROR_BASE_URI type URIs (not hand-written problem URIs)', async () => {
+    // limit error uses INVALID_LIMIT
+    const limitRes = await request(app).get('/api/escrow/events?limit=0');
+    expect(limitRes.status).toBe(400);
+    expect(limitRes.body.code).toBe('INVALID_LIMIT');
+    expect(limitRes.body.type).toMatch(/^https:\/\/liquifact-backend\.vercel\.app\/errors\//);
+
+    // fromLedger error uses VALIDATION_FAILED
+    const fromLedgerRes = await request(app).get('/api/escrow/events?fromLedger=abc');
+    expect(fromLedgerRes.status).toBe(400);
+    expect(fromLedgerRes.body.code).toBe('VALIDATION_FAILED');
+    expect(fromLedgerRes.body.type).toMatch(/^https:\/\/liquifact-backend\.vercel\.app\/errors\//);
+
+    // toLedger error uses VALIDATION_FAILED
+    const toLedgerRes = await request(app).get('/api/escrow/events?toLedger=abc');
+    expect(toLedgerRes.status).toBe(400);
+    expect(toLedgerRes.body.code).toBe('VALIDATION_FAILED');
+    expect(toLedgerRes.body.type).toMatch(/^https:\/\/liquifact-backend\.vercel\.app\/errors\//);
+
+    // inverted range uses VALIDATION_FAILED
+    const rangeRes = await request(app).get('/api/escrow/events?fromLedger=200&toLedger=100');
+    expect(rangeRes.status).toBe(400);
+    expect(rangeRes.body.code).toBe('VALIDATION_FAILED');
+    expect(rangeRes.body.type).toMatch(/^https:\/\/liquifact-backend\.vercel\.app\/errors\//);
+  });
+
+  test('invalid cursor uses INVALID_CURSOR catalog code', async () => {
+    defaultStore.append([makeEvent({ id: '900-1' })]);
+    const res = await request(app).get('/api/escrow/events?after=nonexistent-cursor-id');
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe('INVALID_CURSOR');
+    expect(res.body.type).toMatch(/^https:\/\/liquifact-backend\.vercel\.app\/errors\//);
+  });
+
+  // ── EventStore exports ────────────────────────────────────────────────────
+
+  test('EventStore exports DEFAULT_MAX_EVENTS and DEFAULT_CURSOR_KEY', () => {
+    const { DEFAULT_MAX_EVENTS, DEFAULT_CURSOR_KEY } = require('../src/indexer/EventStore');
+    expect(typeof DEFAULT_MAX_EVENTS).toBe('number');
+    expect(DEFAULT_MAX_EVENTS).toBe(10_000);
+    expect(typeof DEFAULT_CURSOR_KEY).toBe('string');
+    expect(DEFAULT_CURSOR_KEY).toBe('__default__');
   });
 
   test('documents the canonical event type list in OpenAPI', async () => {
