@@ -122,6 +122,32 @@ describe('POST /api/internal/indexer/run — authentication', () => {
     expect(runOnce).toHaveBeenCalledTimes(1);
   });
 
+  test('returns 200 with the partial summary when some chunks fail', async () => {
+    process.env.CRON_SECRET = 'my-secret';
+    runOnce.mockResolvedValueOnce({
+      ingested: 2,
+      skipped: 0,
+      decodeFailures: 0,
+      cursor: 'cur-second',
+      cursors: {},
+      failedChunks: [{ cursorKey: 'chunk:CFIRST', error: 'RPC_ERROR' }],
+      contracts: ['CFIRST', 'CSECOND'],
+      latestLedger: 100,
+    });
+    const app = createApp();
+
+    const res = await request(app)
+      .post('/api/internal/indexer/run')
+      .set('Authorization', 'Bearer my-secret')
+      .send({});
+
+    expect(res.status).toBe(200);
+    expect(res.body.ingested).toBe(2);
+    expect(res.body.failedChunks).toEqual([
+      { cursorKey: 'chunk:CFIRST', error: 'RPC_ERROR' },
+    ]);
+  });
+
   test('passes maxPages from request body to runOnce', async () => {
     process.env.CRON_SECRET = 'my-secret';
     const app = createApp();

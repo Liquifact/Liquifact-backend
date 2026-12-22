@@ -375,9 +375,19 @@ Each chunk owns an independent cursor stored in the EventStore (`getCursor(key)`
   to the RPC's `oldestLedger`). Re-read events cannot create duplicates because
   `EventStore.append()` is idempotent by event id, and no events are skipped
   because the re-scan starts at the beginning of the retained window.
-- A failed `getEvents` call leaves that chunk's cursor unchanged; chunks already
-  processed in the same run keep their advanced cursors, and the next run resumes
-  from each chunk's last confirmed position.
+- A failed `getEvents` call is isolated to its chunk: that chunk's cursor is
+  left unchanged, the remaining chunks in the same run are still indexed, and
+  chunks that succeeded keep their advanced cursors. The next run resumes from
+  each chunk's last confirmed position.
+- The run summary includes a `failedChunks` array. Each failed chunk is recorded
+  as `{ cursorKey, error: 'RPC_ERROR' }`, where `cursorKey` is the chunk's
+  `chunk:<sorted contract ids>` cursor key (`undefined` for the single-contract
+  default cursor). On a partial failure the trigger route
+  (`POST /api/internal/indexer/run`) still responds `200` with that partial
+  summary.
+- If **every** chunk fails, `runOnce()` rejects, the trigger route responds
+  `500`, and `escrow_indexer_cycle_failures_total` is incremented once for the
+  cycle.
 - Only the **last successfully fetched page's** cursor is stored per chunk, and
   it is stored after the page's events are appended, so a crash between append
   and cursor write at worst replays one page (deduplicated by event id).
