@@ -49,6 +49,19 @@ cancelled → (none — terminal)
 
 All endpoints are mounted under `/api/invoices` (see [`src/routes/invoiceStateRoutes.js`](../src/routes/invoiceStateRoutes.js)) and require an `x-tenant-id` header (or a JWT `tenantId` claim).
 
+### Funding suspended or rejected SMEs
+
+`POST /api/invoices/:id/fund` and `GET /api/invoices/:id/quote` return `409 SME_SUSPENDED` when the invoice has a linked `smeId` whose SME status is `suspended` or `rejected`. The funding rejection is recorded in the `invoice.fund` audit trail (quote rejections are recorded as `invoice.quote`). Invoices without a linked `smeId` are unaffected.
+
+```json
+{
+  "type": "https://liquifact-backend.vercel.app/errors/SME_SUSPENDED",
+  "title": "SME Suspended",
+  "status": 409,
+  "code": "SME_SUSPENDED"
+}
+```
+
 ### 1. Get Invoice State
 
 **`GET /api/invoices/:id/state`**

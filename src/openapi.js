@@ -34,7 +34,7 @@ const FundingError = {
   required: ['error'],
   properties: {
     error: { type: 'string' },
-    code: { type: 'string', enum: ['FUNDING_EXCEEDS_CAPACITY', 'INVALID_AMOUNT'] },
+    code: { type: 'string', enum: ['FUNDING_EXCEEDS_CAPACITY', 'INVALID_AMOUNT', 'SME_SUSPENDED'] },
     remainingCapacity: { type: 'string', pattern: '^\\d+(\\.\\d{1,7})?$', description: 'Remaining capacity at the time of rejection (decimal string)' },
   },
 };
@@ -950,7 +950,7 @@ function createSpec(baseUrl) {
             }) },
             400: { description: 'Invalid amount or asOf', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
             404: { description: 'Unknown invoice', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
-            409: { description: 'Invoice is not open or has matured', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
+            409: { description: 'Invoice is not open, has matured, or its linked SME is suspended/rejected (SME_SUSPENDED)', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
             422: { description: 'Contribution exceeds remaining capacity', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
           },
         },
@@ -974,7 +974,7 @@ function createSpec(baseUrl) {
             },
             404: { description: 'Not found', ...json(ErrorBody) },
             409: {
-              description: 'Invoice not open, or IDEMPOTENCY_IN_PROGRESS (retry after Retry-After)',
+              description: 'Invoice not open, linked SME is suspended/rejected (SME_SUSPENDED), or IDEMPOTENCY_IN_PROGRESS (retry after Retry-After)',
               headers: { 'Retry-After': { description: 'Seconds to wait before retrying', schema: { type: 'string' } } },
               ...json(ErrorBody),
             },

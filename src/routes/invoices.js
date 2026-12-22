@@ -129,6 +129,20 @@ function validateInvoice(body) {
   return { value: toInvoiceValue(result.data) };
 }
 
+/**
+ * Returns whether an invoice's linked SME is not eligible for funding.
+ *
+ * @param {object} invoice invoice record
+ * @returns {boolean} true when the linked SME is suspended or rejected
+ */
+function hasUnfundableSme(invoice) {
+  if (!invoice.smeId) {
+    return false;
+  }
+  const sme = smes.getSme(invoice.smeId);
+  return sme?.status === 'suspended' || sme?.status === 'rejected';
+}
+
 const idParam = (audit) => validate({ params: InvoiceIdParam, audit });
 
 router.get('/', (req, res) => {
@@ -159,6 +173,17 @@ router.get('/:id/quote', idParam(), (req, res) => {
   const invoice = store.get(req.params.id);
   if (!invoice) {
     throw notFound('INVOICE_NOT_FOUND');
+  }
+  if (hasUnfundableSme(invoice)) {
+    req.audit({
+      action: 'invoice.quote',
+      resourceType: 'invoice',
+      resourceId: req.params.id,
+      outcome: 'rejected',
+      statusCode: 409,
+      metadata: { error: 'SME_SUSPENDED' },
+    });
+    throw conflict('SME_SUSPENDED');
   }
   if (!canTransition(invoice.status, ACTION.FUND)) {
     throw conflict('INVOICE_NOT_OPEN');
@@ -322,6 +347,9 @@ router.post('/:id/fund', mutatingLimiter, requireRole('investor', 'admin'), idem
   const preconditionRejection = checkIfMatch(req, invoice);
   if (preconditionRejection) {
     return rejectPrecondition(req, res, preconditionRejection, 'invoice.fund');
+  }
+  if (hasUnfundableSme(invoice)) {
+    return reject(409, 'SME_SUSPENDED', { before, metadata: requested });
   }
   if (investor === undefined || investor === null || investor === '') {
     return reject(400, 'INVESTOR_REQUIRED', { before, metadata: requested });
