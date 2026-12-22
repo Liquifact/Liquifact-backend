@@ -197,7 +197,8 @@ describe.skip('scheduled reconciliation — transitions and dedupe', () => {
     expect(events).toHaveLength(1);
     expect(events[0][1].status).toBe('error');
     expect(events[0][1].code).toBe('RPC_ERROR');
-    expect(events[0][1].detail).toMatch(/simulated RPC timeout/);
+    expect(events[0][1].detail).toBe('RPC_ERROR');
+    expect(JSON.stringify(events[0][1])).not.toContain('simulated RPC timeout');
     expect(events[0][1].mismatches).toEqual([]);
 
     emitSpy.mockClear();
@@ -215,6 +216,7 @@ describe.skip('scheduled reconciliation — transitions and dedupe', () => {
       .get('/api/reconciliation/latest')
       .set(adminHeaders());
     expect(noReport.status).toBe(404);
+    expect(noReport.body.code).toBe('RECONCILIATION_REPORT_NOT_FOUND');
 
     expect((await trigger()).status).toBe(200);
     const cached = reconciliation.getLatestReport();

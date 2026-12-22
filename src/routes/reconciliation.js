@@ -6,6 +6,8 @@ const store = require('../data/store');
 const { reconcileInvoice } = require('../services/reconciliation');
 const { requireAdminToken } = require('../middleware/require-admin-token');
 const escrowRoute = require('./escrow');
+const { sendProblem } = require('../errors');
+const logger = require('../logger');
 
 const router = express.Router();
 
@@ -31,9 +33,30 @@ function resetLatestReport() {
   latestReport = null;
 }
 
+/** Public result codes for a failed escrow read; the raw error is only logged. */
+const RPC_ERROR_CODES = Object.freeze({ TIMEOUT: 'RPC_TIMEOUT', ERROR: 'RPC_ERROR' });
+
+/**
+ * Whether an escrow read failed because the RPC call timed out. Matches the
+ * `TIMEOUT` code / `TimeoutError` name used by the readiness probe and the
+ * `RPC timeout` rejection raised by `readEscrowOnChain`.
+ *
+ * @param {unknown} err error thrown by the RPC read
+ * @returns {boolean}
+ */
+function isRpcTimeout(err) {
+  if (!err || typeof err !== 'object') {
+    return false;
+  }
+  return err.code === 'TIMEOUT' || err.name === 'TimeoutError' || err.message === 'RPC timeout';
+}
+
 /**
  * Fetches the escrow state for one contractId.
- * Returns { data, error } — never throws.
+ * Returns { data, error } — never throws. On failure the raw RPC error is
+ * logged through the structured logger and only a short code
+ * (`RPC_TIMEOUT` or `RPC_ERROR`) is returned, so callers never expose
+ * upstream error text to clients or webhook subscribers.
  *
  * @param {string} contractId
  * @returns {Promise<{data?: object, error?: string}>}
@@ -43,7 +66,9 @@ async function fetchEscrow(contractId) {
     const result = await escrowRoute.readEscrowOnChain(contractId);
     return { data: result ? result.native : result };
   } catch (err) {
-    return { error: err.message || String(err) };
+    const code = isRpcTimeout(err) ? RPC_ERROR_CODES.TIMEOUT : RPC_ERROR_CODES.ERROR;
+    logger.error('Reconciliation escrow read failed', { contractId, code, err });
+    return { error: code };
   }
 }
 
@@ -145,9 +170,11 @@ router.get('/', async (_req, res) => {
 
 // ── GET /api/reconciliation/latest ────────────────────────────────────────
 
-router.get('/latest', requireAdminToken, (_req, res) => {
+router.get('/latest', requireAdminToken, (req, res) => {
   if (!latestReport) {
-    return res.status(404).json({ error: 'No reconciliation report available' });
+    return sendProblem(req, res, 'RECONCILIATION_REPORT_NOT_FOUND', {
+      detail: 'No reconciliation report available',
+    });
   }
 
   const checkedAtMs = Date.parse(latestReport.checkedAt);
@@ -167,10 +194,10 @@ router.get('/latest', requireAdminToken, (_req, res) => {
 router.get('/:invoiceId', async (req, res) => {
   const invoice = store.get(req.params.invoiceId);
   if (!invoice) {
-    return res.status(404).json({ error: 'Invoice not found' });
+    return sendProblem(req, res, 'INVOICE_NOT_FOUND', { detail: 'Invoice not found' });
   }
   if (!invoice.onChain) {
-    return res.status(409).json({ error: 'NOT_ON_CHAIN', detail: 'Invoice is not tracked on-chain' });
+    return sendProblem(req, res, 'NOT_ON_CHAIN', { detail: 'Invoice is not tracked on-chain' });
   }
 
   const cid = invoice.escrowContractId || config.contractId;
