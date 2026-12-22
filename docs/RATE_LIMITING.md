@@ -11,7 +11,7 @@ strictly bounded.
 - **Documents**: `POST /api/invoices/:id/document`
 - **SMEs**: `POST /api/smes`, `POST /api/smes/:id/review`
 - **Webhooks**: `POST /api/webhooks`, `DELETE /api/webhooks/:id`
-- **Admin & Cron Guards**: `requireAdminToken` and `requireCronSecret` (`POST /api/internal/indexer/run`) enforce a separate, stricter IP-keyed bucket for failed authentication attempts.
+- **Admin & Cron Guards**: `requireAdminToken` and `requireCronSecret` (`POST /api/internal/indexer/run` and `POST /api/internal/reconciliation/run`) enforce a separate, stricter IP-keyed bucket for failed authentication attempts.
 
 ## Identity
 
@@ -19,7 +19,7 @@ For mutating routes, the middleware gives a presented API key (`Authorization: B
 
 Requests without an API key use `req.ip`, falling back to `req.socket.remoteAddress` (`mutating:ip:<ip>`). Two different API keys therefore retain independent budgets even when they share a NAT address, while anonymous requests from one IP share one budget.
 
-For failed admin/cron authentication attempts, the stricter bucket is keyed strictly by IP (`admin-auth-fail:ip:<ip>`) so rotating invalid tokens cannot bypass brute-force protection.
+For failed admin/cron authentication attempts, the stricter bucket is keyed strictly by IP (`admin-auth-fail:ip:<ip>`) so rotating invalid tokens cannot bypass brute-force protection. Both cron routes and admin-token guards share this failure budget. Missing, malformed, and incorrect cron credentials count as failures; successful authentication does not consume it. After `ADMIN_AUTH_RATE_LIMIT_MAX` failures, subsequent attempts from that IP return 429 with `Retry-After` before comparing credentials, even if the next secret is valid. Another IP remains eligible to authenticate. An unconfigured `CRON_SECRET` continues to return 404 without consuming the budget.
 
 ## Sliding-window algorithm
 
