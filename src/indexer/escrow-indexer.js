@@ -80,9 +80,7 @@ function collectContractIds({ contractId, data } = {}) {
   }
 
   const ids = new Set();
-  const configured = String(
-    process.env.SOROBAN_CONTRACT_ID ?? config.contractId ?? '',
-  ).trim();
+  const configured = config.getIndexerContractId();
   if (configured) {
     ids.add(configured);
   }
@@ -170,7 +168,7 @@ async function indexChunk({ server, store, log, contractIds, cursorKey, maxPages
       request.cursor = currentCursor;
     } else {
       // First run: use INDEXER_START_LEDGER or oldestLedger (resolved below)
-      const startLedger = parseInt(process.env.INDEXER_START_LEDGER || '0', 10);
+      const startLedger = config.getIndexerStartLedger();
       request.startLedger = startLedger > 0 ? startLedger : undefined;
     }
 

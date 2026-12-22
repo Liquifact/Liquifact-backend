@@ -223,7 +223,7 @@ router.get('/:id/quote', idParam(), (req, res) => {
  * @returns {{ status: number, error: string, code: string }|null} rejection, or null when accepted
  */
 function applySmeIdentity(value) {
-  const enforce = process.env.REQUIRE_SME_VERIFICATION === 'true';
+  const enforce = config.isSmeVerificationRequired();
   if (enforce && !value.smeId) {
     return { status: 400, error: 'smeId is required when SME verification is enabled', code: 'SME_ID_REQUIRED' };
   }

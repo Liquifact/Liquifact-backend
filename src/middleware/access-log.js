@@ -1,5 +1,6 @@
 'use strict';
 
+const config = require('../config');
 const defaultLogger = require('../logger');
 
 /**
@@ -12,8 +13,10 @@ const defaultLogger = require('../logger');
  */
 function createAccessLogMiddleware(options = {}) {
   const logger = options.logger || defaultLogger;
-  const isTest = process.env.NODE_ENV === 'test';
-  const accessLogEnv = process.env.ACCESS_LOG === 'true' || process.env.ACCESS_LOG === '1';
+  const isTest = config.nodeEnv === 'test';
+  // Read at middleware construction time so the flag can be flipped at runtime
+  // (validated centrally in src/config.js).
+  const accessLogEnv = config.isAccessLogEnabled();
 
   // Disabled in test environment by default unless explicitly enabled via ACCESS_LOG=true or options.enabled
   const isEnabled = options.enabled !== undefined

@@ -285,6 +285,36 @@ function envBool(raw, fallback = false) {
 }
 
 /**
+ * Reads a live boolean flag from `process.env` for values that tests and
+ * operators toggle at runtime. Centralised here so no other module reads
+ * `process.env` directly.
+ *
+ * @param {string} name environment variable name
+ * @returns {boolean}
+ */
+function liveFlag(name) {
+  const raw = process.env[name];
+  return raw === 'true' || raw === '1';
+}
+
+/**
+ * Reads a live non-negative integer from `process.env`, falling back silently
+ * for invalid values (boot-time validation happens in loadConfig).
+ *
+ * @param {string} name environment variable name
+ * @param {number} fallback value used when unset or invalid
+ * @returns {number}
+ */
+function liveInt(name, fallback) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') {
+    return fallback;
+  }
+  const value = Number(raw);
+  return Number.isInteger(value) && value >= 0 ? value : fallback;
+}
+
+/**
  * Loads, normalizes and validates configuration from an environment object.
  *
  * @param {Record<string, string|undefined>} [env=process.env]
@@ -465,6 +495,39 @@ function loadConfig(env = process.env) {
     }
     return value;
   };
+
+  // Strict integer parser: invalid or out-of-range values fail startup instead
+  // of being silently coerced to a default.
+  const strictInt = (name, fallback, min, max = Number.POSITIVE_INFINITY) => {
+    const raw = env[name];
+    if (raw === undefined || raw === '') {
+      return fallback;
+    }
+    const value = Number(raw);
+    const rangeText = Number.isFinite(max) ? `between ${min} and ${max}` : `of at least ${min}`;
+    if (!Number.isInteger(value) || value < min || value > max) {
+      errors.push(`${name} must be an integer ${rangeText} (got "${raw}")`);
+      return fallback;
+    }
+    return value;
+  };
+
+  // Strict boolean parser: only true/false/1/0 accepted, anything else fails startup.
+  const strictBool = (name, fallback) => {
+    const raw = env[name];
+    if (raw === undefined || raw === '') {
+      return fallback;
+    }
+    const normalized = raw.trim().toLowerCase();
+    if (normalized === 'true' || normalized === '1') {
+      return true;
+    }
+    if (normalized === 'false' || normalized === '0') {
+      return false;
+    }
+    errors.push(`${name} must be "true" or "false" (got "${raw}")`);
+    return fallback;
+  };
   const rateLimit = {
     windowMs: rateLimitValue('RATE_LIMIT_WINDOW_MS', 60000, 86400000),
     max: rateLimitValue('RATE_LIMIT_MAX', 60, 1000000),
@@ -475,6 +538,40 @@ function loadConfig(env = process.env) {
 
   const webhookFailureThreshold = envInt(env.WEBHOOK_FAILURE_THRESHOLD, 10, 1);
   const webhookCooldownMs = envInt(env.WEBHOOK_COOLDOWN_MS, 300000, 0);
+
+  // Invoice document upload limit (positive integer, default 5 MiB).
+  const maxDocumentBytes = strictInt('MAX_DOCUMENT_BYTES', 5 * 1024 * 1024, 1);
+
+  // Idempotency store bounds (positive integers).
+  const idempotencyMaxEntries = strictInt('IDEMPOTENCY_MAX_ENTRIES', 10000, 1);
+  const idempotencyTtlSeconds = strictInt('IDEMPOTENCY_TTL_SECONDS', 86400, 1);
+
+  // Webhook delivery queue bounds (positive integers).
+  const webhookConcurrency = strictInt('WEBHOOK_CONCURRENCY', 8, 1);
+  const webhookQueueMax = strictInt('WEBHOOK_QUEUE_MAX', 1000, 1);
+
+  // First ledger the escrow indexer queries from (non-negative integer).
+  const indexerStartLedger = strictInt('INDEXER_START_LEDGER', 0, 0);
+
+  // Optional JSON persistence file for invoices/contributions (see src/data).
+  const dataFile = env.DATA_FILE?.trim() || null;
+
+  // Optional bearer token guarding GET /metrics (falls back to ADMIN_API_TOKEN).
+  const metricsToken = env.METRICS_TOKEN || null;
+
+  // Access logging toggle; disabled by default in tests unless enabled.
+  const accessLog = strictBool('ACCESS_LOG', false);
+
+  // Runtime-toggleable flags; validated at boot and re-read per request via
+  // the getters below so tests and operators can flip them without a restart.
+  const idempotencyRequired = strictBool('IDEMPOTENCY_REQUIRED', false);
+  const requireSmeVerification = strictBool('REQUIRE_SME_VERIFICATION', false);
+
+  // Explicit indexer contract id (alternative to ESCROW_CONTRACT_ID).
+  const sorobanContractId = env.SOROBAN_CONTRACT_ID?.trim() || null;
+  if (sorobanContractId && !StrKey.isValidContract(sorobanContractId)) {
+    errors.push(`SOROBAN_CONTRACT_ID must be a valid Stellar contract address starting with 'C' (got "${sorobanContractId}")`);
+  }
 
   // Express trust proxy setting (default: 1 hop on Vercel, false otherwise).
   const trustProxy = parseTrustProxy(env.TRUST_PROXY, env, errors);
@@ -533,6 +630,27 @@ function loadConfig(env = process.env) {
     cronSecret: env.CRON_SECRET || null,
     rateLimit,
     version,
+    maxDocumentBytes,
+    idempotencyMaxEntries,
+    idempotencyTtlSeconds,
+    idempotencyRequired,
+    requireSmeVerification,
+    webhookConcurrency,
+    webhookQueueMax,
+    indexerStartLedger,
+    dataFile,
+    metricsToken,
+    accessLog,
+    sorobanContractId,
+    // Per-request getters for values that must remain readable after boot
+    // (tests and operators toggle them at runtime). All live `process.env`
+    // reads stay inside this module.
+    isIdempotencyRequired: () => liveFlag('IDEMPOTENCY_REQUIRED'),
+    isSmeVerificationRequired: () => liveFlag('REQUIRE_SME_VERIFICATION'),
+    isAccessLogEnabled: () => liveFlag('ACCESS_LOG'),
+    getMetricsToken: () => process.env.METRICS_TOKEN || process.env.ADMIN_API_TOKEN || null,
+    getIndexerStartLedger: () => liveInt('INDEXER_START_LEDGER', 0),
+    getIndexerContractId: () => String(process.env.SOROBAN_CONTRACT_ID ?? contractId ?? '').trim(),
   };
 }
 
