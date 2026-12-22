@@ -23,6 +23,11 @@ describe('loadConfig', () => {
     expect(config.cronSecret).toBeNull();
     expect(config.webhookFailureThreshold).toBe(10);
     expect(config.webhookCooldownMs).toBe(300000);
+    expect(config.protocolFeeBps).toBe(0);
+    expect(config.txWaitMs).toBe(20000);
+    expect(config.readyCheckTimeoutMs).toBe(2000);
+    expect(config.readyMaxLedgerAgeSeconds).toBe(60);
+    expect(config.readyCacheSeconds).toBe(10);
     expect(config.version).toBeDefined();
   });
 
@@ -33,6 +38,45 @@ describe('loadConfig', () => {
     });
     expect(config.webhookFailureThreshold).toBe(4);
     expect(config.webhookCooldownMs).toBe(120000);
+  });
+
+  test('loads strictly validated numeric settings from environment', () => {
+    const config = loadConfig({
+      PROTOCOL_FEE_BPS: '25',
+      TX_WAIT_MS: '25000',
+      WEBHOOK_FAILURE_THRESHOLD: '2',
+      WEBHOOK_COOLDOWN_MS: '0',
+      READY_CHECK_TIMEOUT_MS: '5000',
+      READY_MAX_LEDGER_AGE_SECONDS: '120',
+      READY_CACHE_SECONDS: '0',
+    });
+    expect(config.protocolFeeBps).toBe(25);
+    expect(config.txWaitMs).toBe(25000);
+    expect(config.webhookFailureThreshold).toBe(2);
+    expect(config.webhookCooldownMs).toBe(0);
+    expect(config.readyCheckTimeoutMs).toBe(5000);
+    expect(config.readyMaxLedgerAgeSeconds).toBe(120);
+    expect(config.readyCacheSeconds).toBe(0);
+  });
+
+  test('accepts the full documented numeric ranges', () => {
+    const lower = loadConfig({
+      PROTOCOL_FEE_BPS: '0',
+      TX_WAIT_MS: '1',
+      READY_CACHE_SECONDS: '0',
+      WEBHOOK_COOLDOWN_MS: '0',
+    });
+    expect(lower.protocolFeeBps).toBe(0);
+    expect(lower.txWaitMs).toBe(1);
+    expect(lower.readyCacheSeconds).toBe(0);
+    expect(lower.webhookCooldownMs).toBe(0);
+
+    const upper = loadConfig({
+      PROTOCOL_FEE_BPS: '10000',
+      TX_WAIT_MS: '25000',
+    });
+    expect(upper.protocolFeeBps).toBe(10000);
+    expect(upper.txWaitMs).toBe(25000);
   });
 
   test('mainnet preset derives explorerUrl containing /public/ and uses public passphrase', () => {
@@ -177,6 +221,66 @@ describe('loadConfig', () => {
         name: 'invalid PUBLIC_API_BASE_URL',
         env: { PUBLIC_API_BASE_URL: 'ftp://not-http-api' },
         expectedError: 'PUBLIC_API_BASE_URL must be an absolute URL',
+      },
+      {
+        name: 'PROTOCOL_FEE_BPS=abc',
+        env: { PROTOCOL_FEE_BPS: 'abc' },
+        expectedError: 'PROTOCOL_FEE_BPS must be an integer between 0 and 10000',
+      },
+      {
+        name: 'PROTOCOL_FEE_BPS above 10000',
+        env: { PROTOCOL_FEE_BPS: '10001' },
+        expectedError: 'PROTOCOL_FEE_BPS must be an integer between 0 and 10000',
+      },
+      {
+        name: 'PROTOCOL_FEE_BPS negative',
+        env: { PROTOCOL_FEE_BPS: '-1' },
+        expectedError: 'PROTOCOL_FEE_BPS must be an integer between 0 and 10000',
+      },
+      {
+        name: 'TX_WAIT_MS above the Vercel cap',
+        env: { TX_WAIT_MS: '30000' },
+        expectedError: 'TX_WAIT_MS must be an integer between 1 and 25000',
+      },
+      {
+        name: 'TX_WAIT_MS=abc',
+        env: { TX_WAIT_MS: 'abc' },
+        expectedError: 'TX_WAIT_MS must be an integer between 1 and 25000',
+      },
+      {
+        name: 'TX_WAIT_MS below 1',
+        env: { TX_WAIT_MS: '0' },
+        expectedError: 'TX_WAIT_MS must be an integer between 1 and 25000',
+      },
+      {
+        name: 'WEBHOOK_FAILURE_THRESHOLD below 1',
+        env: { WEBHOOK_FAILURE_THRESHOLD: '0' },
+        expectedError: 'WEBHOOK_FAILURE_THRESHOLD must be an integer of at least 1',
+      },
+      {
+        name: 'WEBHOOK_FAILURE_THRESHOLD=abc',
+        env: { WEBHOOK_FAILURE_THRESHOLD: 'abc' },
+        expectedError: 'WEBHOOK_FAILURE_THRESHOLD must be an integer of at least 1',
+      },
+      {
+        name: 'WEBHOOK_COOLDOWN_MS negative',
+        env: { WEBHOOK_COOLDOWN_MS: '-1' },
+        expectedError: 'WEBHOOK_COOLDOWN_MS must be an integer of at least 0',
+      },
+      {
+        name: 'READY_CHECK_TIMEOUT_MS below 1',
+        env: { READY_CHECK_TIMEOUT_MS: '0' },
+        expectedError: 'READY_CHECK_TIMEOUT_MS must be an integer of at least 1',
+      },
+      {
+        name: 'READY_MAX_LEDGER_AGE_SECONDS=abc',
+        env: { READY_MAX_LEDGER_AGE_SECONDS: 'abc' },
+        expectedError: 'READY_MAX_LEDGER_AGE_SECONDS must be an integer of at least 1',
+      },
+      {
+        name: 'READY_CACHE_SECONDS negative',
+        env: { READY_CACHE_SECONDS: '-2' },
+        expectedError: 'READY_CACHE_SECONDS must be an integer of at least 0',
       },
     ];
 
