@@ -1,5 +1,7 @@
 # Response cache middleware
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 The cache middleware stores idempotent GET responses keyed by route and
 tenant context. Invalidation hooks fire when underlying invoice or escrow
 records mutate so callers never observe stale funded/settled states.

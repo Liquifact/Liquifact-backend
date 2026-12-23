@@ -1,5 +1,7 @@
 # Invoice verification thresholds
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 Fraud and manual-review thresholds are configurable per tenant via environment
 or tenant policy records:
 

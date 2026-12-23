@@ -104,6 +104,9 @@ function isValidRpcUrl(urlStr) {
 // Roles an API key can carry. `admin` is accepted wherever a role is required.
 const ROLES = ['sme', 'investor', 'admin'];
 
+// Format of an SME identifier accepted in a bound API key entry.
+const SME_ID_PATTERN = /^SME_[A-Za-z0-9-]{1,64}$/;
+
 // Accepted LOG_LEVEL values, lowest to highest severity.
 const LOG_LEVELS = ['debug', 'info', 'warn', 'error'];
 
@@ -132,13 +135,14 @@ function validateProductionSecret(name, value, errors) {
 }
 
 /**
- * Parses `API_KEYS` (`id:role:sha256hex`, comma separated). Only SHA-256
- * hashes are kept; raw keys are never stored. Problems are pushed to `errors`
- * so a malformed entry fails startup with a clear message.
+ * Parses `API_KEYS` (`id:role:sha256hex`, comma separated). SME keys may add a
+ * fourth segment (`id:sme:sha256hex:SME_...`) to bind the key to one SME.
+ * Only SHA-256 hashes are kept; raw keys are never stored. Problems are pushed
+ * to `errors` so a malformed entry fails startup with a clear message.
  *
  * @param {string|undefined} raw raw `API_KEYS` value
  * @param {string[]} errors accumulated configuration errors
- * @returns {{ id: string, role: string, hash: string }[]} parsed entries
+ * @returns {{ id: string, role: string, hash: string, smeId?: string }[]} parsed entries
  */
 function parseApiKeys(raw, errors) {
   if (!raw || !raw.trim()) {
@@ -152,19 +156,23 @@ function parseApiKeys(raw, errors) {
     .forEach((entry, index) => {
       const parts = entry.split(':');
       const label = `API_KEYS entry #${index + 1}`;
-      if (parts.length !== 3) {
-        errors.push(`${label} must have the form id:role:sha256hex`);
+      if (parts.length !== 3 && parts.length !== 4) {
+        errors.push(`${label} must have the form id:role:sha256hex (optionally id:sme:sha256hex:SME_...)`);
         return;
       }
-      const [id, role, hash] = parts;
+      const [id, role, hash, smeId] = parts;
       if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) {
         errors.push(`${label} has an invalid id (expected 1-64 letters, digits, "_" or "-")`);
       } else if (!ROLES.includes(role)) {
         errors.push(`${label} ("${id}") has unknown role "${role}" (expected ${ROLES.join('|')})`);
       } else if (!/^[0-9a-f]{64}$/i.test(hash)) {
         errors.push(`${label} ("${id}") must store a 64-character hex SHA-256 hash`);
+      } else if (parts.length === 4 && role !== 'sme') {
+        errors.push(`${label} ("${id}") has an smeId fourth segment, which is only allowed for role "sme"`);
+      } else if (parts.length === 4 && !SME_ID_PATTERN.test(smeId)) {
+        errors.push(`${label} ("${id}") has an invalid smeId (expected "SME_" followed by 1-64 letters, digits or "-")`);
       } else {
-        keys.push({ id, role, hash: hash.toLowerCase() });
+        keys.push({ id, role, hash: hash.toLowerCase(), ...(smeId ? { smeId } : {}) });
       }
     });
   return keys;
@@ -476,8 +484,48 @@ function loadConfig(env = process.env) {
   const webhookFailureThreshold = envInt(env.WEBHOOK_FAILURE_THRESHOLD, 10, 1);
   const webhookCooldownMs = envInt(env.WEBHOOK_COOLDOWN_MS, 300000, 0);
 
+  const positiveIntValue = (name, fallback) => {
+    const raw = env[name];
+    if (raw === undefined || raw === '') { return fallback; }
+    const value = Number(raw);
+    if (!Number.isInteger(value) || value < 1) {
+      errors.push(`${name} must be a positive integer (got "${raw}")`);
+      return fallback;
+    }
+    return value;
+  };
+  const auditMaxEntries = positiveIntValue('AUDIT_MAX_ENTRIES', 10000);
+  const auditRotateBytes = positiveIntValue('AUDIT_ROTATE_BYTES', 0);
+
+  let auditLogFile = null;
+  if (env.AUDIT_LOG_FILE !== undefined && env.AUDIT_LOG_FILE !== '') {
+    const candidate = env.AUDIT_LOG_FILE.trim();
+    if (!candidate) {
+      errors.push('AUDIT_LOG_FILE must be a non-empty file path');
+    } else if (candidate.includes('\0')) {
+      errors.push('AUDIT_LOG_FILE must not contain NUL bytes');
+    } else {
+      auditLogFile = candidate;
+    }
+  }
+
+  // Allowlist check mode for off-chain funding of escrow-linked invoices (on | off, default on).
+  let allowlistCheck = 'on';
+  if (env.ALLOWLIST_CHECK !== undefined && env.ALLOWLIST_CHECK.trim() !== '') {
+    const normalizedAllowlist = env.ALLOWLIST_CHECK.trim().toLowerCase();
+    if (normalizedAllowlist !== 'on' && normalizedAllowlist !== 'off') {
+      errors.push(`ALLOWLIST_CHECK must be "on" or "off" (got "${env.ALLOWLIST_CHECK}")`);
+    } else {
+      allowlistCheck = normalizedAllowlist;
+    }
+  }
+  const allowlistCacheTtlMs = envInt(env.ALLOWLIST_CACHE_TTL_MS, 15000, 0);
+
   // Express trust proxy setting (default: 1 hop on Vercel, false otherwise).
   const trustProxy = parseTrustProxy(env.TRUST_PROXY, env, errors);
+
+  // Load demo invoices/contributions on store startup (default: true in development/test, false in production).
+  const seedDemoData = envBool(env.SEED_DEMO_DATA, !isProduction);
 
   // Secret strength validation in production
   if (isProduction) {
@@ -509,16 +557,27 @@ function loadConfig(env = process.env) {
     corsOrigins,
     txWaitMs,
     protocolFeeBps,
+    // Days after an invoice's due date before the maturity sweep reports it as overdue.
+    graceDays: envInt(env.MATURITY_GRACE_DAYS, 0, 0),
     indexerStateFile: env.INDEXER_STATE_FILE?.trim() || null,
+    documentStoreDir: env.DOCUMENT_STORE_DIR?.trim() || null,
+    seedDemoData,
     shutdownTimeoutMs,
     logLevel,
-    auditMaxEntries: envInt(env.AUDIT_MAX_ENTRIES, 10000, 1),
+    auditMaxEntries,
+    auditLogFile,
+    auditRotateBytes,
     webhooksMax,
     webhookFailureThreshold,
     webhookCooldownMs,
     // Optimistic concurrency: when true, fund/settle/cancel/escrow-link
     // mutations must send an If-Match header (428 Precondition Required otherwise).
     requireIfMatch: envBool(env.REQUIRE_IF_MATCH, false),
+    // When true, POST /api/invoices rejects unbound SME API keys so every SME
+    // key must be bound to an SME id (id:sme:sha256hex:SME_...).
+    requireSmeKeyBinding: envBool(env.REQUIRE_SME_KEY_BINDING, false),
+    allowlistCheck,
+    allowlistCacheTtlMs,
     trustProxy,
     // Readiness probe: per-check timeout, maximum accepted ledger age and how
     // long a probe result may be reused before the RPC is called again.

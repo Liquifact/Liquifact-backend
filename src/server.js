@@ -44,6 +44,7 @@ function createServer(app, options = {}) {
  * @param {string} [options.signal='SIGTERM']
  * @param {(code: number) => void} [options.exit=process.exit]
  * @param {{ log?: Function, error?: Function }} [options.logger=console]
+ * @param {Function|Function[]} [options.onBeforeExit=[]] hook(s) awaited after the server closes and bounded by `timeoutMs`
  * @returns {Promise<number>} resolves with the exit code (0 or 1)
  */
 function shutdown(server, options = {}) {
@@ -57,7 +58,11 @@ function shutdown(server, options = {}) {
     signal = 'SIGTERM',
     exit = process.exit,
     logger = console,
+    onBeforeExit = [],
   } = options;
+  const hooks = (Array.isArray(onBeforeExit) ? onBeforeExit : [onBeforeExit]).filter(
+    (hook) => typeof hook === 'function',
+  );
 
   const promise = new Promise((resolve) => {
     let settled = false;
@@ -103,10 +108,29 @@ function shutdown(server, options = {}) {
         finish(1);
         return;
       }
-      if (logger && typeof logger.log === 'function') {
-        logger.log('[shutdown] Server closed cleanly.');
+      if (hooks.length === 0) {
+        if (logger && typeof logger.log === 'function') {
+          logger.log('[shutdown] Server closed cleanly.');
+        }
+        finish(0);
+        return;
       }
-      finish(0);
+
+      (async () => {
+        for (const hook of hooks) {
+          await hook();
+        }
+      })().then(() => {
+        if (logger && typeof logger.log === 'function') {
+          logger.log('[shutdown] Server closed cleanly.');
+        }
+        finish(0);
+      }, (err) => {
+        if (logger && typeof logger.error === 'function') {
+          logger.error('[shutdown] Before-exit hook failed:', err);
+        }
+        finish(1);
+      });
     });
 
     if (typeof server.closeIdleConnections === 'function') {
@@ -127,6 +151,7 @@ function shutdown(server, options = {}) {
  * @param {number} [options.timeoutMs=10000]
  * @param {(code: number) => void} [options.exit=process.exit]
  * @param {{ log?: Function, error?: Function }} [options.logger=console]
+ * @param {Function|Function[]} [options.onBeforeExit=[]] hook(s) forwarded to shutdown()
  * @param {NodeJS.Process} [options.proc=process]
  * @returns {() => void}
  */

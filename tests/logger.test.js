@@ -209,4 +209,67 @@ describe('logger', () => {
       expect(parseWritten(stderrSpy).map((e) => e.level)).toEqual(['error']);
     });
   });
+
+  describe('metadata redaction', () => {
+    test('redacts authorization header and never prints the token value', () => {
+      const logger = loadLogger('info');
+      logger.info('x', { headers: { authorization: 'Bearer abc' } });
+
+      const raw = String(stdoutSpy.mock.calls[0][0]);
+      expect(raw).not.toContain('abc');
+
+      const [entry] = parseWritten(stdoutSpy);
+      expect(entry.headers.authorization).toBe('[REDACTED]');
+    });
+
+    test('redacts all credential-like keys case-insensitively at top level and nested depths', () => {
+      const logger = loadLogger('info');
+      logger.info('credentials', {
+        Authorization: 'Bearer top-secret',
+        'X-API-Key': 'k-123',
+        secret: 's-1',
+        token: 't-1',
+        password: 'p-1',
+        apiKey: 'ak-1',
+        cookie: 'sid=xyz',
+        nested: {
+          webhookSecret: 'whsec_999',
+          accessToken: 'jwt-value',
+          userPassword: 'pw',
+          APIKEY: 'ak-2',
+          'Set-Cookie': 'a=b',
+        },
+      });
+
+      const [entry] = parseWritten(stdoutSpy);
+      expect(entry.Authorization).toBe('[REDACTED]');
+      expect(entry['X-API-Key']).toBe('[REDACTED]');
+      expect(entry.secret).toBe('[REDACTED]');
+      expect(entry.token).toBe('[REDACTED]');
+      expect(entry.password).toBe('[REDACTED]');
+      expect(entry.apiKey).toBe('[REDACTED]');
+      expect(entry.cookie).toBe('[REDACTED]');
+      expect(entry.nested).toEqual({
+        webhookSecret: '[REDACTED]',
+        accessToken: '[REDACTED]',
+        userPassword: '[REDACTED]',
+        APIKEY: '[REDACTED]',
+        'Set-Cookie': '[REDACTED]',
+      });
+    });
+
+    test('preserves requestId and keyId', () => {
+      const logger = loadLogger('info');
+      logger.info('request', {
+        requestId: 'req-123',
+        keyId: 'key-456',
+        nested: { requestId: 'req-789', keyId: 'key-012' },
+      });
+
+      const [entry] = parseWritten(stdoutSpy);
+      expect(entry.requestId).toBe('req-123');
+      expect(entry.keyId).toBe('key-456');
+      expect(entry.nested).toEqual({ requestId: 'req-789', keyId: 'key-012' });
+    });
+  });
 });

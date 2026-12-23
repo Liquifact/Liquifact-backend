@@ -1,5 +1,7 @@
 # KYC provider resilience contract
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 KYC verification is an idempotent read of provider state. The service uses a bounded timeout, a conservative retry classifier, and a circuit breaker owned by the KYC dependency. The breaker is not shared with Redis, Soroban, email, or any other upstream.
 
 ## Retry policy

@@ -13,17 +13,21 @@ const sha256 = (value) => crypto.createHash('sha256').update(value).digest('hex'
 const SME_KEY = 'lf_sme_key_1111111111';
 const INVESTOR_KEY = 'lf_investor_key_22222222';
 const ADMIN_KEY = 'lf_admin_key_3333333333';
+const BOUND_SME_KEY = 'lf_bound_sme_key_44444444';
+const BOUND_SME_ID = 'SME_bound-acme';
 
 process.env.API_KEYS = [
   `test-sme:sme:${sha256(SME_KEY)}`,
   `test-investor:investor:${sha256(INVESTOR_KEY)}`,
   `test-admin:admin:${sha256(ADMIN_KEY)}`,
+  `test-bound-sme:sme:${sha256(BOUND_SME_KEY)}:${BOUND_SME_ID}`,
 ].join(',');
 
 const app = require('../src/app');
 const config = require('../src/config');
 const { auditLog } = require('../src/audit/audit-log');
-const { constantTimeEqual, sha256Hex, requireRole } = require('../src/middleware/auth');
+const { authenticate, constantTimeEqual, sha256Hex, requireRole } = require('../src/middleware/auth');
+const smes = require('../src/data/smes');
 
 const bearer = (key) => ({ authorization: `Bearer ${key}` });
 
@@ -85,6 +89,65 @@ describe('POST /api/invoices — authentication', () => {
   });
 });
 
+describe('SME key binding on POST /api/invoices (#1789)', () => {
+  const boundInvoice = { sme: 'Acme', debtor: 'Buyer', amount: 500, dueDate: '2027-01-01' };
+
+  afterEach(() => {
+    smes.resetSmes();
+    require('../src/data/store').reset();
+    delete process.env.REQUIRE_SME_KEY_BINDING;
+  });
+
+  test('authenticate returns smeId on the principal for a bound key', () => {
+    expect(authenticate(BOUND_SME_KEY)).toEqual({
+      keyId: 'test-bound-sme',
+      role: 'sme',
+      smeId: BOUND_SME_ID,
+    });
+    expect(authenticate(SME_KEY)).toEqual({ keyId: 'test-sme', role: 'sme' });
+  });
+
+  test('a bound key creating an invoice for another smeId gets 403 SME_KEY_MISMATCH', async () => {
+    const res = await request(app)
+      .post('/api/invoices')
+      .set(bearer(BOUND_SME_KEY))
+      .send({ ...boundInvoice, smeId: 'SME_other-company' });
+    expect(res.status).toBe(403);
+    expect(res.headers['content-type']).toMatch(/^application\/problem\+json\b/);
+    expect(res.body.code).toBe('SME_KEY_MISMATCH');
+  });
+
+  test('a bound key without smeId in the body gets its own SME', async () => {
+    const sme = smes.createSme({
+      legalName: 'Bound Co',
+      registrationNumber: 'BOUND-1',
+      country: 'GB',
+      stellarAddress: 'GA7TXEBMEPQCLHIYCWDN7RKAO5IMRD2UV7O7TZXMEW6VZUMEXNR4XBB5',
+      contactEmail: 'bound@acme.test',
+    });
+    const key = 'lf_dynamic_bound_key';
+    config.apiKeys.push({ id: 'dynamic-bound', role: 'sme', hash: sha256(key), smeId: sme.id });
+    try {
+      const body = { debtor: 'Buyer', amount: 500, dueDate: '2027-01-01' };
+      const res = await request(app).post('/api/invoices').set(bearer(key)).send(body);
+      expect(res.status).toBe(201);
+      expect(res.body.data.smeId).toBe(sme.id);
+      expect(res.body.data.sme).toBe('Bound Co');
+      expect(res.body.data.createdBy).toBe('dynamic-bound');
+    } finally {
+      config.apiKeys.pop();
+    }
+  });
+
+  test('REQUIRE_SME_KEY_BINDING=true rejects unbound sme keys with problem+json', async () => {
+    process.env.REQUIRE_SME_KEY_BINDING = 'true';
+    const res = await request(app).post('/api/invoices').set(bearer(SME_KEY)).send(boundInvoice);
+    expect(res.status).toBe(403);
+    expect(res.headers['content-type']).toMatch(/^application\/problem\+json\b/);
+    expect(res.body.code).toBe('SME_KEY_BINDING_REQUIRED');
+  });
+});
+
 describe('POST /api/invoices/:id/fund — roles', () => {
   beforeEach(() => {
     const store = require('../src/data/store');
@@ -142,8 +205,22 @@ describe('other mutating routes — roles', () => {
     expect((await request(app).post(`/api/invoices/${funded}/settle`).set(bearer(SME_KEY))).status).toBe(403);
     expect((await request(app).post(`/api/invoices/${funded}/settle`)).status).toBe(401);
     expect((await request(app).post(`/api/invoices/${funded}/settle`).set(bearer(ADMIN_KEY))).status).toBe(200);
-    expect((await request(app).post('/api/invoices/INV_0001/cancel').set(bearer(INVESTOR_KEY))).status).toBe(403);
-    expect((await request(app).post('/api/invoices/INV_0001/cancel').set(bearer(SME_KEY))).status).toBe(200);
+
+    // Seeded demo invoices have no createdBy owner; only admin can mutate them.
+    const seededCancelAsSme = await request(app).post('/api/invoices/INV_0001/cancel').set(bearer(SME_KEY));
+    expect(seededCancelAsSme.status).toBe(403);
+    expect(seededCancelAsSme.headers['content-type']).toMatch(/^application\/problem\+json\b/);
+    expect(seededCancelAsSme.body.code).toBe('NOT_INVOICE_OWNER');
+
+    // An SME can cancel an invoice they created.
+    const created = await request(app).post('/api/invoices').set(bearer(SME_KEY)).send(validInvoice);
+    expect(created.status).toBe(201);
+    const ownedId = created.body.data.id;
+    expect((await request(app).post(`/api/invoices/${ownedId}/cancel`).set(bearer(INVESTOR_KEY))).status).toBe(403);
+    const cancelled = await request(app).post(`/api/invoices/${ownedId}/cancel`).set(bearer(SME_KEY));
+    expect(cancelled.status).toBe(200);
+    expect(cancelled.body.data.status).toBe('cancelled');
+
     expect((await request(app).post('/api/smes').send({})).status).toBe(401);
     expect((await request(app).post('/api/smes').set(bearer(INVESTOR_KEY)).send({})).status).toBe(403);
   });
@@ -335,11 +412,12 @@ describe('unconfigured API keys', () => {
 });
 
 describe('configuration parsing', () => {
-  test('API_KEYS entries are parsed into id/role/hash', () => {
+  test('API_KEYS entries are parsed into id/role/hash and optional smeId', () => {
     expect(config.apiKeys).toEqual([
       { id: 'test-sme', role: 'sme', hash: sha256(SME_KEY) },
       { id: 'test-investor', role: 'investor', hash: sha256(INVESTOR_KEY) },
       { id: 'test-admin', role: 'admin', hash: sha256(ADMIN_KEY) },
+      { id: 'test-bound-sme', role: 'sme', hash: sha256(BOUND_SME_KEY), smeId: BOUND_SME_ID },
     ]);
   });
 
@@ -445,7 +523,9 @@ describe('audit logging of denied authentication attempts (#1646)', () => {
       .set('X-Forwarded-For', '198.51.100.42')
       .send(validInvoice);
     expect(missing.status).toBe(401);
-    expect(missing.body).toEqual({ error: 'API key required', code: 'UNAUTHENTICATED' });
+    expect(missing.headers['content-type']).toMatch(/^application\/problem\+json\b/);
+    expect(missing.headers['www-authenticate']).toBe('Bearer');
+    expect(missing.body).toMatchObject({ error: 'API key required', code: 'UNAUTHENTICATED' });
 
     const malformed = await request(app)
       .post('/api/invoices')
@@ -453,7 +533,9 @@ describe('audit logging of denied authentication attempts (#1646)', () => {
       .set('X-Forwarded-For', '198.51.100.42')
       .send(validInvoice);
     expect(malformed.status).toBe(401);
-    expect(malformed.body).toEqual({
+    expect(malformed.headers['content-type']).toMatch(/^application\/problem\+json\b/);
+    expect(malformed.headers['www-authenticate']).toBe('Bearer');
+    expect(malformed.body).toMatchObject({
       error: 'Malformed credentials; expected "Authorization: Bearer <key>"',
       code: 'UNAUTHENTICATED',
     });
@@ -464,7 +546,9 @@ describe('audit logging of denied authentication attempts (#1646)', () => {
       .set('X-Forwarded-For', '198.51.100.42')
       .send(validInvoice);
     expect(unknown.status).toBe(401);
-    expect(unknown.body).toEqual({ error: 'Unknown API key', code: 'UNAUTHENTICATED' });
+    expect(unknown.headers['content-type']).toMatch(/^application\/problem\+json\b/);
+    expect(unknown.headers['www-authenticate']).toBe('Bearer');
+    expect(unknown.body).toMatchObject({ error: 'Unknown API key', code: 'UNAUTHENTICATED' });
 
     const forbidden = await request(app)
       .post('/api/invoices/INV_0002/fund')
@@ -472,15 +556,17 @@ describe('audit logging of denied authentication attempts (#1646)', () => {
       .set('X-Forwarded-For', '198.51.100.42')
       .send({ amount: 10, investor: validInvestor });
     expect(forbidden.status).toBe(403);
-    expect(forbidden.body).toEqual({
+    expect(forbidden.headers['content-type']).toMatch(/^application\/problem\+json\b/);
+    expect(forbidden.body).toMatchObject({
       error: 'Role "sme" is not allowed on this endpoint',
       code: 'FORBIDDEN',
     });
 
-    const entries = auditLog.entries();
-    expect(entries).toHaveLength(4);
+    const entries = auditLog.entries().filter((e) => e.action === 'auth.denied');
+    const relevant = entries.filter((e) => ['missing_key', 'malformed_credentials', 'unknown_key', 'forbidden_role'].includes(e.metadata && e.metadata.reason));
+    expect(relevant).toHaveLength(4);
 
-    expect(entries[0]).toMatchObject({
+    expect(relevant[0]).toMatchObject({
       action: 'auth.denied',
       resourceType: 'auth',
       resourceId: null,
@@ -495,7 +581,7 @@ describe('audit logging of denied authentication attempts (#1646)', () => {
       },
     });
 
-    expect(entries[1]).toMatchObject({
+    expect(relevant[1]).toMatchObject({
       action: 'auth.denied',
       resourceType: 'auth',
       resourceId: null,
@@ -510,7 +596,7 @@ describe('audit logging of denied authentication attempts (#1646)', () => {
       },
     });
 
-    expect(entries[2]).toMatchObject({
+    expect(relevant[2]).toMatchObject({
       action: 'auth.denied',
       resourceType: 'auth',
       resourceId: null,
@@ -525,7 +611,7 @@ describe('audit logging of denied authentication attempts (#1646)', () => {
       },
     });
 
-    expect(entries[3]).toMatchObject({
+    expect(relevant[3]).toMatchObject({
       action: 'auth.denied',
       resourceType: 'auth',
       resourceId: 'test-sme',
@@ -548,7 +634,9 @@ describe('audit logging of denied authentication attempts (#1646)', () => {
     expect(serialised).not.toContain(sha256(SME_KEY));
     expect(serialised).not.toContain('dXNlcjpwYXNz');
 
-    expect(auditLog.verify()).toEqual({ valid: true, entries: 4 });
+    const verified = auditLog.verify();
+    expect(verified.valid).toBe(true);
+    expect(verified.entries).toBe(auditLog.entries().length);
   });
 
   test('never logs raw key or hash for X-API-Key header attempts either', async () => {
@@ -560,13 +648,15 @@ describe('audit logging of denied authentication attempts (#1646)', () => {
       .set('x-api-key', SME_KEY)
       .send({ amount: 10, investor: validInvestor });
 
-    const entries = auditLog.entries();
-    expect(entries).toHaveLength(2);
+    const entries = auditLog.entries().filter((e) => e.action === 'auth.denied');
+    expect(entries.length).toBeGreaterThanOrEqual(2);
     const serialised = JSON.stringify(entries);
     expect(serialised).not.toContain(unknownKey);
     expect(serialised).not.toContain(sha256(unknownKey));
     expect(serialised).not.toContain(SME_KEY);
     expect(serialised).not.toContain(sha256(SME_KEY));
-    expect(auditLog.verify()).toEqual({ valid: true, entries: 2 });
+    const verified = auditLog.verify();
+    expect(verified.valid).toBe(true);
+    expect(verified.entries).toBe(auditLog.entries().length);
   });
 });

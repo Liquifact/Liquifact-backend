@@ -183,6 +183,11 @@ function idempotency(req, res, next) {
     idempotencyReplaysTotal.inc();
     res.set('Idempotent-Replayed', 'true');
     res.set('Idempotency-Key', idempotencyKey);
+    if (existing.headers) {
+      for (const [name, value] of Object.entries(existing.headers)) {
+        res.set(name, value);
+      }
+    }
     return res.status(existing.status).json(existing.body);
   }
 
@@ -208,10 +213,18 @@ function idempotency(req, res, next) {
     const shouldCache = (status >= 200 && status < 300) || (status >= 400 && status < 500 && status !== 409 && status !== 429);
 
     if (shouldCache) {
+      const headers = {};
+      for (const name of ['Content-Type', 'Location', 'ETag']) {
+        const value = res.get(name);
+        if (value !== undefined) {
+          headers[name] = value;
+        }
+      }
       idempotencyStore.set(scopedKey, {
         fingerprint: fp,
         status,
         body,
+        headers,
         state: 'done',
         createdAt: new Date().toISOString(),
       }, TTL_SECONDS);

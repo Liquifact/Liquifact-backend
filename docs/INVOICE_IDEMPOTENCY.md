@@ -17,7 +17,7 @@ is never persisted in the idempotency record.
 | --- | --- | --- |
 | claimed | first request owns the key | handler executes once |
 | pending | another request is executing | 409 `request_in_progress` |
-| completed | response has been captured | original status/body replayed |
+| completed | response has been captured | original status, headers, and body replayed |
 | conflict | fingerprint differs | 409 `idempotency_conflict` |
 | expired | TTL elapsed | key is eligible for a fresh claim |
 
@@ -35,6 +35,18 @@ same atomic claim semantics and tenant scope.
 
 Clients should replay only the same canonical payload. A conflict requires a
 new key; changing the body under an existing key is never treated as a retry.
+
+### Replayed headers
+
+| Header | On replay |
+| --- | --- |
+| `Content-Type` | original value, e.g. `application/problem+json` for a cached `4xx` problem |
+| `Location` | original value, if the first response set it |
+| `ETag` | original value, if the first response set it |
+| `Idempotency-Key` | the key sent by the client |
+| `Idempotent-Replayed` | always `true`; absent on the first response |
+
+Other headers set by the original handler are not stored.
 
 ### Operational notes
 
