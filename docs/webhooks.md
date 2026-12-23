@@ -381,3 +381,21 @@ Prometheus counter with the outcome label:
 - The HMAC signature is always recomputed at replay time — stored payloads
   are never re-sent with a stale signature.
 - Batch size is hard-capped at 200 to prevent request-amplification abuse.
+
+
+## Send a test ping
+
+Administrators can verify a webhook endpoint without waiting for an invoice
+ event by calling:
+
+```http
+POST /api/webhooks/:id/ping
+Authorization: Bearer <ADMIN_API_TOKEN>
+```
+
+The endpoint returns `202 Accepted` with a `deliveryId` and `eventId`. It queues
+a normal signed delivery using the internal `webhook.ping` event and an envelope
+whose `data` contains the target `webhookId`. The ping appears in
+`GET /api/webhooks/:id/deliveries` and is not a subscribable event. Pings are
+allowed for disabled webhooks and do not change circuit-breaker state or the
+consecutive-failure count.

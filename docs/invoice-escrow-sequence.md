@@ -1,5 +1,7 @@
 # Invoice lifecycle and escrow funding
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 ```mermaid
 sequenceDiagram
   participant SME as SME portal

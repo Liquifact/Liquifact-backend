@@ -1,5 +1,7 @@
 # Environment Variable Additions for Idempotency Purge
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 ## Instructions
 
 Add the following environment variables to your `.env.example` and `.env` files.

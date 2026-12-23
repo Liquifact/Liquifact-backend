@@ -203,6 +203,7 @@ describe('SME onboarding and invoice verification (#1557)', () => {
     test('requires smeId', async () => {
       const response = await request(app).post('/api/invoices').set(authHeader()).send(validInvoice);
       expect(response.status).toBe(400);
+      expect(response.type).toBe('application/problem+json');
       expect(response.body.code).toBe('SME_ID_REQUIRED');
     });
 
@@ -217,6 +218,7 @@ describe('SME onboarding and invoice verification (#1557)', () => {
       for (const id of [pending.id, rejected.id, suspended.id]) {
         const response = await request(app).post('/api/invoices').set(authHeader()).send({ ...validInvoice, smeId: id });
         expect(response.status).toBe(403);
+        expect(response.type).toBe('application/problem+json');
         expect(response.body.code).toBe('SME_NOT_VERIFIED');
       }
       expect(store.list()).toHaveLength(4);
@@ -252,6 +254,7 @@ describe('SME onboarding and invoice verification (#1557)', () => {
     test('returns not found for an unknown smeId', async () => {
       const response = await request(app).post('/api/invoices').set(authHeader()).send({ ...validInvoice, smeId: 'SME_missing' });
       expect(response.status).toBe(404);
+      expect(response.type).toBe('application/problem+json');
       expect(response.body.code).toBe('SME_NOT_FOUND');
     });
   });

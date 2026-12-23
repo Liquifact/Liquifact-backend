@@ -1,9 +1,12 @@
 'use strict';
 
 const express = require('express');
+const { Address } = require('@stellar/stellar-sdk');
 const config = require('../config');
 const store = require('../data/store');
-const { reconcileInvoice } = require('../services/reconciliation');
+const contributions = require('../data/contributions');
+const { reconcileInvoice, reconcileInvestors } = require('../services/reconciliation');
+const contractReader = require('../stellar/contract-reader');
 const { requireAdminToken } = require('../middleware/require-admin-token');
 const escrowRoute = require('./escrow');
 
@@ -74,6 +77,90 @@ async function withConcurrency(tasks, limit) {
   return results;
 }
 
+function contributionReadKey(contractId, investor) {
+  return JSON.stringify([contractId, investor]);
+}
+
+/**
+ * Reads each distinct contract/investor pair with bounded concurrency.
+ *
+ * @param {Array<{contractId: string, contributions: Array<{investor: string}>}>} entries
+ * @returns {Promise<Map<string, {value?: string|number|bigint, error?: Error}>>}
+ */
+async function fetchInvestorContributions(entries) {
+  const requests = new Map();
+  for (const entry of entries) {
+    for (const contribution of entry.contributions) {
+      const key = contributionReadKey(entry.contractId, contribution.investor);
+      if (!requests.has(key)) {
+        requests.set(key, { contractId: entry.contractId, investor: contribution.investor });
+      }
+    }
+  }
+
+  const requestEntries = [...requests.entries()];
+  const tasks = requestEntries.map(([, { contractId, investor }]) => async () => {
+    try {
+      const address = new Address(investor).toScVal();
+      const value = await contractReader.simulateRead(
+        'get_contribution',
+        [address],
+        { contractId, timeoutMs: 5000 },
+      );
+      return { value };
+    } catch (error) {
+      return { error: error instanceof Error ? error : new Error(String(error)) };
+    }
+  });
+  const results = await withConcurrency(tasks, MAX_CONCURRENCY);
+  return new Map(requestEntries.map(([key], index) => [key, results[index]]));
+}
+
+/**
+ * Gets a prefetched contribution result or rethrows its RPC error.
+ *
+ * @param {Map<string, {value?: string|number|bigint, error?: Error}>} reads
+ * @returns {(contractId: string, investor: string) => Promise<string|number|bigint>}
+ */
+function cachedContributionReader(reads) {
+  return async (contractId, investor) => {
+    const result = reads.get(contributionReadKey(contractId, investor));
+    if (!result) {
+      throw new Error(`Missing get_contribution result for investor ${investor}`);
+    }
+    if (result.error) { throw result.error; }
+    return result.value;
+  };
+}
+
+/**
+ * Adds per-investor mismatches to an invoice result, reporting read failures as errors.
+ *
+ * @param {object} invoice invoice to reconcile
+ * @param {object} result invoice-level reconciliation result
+ * @param {Map<string, {value?: string|number|bigint, error?: Error}>} reads prefetched chain reads
+ * @returns {Promise<object>}
+ */
+async function includeInvestorMismatches(invoice, result, reads) {
+  if (result.status === 'missing_on_chain') { return result; }
+  try {
+    const investorMismatches = await reconcileInvestors(
+      invoice,
+      contributions.listByInvoice(invoice.id),
+      cachedContributionReader(reads),
+    );
+    const mismatches = [...result.mismatches, ...investorMismatches];
+    return { ...result, status: mismatches.length === 0 ? 'in_sync' : 'drift', mismatches };
+  } catch (error) {
+    return {
+      ...result,
+      status: 'error',
+      code: 'RPC_ERROR',
+      detail: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
 /**
  * Reconciles all on-chain invoices and returns a full report.
  *
@@ -101,6 +188,17 @@ async function reconcileAll() {
   const escrowByContract = new Map();
   contractIds.forEach((cid, i) => escrowByContract.set(cid, fetchResults[i]));
 
+  const investorReadEntries = onChainInvoices.flatMap((invoice) => {
+    const contractId = invoice.escrowContractId || config.contractId;
+    const escrowResult = escrowByContract.get(contractId);
+    if (escrowResult.error || !escrowResult.data) { return []; }
+    return [{
+      contractId,
+      contributions: contributions.listByInvoice(invoice.id),
+    }];
+  });
+  const investorReads = await fetchInvestorContributions(investorReadEntries);
+
   // Reconcile each invoice against its contract's escrow state.
   const results = [];
   for (const inv of onChainInvoices) {
@@ -121,7 +219,8 @@ async function reconcileAll() {
 
     // Attach the resolved contractId so reconcileInvoice can include it.
     const augmented = { ...inv, _resolvedContractId: cid };
-    results.push(reconcileInvoice(augmented, escrow));
+    const result = reconcileInvoice(augmented, escrow);
+    results.push(await includeInvestorMismatches(augmented, result, investorReads));
   }
 
   // Summarise.
@@ -188,7 +287,15 @@ router.get('/:invoiceId', async (req, res) => {
   }
 
   const augmented = { ...invoice, _resolvedContractId: cid };
-  return res.json(reconcileInvoice(augmented, escrow));
+  const result = reconcileInvoice(augmented, escrow);
+  if (req.query.investors !== 'true' || result.status === 'missing_on_chain') {
+    return res.json(result);
+  }
+  const investorReads = await fetchInvestorContributions([{
+    contractId: cid,
+    contributions: contributions.listByInvoice(invoice.id),
+  }]);
+  return res.json(await includeInvestorMismatches(augmented, result, investorReads));
 });
 
 module.exports = router;

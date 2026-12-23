@@ -15,6 +15,10 @@
  *   - Failed events do not prevent subsequent valid events from being ingested
  */
 
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { xdr } = require('@stellar/stellar-sdk');
 const {
   runOnce,
   collectContractIds,
@@ -22,6 +26,7 @@ const {
   MAX_CONTRACT_IDS_PER_FILTER,
 } = require('../../src/indexer/escrow-indexer');
 const { createEventStore } = require('../../src/indexer/EventStore');
+const { createQuarantineStore } = require('../../src/indexer/quarantine');
 const { getRpcServer, setRpcServer, resetRpcServer } = require('../../src/stellar/rpc');
 const config = require('../../src/config');
 
@@ -715,5 +720,80 @@ describe('runOnce — structured logger argument order (#1616)', () => {
       err: 'malformed xdr',
       eventId: 'bad-evt-1',
     });
+  });
+});
+
+describe('runOnce — undecodable event quarantine', () => {
+  test('adds one quarantine entry with metadata and base64 XDR when decodeEvent throws', async () => {
+    const store = createEventStore();
+    const quarantine = createQuarantineStore({ maxEntries: 10 });
+    const topicScVal = xdr.ScVal.scvSymbol('funded');
+    const badRawEvent = {
+      id: 'q-evt-1',
+      ledger: 420,
+      ledgerClosedAt: '2025-01-01T00:00:00Z',
+      txHash: 'deadbeef',
+      contractId: CONTRACT_ID,
+      topic: [topicScVal],
+      get value() {
+        throw new Error('corrupt scval map');
+      },
+    };
+    const server = {
+      getEvents: jest.fn().mockResolvedValue({
+        events: [badRawEvent],
+        cursor: 'c-q1',
+        latestLedger: 420,
+        oldestLedger: 1,
+      }),
+    };
+
+    const result = await runOnce({ server, store, quarantine, contractId: CONTRACT_ID, log: silentLog });
+    expect(result.decodeFailures).toBe(1);
+    expect(quarantine.size()).toBe(1);
+
+    const entry = quarantine.get('q-evt-1');
+    expect(entry).toMatchObject({
+      id: 'q-evt-1',
+      ledger: 420,
+      txHash: 'deadbeef',
+      contractId: CONTRACT_ID,
+      error: 'corrupt scval map',
+      topic: [topicScVal.toXDR('base64')],
+      value: null,
+    });
+  });
+
+  test('quarantine store is bounded and evicts oldest entries', () => {
+    const quarantine = createQuarantineStore({ maxEntries: 2 });
+    quarantine.record({ id: 'e1', ledger: 1, txHash: 't1', contractId: CONTRACT_ID }, new Error('err1'));
+    quarantine.record({ id: 'e2', ledger: 2, txHash: 't2', contractId: CONTRACT_ID }, new Error('err2'));
+    quarantine.record({ id: 'e3', ledger: 3, txHash: 't3', contractId: CONTRACT_ID }, new Error('err3'));
+
+    expect(quarantine.size()).toBe(2);
+    expect(quarantine.get('e1')).toBeNull();
+    expect(quarantine.get('e2')).not.toBeNull();
+    expect(quarantine.get('e3')).not.toBeNull();
+  });
+
+  test('quarantine store persists and reloads from filePath', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'quarantine-test-'));
+    const filePath = path.join(tmpDir, 'state.ndjson.quarantine.json');
+    try {
+      const q1 = createQuarantineStore({ maxEntries: 10, filePath });
+      q1.record({ id: 'persist-1', ledger: 99, txHash: 'abc', contractId: CONTRACT_ID }, new Error('boom'));
+      expect(fs.existsSync(filePath)).toBe(true);
+
+      const q2 = createQuarantineStore({ maxEntries: 10, filePath });
+      expect(q2.size()).toBe(1);
+      expect(q2.get('persist-1')).toMatchObject({
+        id: 'persist-1',
+        ledger: 99,
+        txHash: 'abc',
+        error: 'boom',
+      });
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

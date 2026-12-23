@@ -1,5 +1,7 @@
 # TypeScript migration plan (incremental, no big-bang)
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 Goal: allow adding `.ts` files inside `src/` gradually, without forcing an immediate rewrite of existing `.js`.
 
 This repo stays **CommonJS** (`"type": "commonjs"`), so the plan avoids ESM-only approaches.
