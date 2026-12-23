@@ -29,9 +29,11 @@ const router = Router();
  *     summary: Trigger one escrow event indexer pass
  *     description: >
  *       Pull-based Soroban RPC indexer trigger. Pages through getEvents for the
- *       configured contract, decodes known events into typed records, persists a
- *       cursor, and returns a summary. Protected by a Bearer token matching
- *       CRON_SECRET. Returns 404 when CRON_SECRET is unset.
+ *       configured contracts, decodes known events into typed records, persists
+ *       per-chunk cursors, and returns a summary. If only some contract chunks
+ *       fail, the route still returns 200 with a partial summary whose
+ *       `failedChunks` array lists each failed chunk. Protected by a Bearer token
+ *       matching CRON_SECRET. Returns 404 when CRON_SECRET is unset.
  *     tags:
  *       - Internal
  *     security:
@@ -51,7 +53,10 @@ const router = Router();
  *                 description: Maximum RPC pages to fetch per run.
  *     responses:
  *       200:
- *         description: Indexer run completed.
+ *         description: >
+ *           Indexer run completed. May be a partial summary when one or more
+ *           chunks failed; failed chunks are listed in `failedChunks` as
+ *           `{ cursorKey, error: 'RPC_ERROR' }`.
  *         content:
  *           application/json:
  *             schema:
@@ -130,11 +135,8 @@ router.post('/run', requireCronSecret, async (req, res) => {
       });
     }
     logger.error('Indexer trigger run failed', { err: err?.message ?? String(err) });
-    return res.status(500).json({
-      type: 'https://liquifact.io/problems/indexer-error',
-      title: 'Indexer Error',
-      status: 500,
-      detail: err?.message ?? 'Unknown indexer error',
+    return sendProblem(req, res, 'INDEXER_RUN_FAILED', {
+      detail: 'The indexer run failed unexpectedly.',
     });
   }
 });

@@ -1,5 +1,7 @@
 # Invoice Lifecycle State Machine API
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 ## Overview
 
 The Invoice Lifecycle API implements a tenant-scoped state machine for managing invoice transitions through the LiquiFact platform. The state machine enforces strict transition rules and maintains a complete, append-only audit trail of every state change.
@@ -171,6 +173,60 @@ Returns the full, tenant-scoped audit trail for an invoice, most recent first.
 }
 ```
 
+## Investor Refunds
+
+Cancelling an `open` or `funded` invoice records what each investor is owed back. Implemented in [`src/routes/invoices.js`](../src/routes/invoices.js) and stored by the invoice storage adapter, so refunds survive restarts when `DATA_FILE` is set. These endpoints use API keys, not the tenant headers described above.
+
+- One refund is created per investor, adding up all of their contributions. The refunds of an invoice sum to its `fundedAmount`. An invoice with no contributions gets no refunds.
+- `source` is `api` when `POST /api/invoices/:id/cancel` cancelled the invoice, or `chain` when a `refunded` or `funding_cancelled` escrow event did. Whichever arrives first records the refunds; later events for the same invoice add nothing.
+- Refunds start as `pending`, whatever the source. Only an admin can move them to `completed`.
+- Each new refund emits an `invoice.refund_recorded` webhook event with the refund in `data.invoice.refund`.
+
+### List refunds
+
+**`GET /api/invoices/:id/refunds`** (public)
+
+```json
+{
+  "data": [
+    {
+      "id": "RFD_0001",
+      "invoiceId": "INV_0002",
+      "investor": "GB46PNGL3W2G66OWSPBQOWWJWMEKO34HBZDAYAIZOKNPAU7PAZW7QHEE",
+      "amount": "18000",
+      "status": "pending",
+      "source": "api",
+      "createdAt": "2026-12-21T10:00:00.000Z",
+      "completedAt": null
+    }
+  ],
+  "decimals": 7
+}
+```
+
+### Complete a refund
+
+**`POST /api/invoices/:id/refunds/:refundId/complete`** (API key with the `admin` role)
+
+Takes no body and returns the updated refund in `data`. This records that the investor has been paid back; it does not move funds.
+
+| Code | Description | HTTP Status |
+|------|-------------|-------------|
+| `INVOICE_NOT_FOUND` | Invoice does not exist | 404 |
+| `REFUND_NOT_FOUND` | The invoice has no refund with this id | 404 |
+| `REFUND_ALREADY_COMPLETED` | The refund was already completed | 409 |
+
+### Portfolio
+
+In `GET /api/investors/:address/portfolio`, positions in cancelled invoices carry `refundStatus`: `refundPending` or `refunded`. They stay in `positions` but are excluded from `totalsByCurrency`.
+
+### Audit actions
+
+| Action | Recorded when |
+|--------|---------------|
+| `invoice.refund.record` | A refund is created (actor is the API key id, or `indexer` for chain events) |
+| `invoice.refund.complete` | A completion is accepted or rejected |
+
 ## PATCH Field Validation
 
 `PATCH /v1/invoices/:id` enforces **strict field-level validation** via the
@@ -312,6 +368,60 @@ Beyond the `pending`/`approved`/`linked_escrow`/`rejected`/`cancelled` lifecycle
 - **KYC gate on capital movement**: `POST /:id/link-escrow` requires `requireKycForFunding` to pass before the invoice is resolved or any transition is attempted.
 - **Actor resolution**: the acting principal is taken from `req.user.id`/`req.user.sub` (JWT), falling back to the request IP only when no authenticated user is present.
 - **Reason sanitization**: control characters are stripped and the string is trimmed before being persisted to the audit log, mitigating log-injection via the `reason` field.
+
+## Funded Invoice Overdue Signals (current in-memory API)
+
+The marketplace endpoints in `src/routes/invoices.js` derive an overdue signal
+from the invoice status and its UTC due date. The current date comes from
+`todayAsIso()` in `src/utils/clock.js`.
+
+- `overdue` (boolean) is `true` only when `status` is `funded` and `dueDate` is
+  before today UTC. Settled and cancelled invoices are never overdue, and an
+  invoice due today is not overdue.
+- `daysOverdue` (number) is the number of whole UTC days past `dueDate` for an
+  overdue invoice, and `0` otherwise.
+- `GET /api/invoices?overdue=true|false` filters on that derived boolean.
+  Invalid values return `400 VALIDATION_FAILED` with a parameter-specific
+  `details.overdue` error.
+
+Example invoice response fields on 2026-12-01 UTC:
+
+```json
+{
+  "id": "INV_0003",
+  "status": "funded",
+  "dueDate": "2026-11-28",
+  "fundedAmount": "42000",
+  "overdue": true,
+  "daysOverdue": 3
+}
+```
+
+`GET /api/stats` reports `overdue` at the top level and per currency. Each
+currency group also reports `overdueOutstanding`, the funded principal of its
+overdue invoices as a decimal string. Currencies are never combined.
+
+Example `GET /api/stats?currency=USDC` response fields on 2026-12-01 UTC:
+
+```json
+{
+  "invoices": 3,
+  "open": 1,
+  "overdue": 1,
+  "byStatus": { "open": 1, "funded": 1, "settled": 1, "cancelled": 0 },
+  "byCurrency": {
+    "USDC": {
+      "invoices": 3,
+      "faceValue": "79500",
+      "funded": "72500",
+      "outstanding": "42000",
+      "overdue": 1,
+      "overdueOutstanding": "42000",
+      "weightedYieldBps": 726
+    }
+  }
+}
+```
 
 ## Testing
 

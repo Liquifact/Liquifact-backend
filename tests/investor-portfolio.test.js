@@ -3,14 +3,23 @@
 const request = require('supertest');
 const crypto = require('crypto');
 
-// Mutating routes require an API key (issue #1534). Configure a single admin
-// key before the app (and its config) is loaded.
+// Mutating routes require an API key (issue #1534). Configure one
+// key per role before the app (and its config) is loaded.
 const ADMIN_KEY = 'lf_test_admin_key';
-process.env.API_KEYS = `test-admin:admin:${crypto.createHash('sha256').update(ADMIN_KEY).digest('hex')}`;
+const SME_KEY = 'lf_test_sme_key';
+const INVESTOR_KEY = 'lf_test_investor_key';
+process.env.API_KEYS = [['admin', ADMIN_KEY], ['sme', SME_KEY], ['investor', INVESTOR_KEY]]
+  .map(([role, key]) => `test-${role}:${role}:${crypto.createHash('sha256').update(key).digest('hex')}`)
+  .join(',');
 
 const app = require('../src/app');
 const store = require('../src/data/store');
 const contributions = require('../src/data/contributions');
+const config = require('../src/config');
+const { auditLog } = require('../src/audit/audit-log');
+const emitter = require('../src/webhooks/emitter');
+const { parseAmount } = require('../src/lib/money');
+const { auditLog } = require('../src/audit/audit-log');
 
 /** Authenticated POST helper (mutating routes require an API key). */
 const authedPost = (url) => request(app).post(url).set('authorization', `Bearer ${ADMIN_KEY}`);
@@ -20,6 +29,85 @@ beforeEach(() => store.reset());
 const INVESTOR_A = 'GA7TXEBMEPQCLHIYCWDN7RKAO5IMRD2UV7O7TZXMEW6VZUMEXNR4XBB5';
 const INVESTOR_B = 'GBTUJNOF2WAAUPKCJHBB76ID5HGN6KMTUG43F3Z344T7QRTP7B7TVPVC';
 const INVESTOR_EMPTY = 'GBD3OBQM2K3GSBVKRPZOUW3DTZLWMOKIGW2XW6ZQ3PFFNIAT7NFBN6IV';
+
+describe('Settlement payout allocations', () => {
+  const originalFeeBps = config.protocolFeeBps;
+  afterEach(() => { config.protocolFeeBps = originalFeeBps; });
+
+  /** Fills INV_0002 (18000 already seeded, yield 650 bps) from two more investors. */
+  async function fundInv2() {
+    await authedPost('/api/invoices/INV_0002/fund').send({ amount: 3000, investor: INVESTOR_A });
+    await authedPost('/api/invoices/INV_0002/fund').send({ amount: 1000, investor: INVESTOR_B });
+    await authedPost('/api/invoices/INV_0002/fund').send({ amount: 3000, investor: INVESTOR_B });
+    expect(store.get('INV_0002').status).toBe('funded');
+  }
+
+  test('settling records one net-of-fee row per investor, audits totals and sets realisedPayout', async () => {
+    config.protocolFeeBps = 100;
+    await fundInv2();
+
+    const before = await request(app).get('/api/invoices/INV_0002/payouts');
+    expect(before.status).toBe(200);
+    expect(before.body).toMatchObject({ status: 'funded', data: [], totals: { payout: '0', investors: 0 } });
+    const openPortfolio = await request(app).get(`/api/investors/${INVESTOR_A}/portfolio`);
+    expect(openPortfolio.body.positions[0]).not.toHaveProperty('realisedPayout');
+
+    expect((await authedPost('/api/invoices/INV_0002/settle')).status).toBe(200);
+
+    const { status, body } = await request(app).get('/api/invoices/INV_0002/payouts');
+    expect(status).toBe(200);
+    expect(body).toMatchObject({ invoiceId: 'INV_0002', status: 'settled', currency: 'USDC', decimals: 7 });
+    // 25000 + 1625 coupon = 26625 gross; 1% fee = 266.25.
+    const totals = { principal: '25000', coupon: '1625', fee: '266.25', payout: '26358.75', investors: 3 };
+    expect(body.totals).toEqual(totals);
+    expect(body.data.map((row) => row.investor)).toEqual([INVESTOR_A, contributions.DEMO_INVESTOR, INVESTOR_B].sort());
+    expect(body.data.find((row) => row.investor === INVESTOR_B)).toEqual({
+      investor: INVESTOR_B, principal: '4000', coupon: '260', fee: '42.6', payout: '4217.4',
+      createdAt: expect.any(String), claimed: false, claimedAt: null, claimTxHash: null,
+    });
+
+    const portfolio = await request(app).get(`/api/investors/${INVESTOR_B}/portfolio`);
+    expect(portfolio.body.positions[0]).toMatchObject({ status: 'settled', expectedPayout: '4260', realisedPayout: '4217.4' });
+
+    const entry = auditLog.entries().filter((e) => e.action === 'invoice.settle' && e.outcome === 'success').pop();
+    expect(entry.metadata.payouts).toEqual(totals);
+
+    // A second settle is rejected and must not duplicate the ledger.
+    expect((await authedPost('/api/invoices/INV_0002/settle')).status).toBe(409);
+    expect(store.listPayouts('INV_0002')).toHaveLength(3);
+  });
+
+  test('a failed allocation leaves the invoice funded with no rows', () => {
+    const invoice = store.get('INV_0003');
+    expect(() => store.settle(invoice, { protocolFeeBps: 10001 })).toThrow(RangeError);
+    expect(invoice.status).toBe('funded');
+    expect(store.listPayouts('INV_0003')).toEqual([]);
+  });
+
+  test('seeded settled invoice exposes its allocation', async () => {
+    const { body } = await request(app).get(`/api/investors/${contributions.DEMO_INVESTOR}/portfolio?status=settled`);
+    expect(body.positions).toHaveLength(1);
+    expect(body.positions[0]).toMatchObject({ invoiceId: 'INV_0004', realisedPayout: '13625' });
+  });
+
+  test('payouts returns 404 for an unknown invoice', async () => {
+    const res = await request(app).get('/api/invoices/INV_9999/payouts');
+    expect(res.status).toBe(404);
+    expect(res.body.code).toBe('INVOICE_NOT_FOUND');
+  });
+
+  test('payouts is listed in the endpoint index and OpenAPI', async () => {
+    const index = await request(app).get('/').set('Accept', 'application/json');
+    expect(index.body.endpoints).toEqual(expect.arrayContaining([
+      expect.objectContaining({ method: 'GET', path: '/api/invoices/:id/payouts' }),
+    ]));
+    const spec = (await request(app).get('/openapi.json')).body;
+    expect(spec.paths['/api/invoices/{id}/payouts'].get.responses['200']).toBeDefined();
+    const position = spec.paths['/api/investors/{address}/portfolio'].get.responses['200']
+      .content['application/json'].schema.properties.positions.items;
+    expect(position.properties.realisedPayout).toBeDefined();
+  });
+});
 
 describe('Investor Contributions and Portfolio', () => {
   test('funds INV_0002 from two investors and asserts contributions, totals, and each portfolio', async () => {
@@ -410,3 +498,155 @@ describe('Investor Contributions and Portfolio', () => {
   });
 });
 
+describe('Investor refunds on cancel', () => {
+  const sumMinor = (refunds) => refunds.reduce((acc, r) => acc + parseAmount(r.amount), 0n);
+
+  /** Fully funds INV_0002 (18000 seeded) from A (twice) and B, then cancels it. */
+  async function cancelFundedInvoice() {
+    for (const [amount, investor] of [['1000.0000001', INVESTOR_A], ['2000', INVESTOR_B], ['3999.9999999', INVESTOR_A]]) {
+      expect((await authedPost('/api/invoices/INV_0002/fund').send({ amount, investor })).status).toBe(200);
+    }
+    expect(store.get('INV_0002').status).toBe('funded');
+    const res = await authedPost('/api/invoices/INV_0002/cancel');
+    expect(res.status).toBe(200);
+    return (await request(app).get('/api/invoices/INV_0002/refunds')).body.data;
+  }
+
+  beforeEach(() => auditLog.resetForTests());
+
+  test('cancelling a funded invoice records one refund per investor summing to fundedAmount', async () => {
+    const events = [];
+    const listener = (payload) => events.push(payload);
+    emitter.on('invoice.refund_recorded', listener);
+    let refunds;
+    try {
+      refunds = await cancelFundedInvoice();
+    } finally {
+      emitter.off('invoice.refund_recorded', listener);
+    }
+
+    expect(refunds.map((r) => [r.investor, r.amount])).toEqual([
+      [contributions.DEMO_INVESTOR, '18000'],
+      [INVESTOR_A, '5000'],
+      [INVESTOR_B, '2000'],
+    ]);
+    expect(sumMinor(refunds)).toBe(store.get('INV_0002').fundedAmountMinor);
+    for (const refund of refunds) {
+      expect(refund).toEqual(expect.objectContaining({
+        id: expect.stringMatching(/^RFD_\d{4}$/),
+        invoiceId: 'INV_0002',
+        status: 'pending',
+        source: 'api',
+        completedAt: null,
+      }));
+    }
+
+    expect(events.map((e) => e.refund)).toEqual(refunds);
+    expect(events.every((e) => e.id === 'INV_0002' && e.status === 'cancelled')).toBe(true);
+
+    const audited = auditLog.query({ action: 'invoice.refund.record' }).data;
+    expect(audited.map((e) => e.after.id).sort()).toEqual(refunds.map((r) => r.id).sort());
+    expect(audited.every((e) => e.actor === 'test-admin' && e.resourceId === 'INV_0002')).toBe(true);
+  });
+
+  test('cancelling a partially funded open invoice records refunds; an unfunded one records none', async () => {
+    await authedPost('/api/invoices/INV_0002/cancel');
+    const partial = await request(app).get('/api/invoices/INV_0002/refunds');
+    expect(partial.body.data.map((r) => r.amount)).toEqual(['18000']);
+
+    await authedPost('/api/invoices/INV_0001/cancel');
+    const empty = await request(app).get('/api/invoices/INV_0001/refunds');
+    expect(empty.status).toBe(200);
+    expect(empty.body).toEqual({ data: [], decimals: 7 });
+
+    // A rejected second cancel must not add refunds.
+    expect((await authedPost('/api/invoices/INV_0002/cancel')).status).toBe(409);
+    expect((await request(app).get('/api/invoices/INV_0002/refunds')).body.data).toHaveLength(1);
+  });
+
+  test('GET refunds returns 404 for a missing invoice', async () => {
+    const res = await request(app).get('/api/invoices/INV_9999/refunds');
+    expect(res.status).toBe(404);
+    expect(res.body.code).toBe('INVOICE_NOT_FOUND');
+  });
+
+  test('portfolio marks cancelled positions and excludes them from totals', async () => {
+    await authedPost('/api/invoices/INV_0001/fund').send({ amount: 50, investor: INVESTOR_B });
+    const refunds = await cancelFundedInvoice();
+    const portfolio = async () => (await request(app).get(`/api/investors/${INVESTOR_B}/portfolio`)).body;
+    const position = (body, id) => body.positions.find((p) => p.invoiceId === id);
+
+    const pending = await portfolio();
+    expect(position(pending, 'INV_0002')).toEqual(expect.objectContaining({
+      status: 'cancelled', principal: '2000', refundStatus: 'refundPending',
+    }));
+    expect(position(pending, 'INV_0001')).not.toHaveProperty('refundStatus');
+    const expectedTotals = {
+      XLM: { principal: '50', expectedCoupon: '4', expectedPayout: '54' },
+      USDC: { principal: '0', expectedCoupon: '0', expectedPayout: '0' },
+    };
+    expect(pending.totalsByCurrency).toEqual(expectedTotals);
+
+    const mine = refunds.find((r) => r.investor === INVESTOR_B);
+    expect((await authedPost(`/api/invoices/INV_0002/refunds/${mine.id}/complete`)).status).toBe(200);
+    const done = await portfolio();
+    expect(position(done, 'INV_0002').refundStatus).toBe('refunded');
+    expect(done.totalsByCurrency).toEqual(expectedTotals);
+
+    // Another investor's refund on the same invoice is still pending.
+    const other = await request(app).get(`/api/investors/${INVESTOR_A}/portfolio`);
+    expect(position(other.body, 'INV_0002').refundStatus).toBe('refundPending');
+  });
+
+  test('completing a refund is admin-only', async () => {
+    const [refund] = await cancelFundedInvoice();
+    const url = `/api/invoices/INV_0002/refunds/${refund.id}/complete`;
+
+    expect((await request(app).post(url)).status).toBe(401);
+    for (const key of [SME_KEY, INVESTOR_KEY]) {
+      const res = await request(app).post(url).set('authorization', `Bearer ${key}`);
+      expect(res.status).toBe(403);
+    }
+    expect(store.getRefund('INV_0002', refund.id).status).toBe('pending');
+  });
+
+  test('completing a refund is audited, and repeats or unknown ids are rejected', async () => {
+    const [refund] = await cancelFundedInvoice();
+    const complete = (invoiceId, refundId) => authedPost(`/api/invoices/${invoiceId}/refunds/${refundId}/complete`);
+
+    const ok = await complete('INV_0002', refund.id);
+    expect(ok.status).toBe(200);
+    expect(ok.body.data).toEqual({ ...refund, status: 'completed', completedAt: expect.any(String) });
+
+    const again = await complete('INV_0002', refund.id);
+    expect([again.status, again.body.code]).toEqual([409, 'REFUND_ALREADY_COMPLETED']);
+    expect(store.getRefund('INV_0002', refund.id).completedAt).toBe(ok.body.data.completedAt);
+
+    const unknown = await complete('INV_0002', 'RFD_9999');
+    expect([unknown.status, unknown.body.code]).toEqual([404, 'REFUND_NOT_FOUND']);
+    // A refund is only reachable through its own invoice.
+    const wrongInvoice = await complete('INV_0001', refund.id);
+    expect([wrongInvoice.status, wrongInvoice.body.code]).toEqual([404, 'REFUND_NOT_FOUND']);
+    const noInvoice = await complete('INV_9999', refund.id);
+    expect([noInvoice.status, noInvoice.body.code]).toEqual([404, 'INVOICE_NOT_FOUND']);
+
+    const entries = auditLog.entries().filter((e) => e.action === 'invoice.refund.complete');
+    expect(entries.map((e) => [e.outcome, e.statusCode])).toEqual([
+      ['success', 200], ['rejected', 409], ['rejected', 404], ['rejected', 404], ['rejected', 404],
+    ]);
+    expect(entries[0]).toEqual(expect.objectContaining({
+      actor: 'test-admin',
+      before: expect.objectContaining({ id: refund.id, status: 'pending' }),
+      after: expect.objectContaining({ id: refund.id, status: 'completed' }),
+    }));
+  });
+
+  test('OpenAPI documents the refund routes and portfolio field', async () => {
+    const spec = (await request(app).get('/openapi.json')).body;
+    expect(spec.paths['/api/invoices/{id}/refunds'].get).toBeDefined();
+    const complete = spec.paths['/api/invoices/{id}/refunds/{refundId}/complete'].post;
+    expect(complete.security).toEqual([{ ApiKeyAuth: [] }]);
+    expect(Object.keys(complete.responses)).toEqual(expect.arrayContaining(['200', '401', '403', '404', '409']));
+    expect(spec.components.schemas.Refund).toBeDefined();
+  });
+});

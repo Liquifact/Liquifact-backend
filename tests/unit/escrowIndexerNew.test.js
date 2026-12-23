@@ -15,6 +15,10 @@
  *   - Failed events do not prevent subsequent valid events from being ingested
  */
 
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { xdr } = require('@stellar/stellar-sdk');
 const {
   runOnce,
   collectContractIds,
@@ -22,7 +26,9 @@ const {
   MAX_CONTRACT_IDS_PER_FILTER,
 } = require('../../src/indexer/escrow-indexer');
 const { createEventStore } = require('../../src/indexer/EventStore');
+const { createQuarantineStore } = require('../../src/indexer/quarantine');
 const { getRpcServer, setRpcServer, resetRpcServer } = require('../../src/stellar/rpc');
+const { escrowIndexerCycleFailuresTotal } = require('../../src/metrics/registry');
 const config = require('../../src/config');
 
 // ---------------------------------------------------------------------------//
@@ -185,6 +191,7 @@ describe('runOnce — result structure', () => {
     expect('decodeFailures' in result).toBe(true);
     expect('cursor' in result).toBe(true);
     expect('latestLedger' in result).toBe(true);
+    expect('failedChunks' in result).toBe(true);
 
     // Verify correct types
     expect(typeof result.ingested).toBe('number');
@@ -192,6 +199,7 @@ describe('runOnce — result structure', () => {
     expect(typeof result.decodeFailures).toBe('number');
     expect(result.cursor === null || typeof result.cursor === 'string').toBe(true);
     expect(typeof result.latestLedger).toBe('number');
+    expect(result.failedChunks).toEqual([]);
   });
 });
 
@@ -516,6 +524,68 @@ describe('runOnce — multi-contract indexing', () => {
     expect(result.ingested).toBe(1);
   });
 
+  test('isolates per-chunk RPC failures and still advances later chunks', async () => {
+    const store = createEventStore();
+    const expected = [config.contractId, ...LINKED_CONTRACTS].sort();
+    const firstChunk = expected.slice(0, 5);
+    const secondChunk = expected.slice(5);
+    const firstChunkKey = firstChunk.join(',');
+    const secondChunkKey = secondChunk.join(',');
+    const failuresBefore = escrowIndexerCycleFailuresTotal.get();
+
+    const server = {
+      getEvents: jest.fn().mockImplementation((req) => {
+        const ids = req.filters[0].contractIds;
+        if (ids.join(',') === firstChunkKey) {
+          return Promise.reject(new Error('bad contract id'));
+        }
+        return Promise.resolve({
+          events: ids.map((id) => makeRawEvent(`evt-${id}`, 'funded', id)),
+          cursor: `cur-${ids[0]}`,
+          latestLedger: 900,
+          oldestLedger: 1,
+        });
+      }),
+    };
+
+    const result = await runOnce({
+      server,
+      store,
+      data: fakeDataStore(LINKED_CONTRACTS),
+      log: silentLog,
+    });
+
+    expect(server.getEvents).toHaveBeenCalledTimes(2);
+    expect(result.failedChunks).toEqual([
+      { cursorKey: `chunk:${firstChunkKey}`, error: 'RPC_ERROR' },
+    ]);
+    expect(store.getCursor(`chunk:${firstChunkKey}`)).toBeNull();
+    expect(store.getCursor(`chunk:${secondChunkKey}`)).toBe(`cur-${secondChunk[0]}`);
+    expect(result.cursors[`chunk:${secondChunkKey}`]).toBe(`cur-${secondChunk[0]}`);
+    expect(result.ingested).toBe(secondChunk.length);
+    expect(escrowIndexerCycleFailuresTotal.get()).toBe(failuresBefore);
+  });
+
+  test('rejects and counts one cycle failure when every chunk fails', async () => {
+    const store = createEventStore();
+    const server = {
+      getEvents: jest.fn().mockRejectedValue(new Error('rpc down')),
+    };
+    const failuresBefore = escrowIndexerCycleFailuresTotal.get();
+
+    await expect(
+      runOnce({
+        server,
+        store,
+        data: fakeDataStore(LINKED_CONTRACTS),
+        log: silentLog,
+      }),
+    ).rejects.toThrow('rpc down');
+
+    expect(server.getEvents).toHaveBeenCalledTimes(2);
+    expect(escrowIndexerCycleFailuresTotal.get()).toBe(failuresBefore + 1);
+  });
+
   test('tags events with the originating contract when the raw event omits it', async () => {
     const store = createEventStore();
     const raw = makeRawEvent('evt-no-contract');
@@ -715,5 +785,80 @@ describe('runOnce — structured logger argument order (#1616)', () => {
       err: 'malformed xdr',
       eventId: 'bad-evt-1',
     });
+  });
+});
+
+describe('runOnce — undecodable event quarantine', () => {
+  test('adds one quarantine entry with metadata and base64 XDR when decodeEvent throws', async () => {
+    const store = createEventStore();
+    const quarantine = createQuarantineStore({ maxEntries: 10 });
+    const topicScVal = xdr.ScVal.scvSymbol('funded');
+    const badRawEvent = {
+      id: 'q-evt-1',
+      ledger: 420,
+      ledgerClosedAt: '2025-01-01T00:00:00Z',
+      txHash: 'deadbeef',
+      contractId: CONTRACT_ID,
+      topic: [topicScVal],
+      get value() {
+        throw new Error('corrupt scval map');
+      },
+    };
+    const server = {
+      getEvents: jest.fn().mockResolvedValue({
+        events: [badRawEvent],
+        cursor: 'c-q1',
+        latestLedger: 420,
+        oldestLedger: 1,
+      }),
+    };
+
+    const result = await runOnce({ server, store, quarantine, contractId: CONTRACT_ID, log: silentLog });
+    expect(result.decodeFailures).toBe(1);
+    expect(quarantine.size()).toBe(1);
+
+    const entry = quarantine.get('q-evt-1');
+    expect(entry).toMatchObject({
+      id: 'q-evt-1',
+      ledger: 420,
+      txHash: 'deadbeef',
+      contractId: CONTRACT_ID,
+      error: 'corrupt scval map',
+      topic: [topicScVal.toXDR('base64')],
+      value: null,
+    });
+  });
+
+  test('quarantine store is bounded and evicts oldest entries', () => {
+    const quarantine = createQuarantineStore({ maxEntries: 2 });
+    quarantine.record({ id: 'e1', ledger: 1, txHash: 't1', contractId: CONTRACT_ID }, new Error('err1'));
+    quarantine.record({ id: 'e2', ledger: 2, txHash: 't2', contractId: CONTRACT_ID }, new Error('err2'));
+    quarantine.record({ id: 'e3', ledger: 3, txHash: 't3', contractId: CONTRACT_ID }, new Error('err3'));
+
+    expect(quarantine.size()).toBe(2);
+    expect(quarantine.get('e1')).toBeNull();
+    expect(quarantine.get('e2')).not.toBeNull();
+    expect(quarantine.get('e3')).not.toBeNull();
+  });
+
+  test('quarantine store persists and reloads from filePath', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'quarantine-test-'));
+    const filePath = path.join(tmpDir, 'state.ndjson.quarantine.json');
+    try {
+      const q1 = createQuarantineStore({ maxEntries: 10, filePath });
+      q1.record({ id: 'persist-1', ledger: 99, txHash: 'abc', contractId: CONTRACT_ID }, new Error('boom'));
+      expect(fs.existsSync(filePath)).toBe(true);
+
+      const q2 = createQuarantineStore({ maxEntries: 10, filePath });
+      expect(q2.size()).toBe(1);
+      expect(q2.get('persist-1')).toMatchObject({
+        id: 'persist-1',
+        ledger: 99,
+        txHash: 'abc',
+        error: 'boom',
+      });
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });
