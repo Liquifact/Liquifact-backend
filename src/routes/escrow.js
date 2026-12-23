@@ -3,7 +3,7 @@
 const express = require('express');
 const config = require('../config');
 const { decodeEscrow } = require('../stellar/escrow-decoder');
-const { conflict } = require('../errors');
+const { conflict, sendProblem } = require('../errors');
 const { getRpcServer } = require('../stellar/rpc');
 const contractReader = require('../stellar/contract-reader');
 const { Address, StrKey } = require('@stellar/stellar-sdk');
@@ -119,6 +119,7 @@ router.get('/live', async (req, res) => {
 const CACHE_TTL_MS = 5000;
 const CACHE_LIMIT = 1000;
 const positionCache = new Map();
+const inflight = new Map();
 
 /**
  * @param {string|number|bigint} value raw stroop amount
@@ -145,6 +146,46 @@ function unixIso(seconds) {
   return n === 0 ? null : new Date(n * 1000).toISOString();
 }
 
+/**
+ * Reads the full investor position (seven view simulations plus latestLedger)
+ * with a single-flight guarantee: concurrent cache misses for the same address
+ * await the same in-flight read instead of each starting an eight-call fan-out.
+ * Failed reads reject shared by all waiters and are never cached.
+ *
+ * @param {string} investor Stellar G- or C-address
+ * @returns {Promise<object>} decoded position snapshot
+ */
+async function readInvestorPosition(investor) {
+  const addressScVal = new Address(investor).toScVal();
+  const reads = POSITION_METHODS.map(async (method) => {
+    try {
+      return await contractReader.simulateRead(method,
+        method === 'is_allowlist_active' ? [] : [addressScVal], { timeoutMs: 5000 });
+    } catch {
+      throw new Error(method);
+    }
+  });
+  reads.push(contractReader.latestLedger().catch(() => {
+    throw new Error('latestLedger');
+  }));
+  const [contribution, claimablePayout, claimed, effectiveYieldBps,
+    claimNotBefore, active, allowlisted, latestLedger] = await Promise.all(reads);
+  return {
+    investor,
+    contractId: config.contractId,
+    contribution: String(contribution),
+    contributionDecimal: decimalStroops(contribution),
+    claimablePayout: String(claimablePayout),
+    claimablePayoutDecimal: decimalStroops(claimablePayout),
+    claimed: Boolean(claimed),
+    effectiveYieldBps: Number(effectiveYieldBps),
+    claimNotBefore: Number(claimNotBefore),
+    claimNotBeforeIso: unixIso(claimNotBefore),
+    allowlist: { active: Boolean(active), allowlisted: Boolean(allowlisted), eligible: !active || Boolean(allowlisted) },
+    latestLedger,
+  };
+}
+
 const POSITION_METHODS = [
   'get_contribution',
   'get_claimable_payout',
@@ -158,53 +199,42 @@ const POSITION_METHODS = [
 router.get('/investors/:address', async (req, res) => {
   const investor = req.params.address;
   if (!StrKey.isValidEd25519PublicKey(investor) && !StrKey.isValidContract(investor)) {
-    return res.status(400).json({ code: 'INVALID_ADDRESS' });
+    return sendProblem(req, res, 'INVALID_INVESTOR_ADDRESS');
   }
   const now = Date.now();
   const cached = positionCache.get(investor);
   if (cached && cached.expiresAt > now) {
+    res.set('X-Cache', 'hit');
     return res.json(cached.value);
   }
-  positionCache.delete(investor);
-  const addressScVal = new Address(investor).toScVal();
-  try {
-    const reads = POSITION_METHODS.map(async (method) => {
-      try {
-        return await contractReader.simulateRead(method,
-          method === 'is_allowlist_active' ? [] : [addressScVal], { timeoutMs: 5000 });
-      } catch {
-        throw new Error(method);
+  let entry = inflight.get(investor);
+  let cacheStatus;
+  if (entry) {
+    cacheStatus = 'coalesced';
+  } else {
+    cacheStatus = 'miss';
+    entry = readInvestorPosition(investor).then((snapshot) => {
+      // Preserve the verified snapshot for five seconds, bounding memory usage.
+      positionCache.delete(investor);
+      positionCache.set(investor, { value: snapshot, expiresAt: Date.now() + CACHE_TTL_MS });
+      while (positionCache.size > CACHE_LIMIT) {
+        positionCache.delete(positionCache.keys().next().value);
       }
+      return snapshot;
     });
-    reads.push(contractReader.latestLedger().catch(() => {
-      throw new Error('latestLedger');
-    }));
-    const [contribution, claimablePayout, claimed, effectiveYieldBps,
-      claimNotBefore, active, allowlisted, latestLedger] = await Promise.all(reads);
-    const snapshot = {
-      investor,
-      contractId: config.contractId,
-      contribution: String(contribution),
-      contributionDecimal: decimalStroops(contribution),
-      claimablePayout: String(claimablePayout),
-      claimablePayoutDecimal: decimalStroops(claimablePayout),
-      claimed: Boolean(claimed),
-      effectiveYieldBps: Number(effectiveYieldBps),
-      claimNotBefore: Number(claimNotBefore),
-      claimNotBeforeIso: unixIso(claimNotBefore),
-      allowlist: { active: Boolean(active), allowlisted: Boolean(allowlisted), eligible: !active || Boolean(allowlisted) },
-      latestLedger,
-    };
-    // Preserve the verified snapshot for five seconds, bounding memory usage.
-    positionCache.delete(investor);
-    positionCache.set(investor, { value: snapshot, expiresAt: Date.now() + CACHE_TTL_MS });
-    while (positionCache.size > CACHE_LIMIT) {
-      positionCache.delete(positionCache.keys().next().value);
-    }
+    inflight.set(investor, entry);
+    // Remove the in-flight entry once it settles, whether it resolves (cached
+    // above) or rejects (not cached). Swallow the finally rejection so it cannot
+    // escape as an unhandled error; the route's catch handles the failure itself.
+    entry.finally(() => { inflight.delete(investor); }).catch(() => {});
+  }
+  res.set('X-Cache', cacheStatus);
+  try {
+    const snapshot = await entry;
     return res.json(snapshot);
   } catch (err) {
     const known = [...POSITION_METHODS, 'latestLedger'].includes(err.message);
-    return res.status(502).json({ code: 'ESCROW_READ_FAILED', method: known ? err.message : 'decode' });
+    return sendProblem(req, res, 'ESCROW_READ_FAILED', { extra: { method: known ? err.message : 'decode' } });
   }
 });
 

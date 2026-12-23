@@ -100,7 +100,8 @@ test.each(['invalid', StrKey.encodeMed25519PublicKey(Buffer.concat([Buffer.alloc
   'rejects invalid or muxed address: %s', async (address) => {
     const res = await request(app).get('/api/escrow/investors/' + address);
     expect(res.status).toBe(400);
-    expect(res.body.code).toBe('INVALID_ADDRESS');
+    expect(res.headers['content-type']).toContain('application/problem+json');
+    expect(res.body.code).toBe('INVALID_INVESTOR_ADDRESS');
     expect(server.simulateTransaction).not.toHaveBeenCalled();
   },
 );
@@ -112,20 +113,100 @@ test.each(methods)('fails atomically when %s simulation fails', async (failureMe
   };
   const res = await request(app).get(url);
   expect(res.status).toBe(502);
-  expect(res.body).toEqual({ code: 'ESCROW_READ_FAILED', method: failureMethod });
+  expect(res.headers['content-type']).toContain('application/problem+json');
+  expect(res.body.code).toBe('ESCROW_READ_FAILED');
+  expect(res.body.method).toBe(failureMethod);
   expect(JSON.stringify(res.body)).not.toContain('private upstream detail');
 });
 
-test('returns 502 for latest-ledger lookup errors', async () => {
+test('returns 502 for latest-ledger lookup errors as problem+json', async () => {
   server.getLatestLedger.mockRejectedValue(new Error('private RPC error'));
   const res = await request(app).get(url);
   expect(res.status).toBe(502);
-  expect(res.body).toEqual({ code: 'ESCROW_READ_FAILED', method: 'latestLedger' });
+  expect(res.headers['content-type']).toContain('application/problem+json');
+  expect(res.body.code).toBe('ESCROW_READ_FAILED');
+  expect(res.body.method).toBe('latestLedger');
+  expect(JSON.stringify(res.body)).not.toContain('private RPC error');
+});
+
+test('ten concurrent requests share one set of reads (single-flight)', async () => {
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  simulate.mockImplementation(async (method) => {
+    await gate;
+    return answers[method];
+  });
+  ledger.mockImplementation(async () => {
+    await gate;
+    return 5274165;
+  });
+  const requests = Array.from({ length: 10 }, () => request(app).get(url));
+  const responsePromises = requests.map((req) =>
+    new Promise((resolve) => req.end((err, res) => resolve(res))),
+  );
+  // Wait for the first handler to register the single fan-out (7 simulate calls),
+  // then give the remaining handlers a tick to join as coalesced waiters.
+  for (let i = 0; i < 200 && simulate.mock.calls.length < 7; i++) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  await new Promise((r) => setTimeout(r, 100));
+  expect(simulate).toHaveBeenCalledTimes(7);
+  expect(ledger).toHaveBeenCalledTimes(1);
+  release();
+  const responses = await Promise.all(responsePromises);
+  const caches = responses.map((r) => r.headers['x-cache']);
+  expect(caches.filter((c) => c === 'miss')).toHaveLength(1);
+  expect(caches.filter((c) => c === 'coalesced')).toHaveLength(9);
+  for (const res of responses) {
+    expect(res.status).toBe(200);
+    expect(res.body.contribution).toBe('1000000000');
+  }
+});
+
+test('failed read is shared by waiters and not cached', async () => {
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  simulate.mockImplementation(async (method) => {
+    await gate;
+    if (method === 'get_contribution') { throw new Error('private upstream detail'); }
+    return answers[method];
+  });
+  ledger.mockImplementation(async () => {
+    await gate;
+    return 5274165;
+  });
+  const requests = Array.from({ length: 5 }, () => request(app).get(url));
+  const responsePromises = requests.map((req) =>
+    new Promise((resolve) => req.end((err, res) => resolve(res))),
+  );
+  for (let i = 0; i < 200 && simulate.mock.calls.length < 7; i++) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  await new Promise((r) => setTimeout(r, 100));
+  expect(simulate).toHaveBeenCalledTimes(7);
+  release();
+  const responses = await Promise.all(responsePromises);
+  for (const res of responses) {
+    expect(res.status).toBe(502);
+    expect(res.headers['content-type']).toContain('application/problem+json');
+    expect(res.body.code).toBe('ESCROW_READ_FAILED');
+    expect(res.body.method).toBe('get_contribution');
+    expect(JSON.stringify(res.body)).not.toContain('private upstream detail');
+  }
+  // Not cached: a subsequent request retries the read instead of serving the failure.
+  const res = await request(app).get(url);
+  expect(res.status).toBe(502);
+  expect(res.body.method).toBe('get_contribution');
+  expect(simulate).toHaveBeenCalledTimes(14);
 });
 
 test('caches repeated requests for five seconds without re-simulating', async () => {
-  expect((await request(app).get(url)).status).toBe(200);
-  expect((await request(app).get(url)).status).toBe(200);
+  const first = await request(app).get(url);
+  expect(first.status).toBe(200);
+  expect(first.headers['x-cache']).toBe('miss');
+  const second = await request(app).get(url);
+  expect(second.status).toBe(200);
+  expect(second.headers['x-cache']).toBe('hit');
   expect(server.simulateTransaction).toHaveBeenCalledTimes(7);
   expect(server.getLatestLedger).toHaveBeenCalledTimes(1);
 });
