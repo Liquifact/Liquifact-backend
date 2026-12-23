@@ -7,9 +7,10 @@
 
 const { MemoryAdapter } = require('./memory-adapter');
 const { JsonFileAdapter } = require('./json-file-adapter');
+const config = require('../config');
 
 function createDefaultAdapter() {
-  const dataFile = process.env.DATA_FILE?.trim();
+  const dataFile = config.dataFile;
   if (dataFile) {
     return new JsonFileAdapter({ filePath: dataFile });
   }

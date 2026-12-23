@@ -30,6 +30,7 @@
  */
 
 const { decodeEvent } = require('./decode');
+const { defaultQuarantine } = require('./quarantine');
 const chainSync = require('../services/chain-sync');
 const { defaultStore } = require('./defaultEventStore');
 const { getRpcServer } = require('../stellar/rpc');
@@ -80,9 +81,7 @@ function collectContractIds({ contractId, data } = {}) {
   }
 
   const ids = new Set();
-  const configured = String(
-    process.env.SOROBAN_CONTRACT_ID ?? config.contractId ?? '',
-  ).trim();
+  const configured = config.getIndexerContractId();
   if (configured) {
     ids.add(configured);
   }
@@ -145,7 +144,7 @@ function cursorKeyForChunk(chunk, totalContracts) {
  * @param {number} opts.maxPages - Maximum pages to fetch for this chunk.
  * @returns {Promise<{ ingested: number, cursor: string | null, latestLedger: number }>}
  */
-async function indexChunk({ server, store, log, contractIds, cursorKey, maxPages }) {
+async function indexChunk({ server, store, quarantine = defaultQuarantine, log, contractIds, cursorKey, maxPages }) {
   let ingested = 0;
   let skipped = 0;
   let decodeFailures = 0;
@@ -170,7 +169,7 @@ async function indexChunk({ server, store, log, contractIds, cursorKey, maxPages
       request.cursor = currentCursor;
     } else {
       // First run: use INDEXER_START_LEDGER or oldestLedger (resolved below)
-      const startLedger = parseInt(process.env.INDEXER_START_LEDGER || '0', 10);
+      const startLedger = config.getIndexerStartLedger();
       request.startLedger = startLedger > 0 ? startLedger : undefined;
     }
 
@@ -233,6 +232,7 @@ async function indexChunk({ server, store, log, contractIds, cursorKey, maxPages
       } catch (err) {
         decodeFailures++;
         escrowIndexerEventsSkippedTotal.inc();
+        quarantine.record(raw, err, fallbackContractId);
         log.warn('Failed to decode event; skipping', {
           err: err?.message ?? String(err),
           eventId: raw?.id,
@@ -290,6 +290,7 @@ class IndexerBusyError extends Error {
  *   decodeFailures: number,
  *   cursor: string | null,
  *   cursors: Record<string, string | null>,
+ *   failedChunks: Array<{ cursorKey: string | undefined, error: 'RPC_ERROR' }>,
  *   contracts: string[],
  *   latestLedger: number,
  * }>}
@@ -298,6 +299,7 @@ async function runOnce({
   maxPages = 5,
   server,
   store,
+  quarantine,
   contractId,
   data,
   log,
@@ -310,6 +312,7 @@ async function runOnce({
   try {
     const _server = server ?? buildRpcServer();
     const _store = store ?? defaultStore;
+    const _quarantine = quarantine ?? defaultQuarantine;
     const _log = log ?? logger;
     const _data = data ?? dataStore;
 
@@ -331,18 +334,31 @@ async function runOnce({
     let latestLedger = 0;
     /** @type {Record<string, string | null>} */
     const cursors = {};
+    /** @type {Array<{ cursorKey: string | undefined, error: 'RPC_ERROR' }>} */
+    const failedChunks = [];
+    let firstChunkError;
     let lastCursor = null;
 
     for (const chunk of chunks) {
       const cursorKey = cursorKeyForChunk(chunk, contracts.length);
-      const result = await indexChunk({
-        server: _server,
-        store: _store,
-        log: _log,
-        contractIds: chunk,
-        cursorKey,
-        maxPages,
-      });
+      let result;
+      try {
+        result = await indexChunk({
+          server: _server,
+          store: _store,
+          log: _log,
+          contractIds: chunk,
+          cursorKey,
+          maxPages,
+        });
+      } catch (err) {
+        failedChunks.push({ cursorKey, error: 'RPC_ERROR' });
+        if (firstChunkError === undefined) {
+          firstChunkError = err;
+        }
+        continue;
+      }
+        quarantine: _quarantine,
       ingested += result.ingested;
       skipped += result.skipped;
       applied += result.applied || 0;
@@ -353,6 +369,10 @@ async function runOnce({
       cursors[cursorKey ?? 'default'] = result.cursor;
     }
 
+    if (chunks.length > 0 && failedChunks.length === chunks.length) {
+      throw firstChunkError ?? new Error('All indexer chunks failed');
+    }
+
     return {
       ingested,
       skipped,
@@ -361,6 +381,7 @@ async function runOnce({
       decodeFailures,
       cursor: contracts.length <= 1 ? _store.getCursor() : lastCursor,
       cursors,
+      failedChunks,
       contracts,
       latestLedger,
     };

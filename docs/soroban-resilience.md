@@ -1,5 +1,7 @@
 # Soroban RPC Resilience & Retry Budget Documentation
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 This document outlines the resilience architecture, retry budget policies, circuit breaker integration, and observability metrics for Soroban RPC operations in LiquiFact backend services.
 
 ---

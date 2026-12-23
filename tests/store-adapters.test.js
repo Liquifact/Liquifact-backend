@@ -134,6 +134,25 @@ function runContractSuite(adapterName, createAdapter) {
       expect(open.status).toBe('cancelled');
     });
 
+    test('settling stores payout allocations and claims update them', () => {
+      const funded = adapter.getInvoice('INV_0003');
+      expect(adapter.listPayoutsByInvoice(funded.id)).toEqual([]);
+      adapter.settleInvoice(funded, { protocolFeeBps: 50 });
+
+      const [row] = adapter.listPayoutsByInvoice(funded.id);
+      // 42000 + 3024 coupon = 45024 gross; 0.5% fee = 225.12.
+      expect(row).toMatchObject({ feeMinor: 2251200000n, payoutMinor: 447988800000n, claimed: false });
+      expect(adapter.getPayout(funded.id, 'GNOBODY')).toBeUndefined();
+
+      adapter.markPayoutClaimed(row, { txHash: 'tx' });
+      expect(adapter.getPayout(funded.id, row.investor)).toMatchObject({
+        claimed: true, claimedAt: expect.any(String), claimTxHash: 'tx',
+      });
+
+      adapter.reset();
+      expect(adapter.listPayoutsByInvoice(funded.id)).toEqual([]);
+    });
+
     test('linkEscrow links contractId and rejects conflicts', () => {
       const inv = adapter.createInvoice({
         sme: 'Escrow SME',
@@ -180,15 +199,27 @@ describe('Storage Adapters', () => {
     test('exact BigInt amounts and invoices round-trip across restarts', async () => {
       const adapter1 = new JsonFileAdapter({ filePath: tmpFile });
 
+      const document = {
+        filename: 'persist-100.pdf',
+        mimeType: 'application/pdf',
+        size: 1024,
+        sha256: 'a'.repeat(64),
+        uploadedAt: '2026-12-01T10:00:00.000Z',
+      };
+
       const newInv = adapter1.createInvoice({
         sme: 'Persistence SME',
         smeAddress: 'GA7TXEBMEPQCLHIYCWDN7RKAO5IMRD2UV7O7TZXMEW6VZUMEXNR4XBB5',
+        smeId: 'SME_PERSIST_1',
+        createdBy: 'lf_owner_key',
+        version: 3,
         debtor: 'Persistence Debtor',
         amount: '1234567.8901234',
         currency: 'USDC',
         yieldBps: 750,
         dueDate: '2027-11-20',
         invoiceNumber: 'PERSIST-100',
+        document,
       });
 
       // BigInt minor unit check: 1234567.8901234 * 10^7 = 12345678901234n
@@ -196,6 +227,15 @@ describe('Storage Adapters', () => {
 
       await adapter1.flush();
       expect(fs.existsSync(tmpFile)).toBe(true);
+
+      const raw = JSON.parse(fs.readFileSync(tmpFile, 'utf8'));
+      expect(raw.schemaVersion).toBe(1);
+      const stored = raw.invoices.find((inv) => inv.id === newInv.id);
+      expect(stored.amountMinor).toBe('12345678901234');
+      expect(stored.fundedAmountMinor).toBe('0');
+      expect(stored).not.toHaveProperty('amount');
+      expect(stored).not.toHaveProperty('fundedAmount');
+      expect(stored).not.toHaveProperty('onChain');
 
       // Simulate process restart by instantiating fresh adapter pointing to same file
       const adapter2 = new JsonFileAdapter({ filePath: tmpFile });
@@ -206,6 +246,70 @@ describe('Storage Adapters', () => {
       expect(typeof reloadedInv.amountMinor).toBe('bigint');
       expect(reloadedInv.amount).toBe('1234567.8901234');
       expect(reloadedInv.invoiceNumber).toBe('PERSIST-100');
+      expect(reloadedInv.createdBy).toBe('lf_owner_key');
+      expect(reloadedInv.smeId).toBe('SME_PERSIST_1');
+      expect(reloadedInv.version).toBe(3);
+      expect(reloadedInv.document).toEqual(document);
+      expect(reloadedInv.onChain).toBe(false);
+    });
+
+    test('loads legacy files without schemaVersion', () => {
+      const legacy = {
+        invoices: [
+          {
+            id: 'INV_9001',
+            sme: 'Legacy SME',
+            smeAddress: 'GA7TXEBMEPQCLHIYCWDN7RKAO5IMRD2UV7O7TZXMEW6VZUMEXNR4XBB5',
+            smeId: 'SME_LEGACY',
+            createdBy: 'legacy_key',
+            version: 2,
+            debtor: 'Legacy Debtor',
+            currency: 'USDC',
+            yieldBps: 500,
+            dueDate: '2027-01-01',
+            status: 'open',
+            escrowContractId: null,
+            createdAt: '2026-01-01T00:00:00.000Z',
+            invoiceNumber: 'LEGACY-1',
+            document: { filename: 'legacy.pdf', mimeType: 'application/pdf' },
+            amountMinor: '1000000000',
+            fundedAmountMinor: '0',
+          },
+        ],
+        contributions: [],
+      };
+      fs.writeFileSync(tmpFile, JSON.stringify(legacy), 'utf8');
+
+      const adapter = new JsonFileAdapter({ filePath: tmpFile });
+      const inv = adapter.getInvoice('INV_9001');
+
+      expect(inv).toBeDefined();
+      expect(inv.amountMinor).toBe(1000000000n);
+      expect(inv.amount).toBe('100');
+      expect(inv.fundedAmount).toBe('0');
+      expect(inv.createdBy).toBe('legacy_key');
+      expect(inv.smeId).toBe('SME_LEGACY');
+      expect(inv.version).toBe(2);
+      expect(inv.invoiceNumber).toBe('LEGACY-1');
+      expect(inv.document).toEqual({ filename: 'legacy.pdf', mimeType: 'application/pdf' });
+    });
+
+    test('payout allocations round-trip across restarts and default to empty in older files', async () => {
+      const adapter1 = new JsonFileAdapter({ filePath: tmpFile });
+      adapter1.settleInvoice(adapter1.getInvoice('INV_0003'), { protocolFeeBps: 33 });
+      adapter1.markPayoutClaimed(adapter1.listPayoutsByInvoice('INV_0003')[0], { txHash: 'tx' });
+      await adapter1.flush();
+
+      const adapter2 = new JsonFileAdapter({ filePath: tmpFile });
+      expect(adapter2.payoutAllocations).toEqual(adapter1.payoutAllocations);
+      expect(typeof adapter2.listPayoutsByInvoice('INV_0003')[0].payoutMinor).toBe('bigint');
+
+      const older = JSON.parse(fs.readFileSync(tmpFile, 'utf8'));
+      delete older.payoutAllocations;
+      fs.writeFileSync(tmpFile, JSON.stringify(older));
+      const adapter3 = new JsonFileAdapter({ filePath: tmpFile });
+      expect(adapter3.getInvoice('INV_0003').status).toBe('settled');
+      expect(adapter3.listPayoutsByInvoice('INV_0003')).toEqual([]);
     });
 
     test('refunds and their completion survive restarts', async () => {
@@ -302,6 +406,73 @@ describe('Storage Adapters', () => {
 
       // Reset back to default memory adapter for other tests
       store.resetAdapter();
+    });
+  });
+
+  describe('Demo Seed Data (SEED_DEMO_DATA)', () => {
+    test('MemoryAdapter starts empty and reset() stays empty when seeding is disabled', () => {
+      const adapter = new MemoryAdapter({ seedDemoData: false });
+      expect(adapter.listInvoices()).toHaveLength(0);
+      expect(adapter.listContributions()).toHaveLength(0);
+
+      adapter.reset();
+      expect(adapter.listInvoices()).toHaveLength(0);
+      expect(adapter.listContributions()).toHaveLength(0);
+    });
+
+    test('MemoryAdapter reset() restores demo seed data when seeding is enabled', () => {
+      const adapter = new MemoryAdapter({ seedDemoData: true });
+      expect(adapter.listInvoices()).toHaveLength(4);
+      expect(adapter.listContributions()).toHaveLength(3);
+
+      adapter.createInvoice({
+        sme: 'Reset SME',
+        smeAddress: 'GA7TXEBMEPQCLHIYCWDN7RKAO5IMRD2UV7O7TZXMEW6VZUMEXNR4XBB5',
+        debtor: 'Reset Debtor',
+        amount: 100,
+        currency: 'USDC',
+        yieldBps: 500,
+        dueDate: '2027-06-30',
+      });
+      adapter.reset();
+
+      expect(adapter.listInvoices()).toHaveLength(4);
+      expect(adapter.getInvoice('INV_0001')).toBeDefined();
+      expect(adapter.listContributions()).toHaveLength(3);
+    });
+
+    test('JsonFileAdapter writes empty data to a new DATA_FILE when seeding is disabled', () => {
+      const adapter = new JsonFileAdapter({ filePath: tmpFile, seedDemoData: false });
+      expect(adapter.listInvoices()).toHaveLength(0);
+      expect(adapter.listContributions()).toHaveLength(0);
+
+      const persisted = JSON.parse(fs.readFileSync(tmpFile, 'utf8'));
+      expect(persisted.invoices).toEqual([]);
+      expect(persisted.contributions).toEqual([]);
+    });
+
+    test('JsonFileAdapter writes demo data to a new DATA_FILE when seeding is enabled', () => {
+      const adapter = new JsonFileAdapter({ filePath: tmpFile, seedDemoData: true });
+      expect(adapter.listInvoices()).toHaveLength(4);
+      expect(adapter.listContributions()).toHaveLength(3);
+
+      const persisted = JSON.parse(fs.readFileSync(tmpFile, 'utf8'));
+      expect(persisted.invoices).toHaveLength(4);
+      expect(persisted.contributions).toHaveLength(3);
+    });
+
+    test('adapters default to config.seedDemoData when no option is passed', () => {
+      jest.isolateModules(() => {
+        jest.doMock('../src/config', () => ({
+          contractId: 'CDQCKR2YU6IVQ4GYPBMXBPZ4FGFQB5H25AI7ZSETHS2CZ5ZRCWQDSO6P',
+          seedDemoData: false,
+        }));
+        const { MemoryAdapter: ConfiguredMemoryAdapter } = require('../src/data/memory-adapter');
+        const adapter = new ConfiguredMemoryAdapter();
+        expect(adapter.listInvoices()).toHaveLength(0);
+        expect(adapter.listContributions()).toHaveLength(0);
+        jest.dontMock('../src/config');
+      });
     });
   });
 });

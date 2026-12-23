@@ -291,8 +291,7 @@ describe('audit file store (createFileStore)', () => {
     });
   });
 
-  // TODO(ci): re-enable — loadConfig() no longer returns auditLogFile or validates AUDIT_* file-store env vars
-  describe.skip('configuration and default store selection', () => {
+  describe('configuration and default store selection', () => {
     test('default store remains in-memory when AUDIT_LOG_FILE is unset', () => {
       const cfg = loadConfig({});
       expect(cfg.auditLogFile).toBeNull();
@@ -332,6 +331,7 @@ describe('audit file store (createFileStore)', () => {
       expect(() => loadConfig({ AUDIT_ROTATE_BYTES: '-100' })).toThrow(ConfigError);
       expect(() => loadConfig({ AUDIT_ROTATE_BYTES: 'not-a-number' })).toThrow(ConfigError);
       expect(() => loadConfig({ AUDIT_LOG_FILE: '   ' })).toThrow(ConfigError);
+      expect(() => loadConfig({ AUDIT_LOG_FILE: 'audit\0.ndjson' })).toThrow(ConfigError);
       expect(() => createFileStore({})).toThrow(TypeError);
     });
   });

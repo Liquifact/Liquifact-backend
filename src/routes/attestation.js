@@ -14,10 +14,11 @@
 
 const express = require('express');
 const crypto = require('crypto');
-const { Writable } = require('stream');
+const multer = require('multer');
 const config = require('../config');
 const { badRequest, conflict, ApiError } = require('../errors');
 const { requireRole } = require('../middleware/auth');
+const { getRpcServer } = require('../stellar/rpc');
 
 const router = express.Router();
 
@@ -29,6 +30,9 @@ const MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
 
 /** Cache TTL in milliseconds. */
 const CACHE_TTL_MS = 10_000;
+
+/** Maximum number of entries retained in the in-process cache. */
+const CACHE_MAX_ENTRIES = 500;
 
 // ---------------------------------------------------------------------------
 // Simple in-process cache
@@ -47,7 +51,16 @@ function cacheGet(key) {
 }
 
 function cacheSet(key, value) {
-  _cache.set(key, { value, ts: Date.now() });
+  const now = Date.now();
+  for (const [k, entry] of _cache) {
+    if (now - entry.ts > CACHE_TTL_MS) { _cache.delete(k); }
+  }
+  // Refresh insertion order so re-set keys count as newest.
+  _cache.delete(key);
+  _cache.set(key, { value, ts: now });
+  while (_cache.size > CACHE_MAX_ENTRIES) {
+    _cache.delete(_cache.keys().next().value);
+  }
 }
 
 /** Clears the attestation cache (used in tests to reset between cases). */
@@ -68,18 +81,24 @@ function clearCache() {
  */
 async function simulateCall(method, args = []) {
   const sdk = require('@stellar/stellar-sdk');
-  const { rpc, Contract, TransactionBuilder, Account, BASE_FEE } = sdk;
-  const server = new rpc.Server(config.rpcUrl);
-  const source = new Account('GA7TXEBMEPQCLHIYCWDN7RKAO5IMRD2UV7O7TZXMEW6VZUMEXNR4XBB5', '0');
+  const { Contract, TransactionBuilder, Account, BASE_FEE } = sdk;
+  const server = getRpcServer();
+  const source = new Account(config.simulationSourceAccount, '0');
   const contract = new Contract(config.contractId);
   const tx = new TransactionBuilder(source, { fee: BASE_FEE, networkPassphrase: config.networkPassphrase })
     .addOperation(contract.call(method, ...args))
     .setTimeout(30)
     .build();
-  const timeout = new Promise((_, reject) =>
-    setTimeout(() => reject(new Error('RPC timeout')), 6000),
-  );
-  const sim = await Promise.race([server.simulateTransaction(tx), timeout]);
+  let timer;
+  let sim;
+  try {
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('RPC timeout')), 6000);
+    });
+    sim = await Promise.race([server.simulateTransaction(tx), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
   if (!sim.result || !sim.result.retval) {
     throw new Error(sim.error || 'simulation returned no result');
   }
@@ -178,8 +197,12 @@ async function fetchAttestationPage(start, limit) {
 
 router.get('/', async (req, res) => {
   // Parse cursor (zero-based start index) from query, default 0
-  const cursor = parseInt(req.query.cursor ?? '0', 10);
-  const limit = Math.min(parseInt(req.query.limit ?? String(MAX_PAGE), 10), MAX_PAGE);
+  const cursorRaw = req.query.cursor ?? '0';
+  const limitRaw = req.query.limit ?? String(MAX_PAGE);
+  const cursor = typeof cursorRaw === 'string' && /^\d+$/.test(cursorRaw) ? Number(cursorRaw) : NaN;
+  const limit = typeof limitRaw === 'string' && /^\d+$/.test(limitRaw)
+    ? Math.min(Number(limitRaw), MAX_PAGE)
+    : NaN;
 
   if (!Number.isFinite(cursor) || cursor < 0) {
     throw badRequest('INVALID_CURSOR');
@@ -244,50 +267,48 @@ async function fetchFullLog() {
 }
 
 /**
- * Hashes an HTTP request body (multipart file) using SHA-256 while streaming.
- * Returns the hex digest, or throws if the content exceeds MAX_UPLOAD_BYTES.
+ * Multipart parser for the verify endpoint.
+ *
+ * Uses multer (a declared production dependency) with memory storage so the
+ * uploaded bytes stay in memory: nothing is ever written to disk. The parser
+ * accepts a single file field named "file" and enforces MAX_UPLOAD_BYTES.
+ */
+const verifyUpload = multer({
+  storage: multer.memoryStorage(),
+  // busboy/multer reject a file whose size is >= limits.fileSize, so the
+  // limit is set one byte above MAX_UPLOAD_BYTES: files of exactly 5 MiB are
+  // accepted and anything strictly larger fails with LIMIT_FILE_SIZE.
+  limits: { fileSize: MAX_UPLOAD_BYTES + 1, files: 1 },
+});
+
+/**
+ * Parses the multipart body of a verify request and hashes the uploaded file
+ * bytes with SHA-256.
+ *
+ * Rejects with an error carrying a `code` property:
+ * - `FILE_TOO_LARGE` when the file exceeds MAX_UPLOAD_BYTES,
+ * - `NO_FILE` when the multipart body contains no file field,
+ * - `UPLOAD_ERROR` for any other parser failure.
  *
  * @param {import('express').Request} req
- * @returns {Promise<string>} lowercase hex SHA-256
+ * @returns {Promise<string>} lowercase hex SHA-256 of the uploaded bytes
  */
 function hashUploadedFile(req) {
   return new Promise((resolve, reject) => {
-    const formidable = require('formidable');
-    let fileDigest = null;
-    let fileCount = 0;
-
-    const form = formidable.formidable({
-      maxFileSize: MAX_UPLOAD_BYTES,
-      // Write uploaded bytes into a hash instead of onto disk
-      fileWriteStreamHandler: (_file) => {
-        fileCount++;
-        const hash = crypto.createHash('sha256');
-        const ws = new Writable({
-          write(chunk, _enc, cb) {
-            hash.update(chunk);
-            cb();
-          },
-          final(cb) {
-            fileDigest = hash.digest('hex');
-            cb();
-          },
-        });
-        return ws;
-      },
-    });
-
-    form.parse(req, (err) => {
+    verifyUpload.single('file')(req, {}, (err) => {
       if (err) {
-        // formidable throws 1009 for size exceeded
-        if (err.code === 1009 || (err.message && err.message.includes('maxFileSize'))) {
+        if (err.code === 'LIMIT_FILE_SIZE') {
           return reject(Object.assign(new Error('File exceeds 5 MiB limit'), { status: 413, code: 'FILE_TOO_LARGE' }));
         }
-        return reject(err);
+        // LIMIT_UNEXPECTED_FILE / LIMIT_FILE_COUNT (more than one file field)
+        // and malformed multipart bodies all surface as a generic upload error.
+        return reject(Object.assign(new Error(err.message || 'Upload failed'), { status: 400, code: 'UPLOAD_ERROR' }));
       }
-      if (fileCount === 0 || fileDigest === null) {
+      if (!req.file) {
         return reject(Object.assign(new Error('No file found in multipart body'), { status: 400, code: 'NO_FILE' }));
       }
-      resolve(fileDigest);
+      // SHA-256 over the exact uploaded bytes; the buffer is never persisted.
+      resolve(crypto.createHash('sha256').update(req.file.buffer).digest('hex'));
     });
   });
 }
@@ -298,7 +319,7 @@ router.post('/verify', requireRole('sme', 'investor', 'admin'), async (req, res)
   const contentType = req.get('content-type') || '';
 
   if (contentType.startsWith('multipart/form-data')) {
-    // File upload: hash while streaming, discard the file
+    // File upload: parse with multer in memory, hash the buffer, discard it
     try {
       sha256 = await hashUploadedFile(req);
     } catch (err) {
@@ -373,3 +394,6 @@ module.exports.clearCache = clearCache;
 module.exports._decodeOptionalHash = decodeOptionalHash;
 module.exports._decodeDigestVec = decodeDigestVec;
 module.exports._isValidHex = isValidHex;
+module.exports._simulateCall = simulateCall;
+module.exports._cache = _cache;
+module.exports._CACHE_MAX_ENTRIES = CACHE_MAX_ENTRIES;

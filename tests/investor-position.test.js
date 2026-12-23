@@ -1,11 +1,12 @@
 'use strict';
 
 const request = require('supertest');
-const { Address, Keypair, StrKey, xdr } = require('@stellar/stellar-sdk');
+const { Address, Keypair, StrKey, xdr, nativeToScVal } = require('@stellar/stellar-sdk');
 const app = require('../src/app');
 const reader = require('../src/stellar/contract-reader');
 const escrowRouter = require('../src/routes/escrow');
 const config = require('../src/config');
+const { setRpcServer, resetRpcServer } = require('../src/stellar/rpc');
 
 const investor = Keypair.fromRawEd25519Seed(Buffer.alloc(32, 3)).publicKey();
 const url = '/api/escrow/investors/' + investor;
@@ -23,20 +24,42 @@ const answers = {
   is_allowlist_active: true,
   is_investor_allowlisted: false,
 };
-let simulate;
-let ledger;
+
+let server;
+let answerMethod;
+
+function methodFromTransaction(tx) {
+  const invocation = tx.operations[0].func.invokeContract();
+  return {
+    method: invocation.functionName().toString('utf8'),
+    args: invocation.args(),
+  };
+}
+
+function encodeAnswer(value) {
+  if (value instanceof xdr.ScVal) return value;
+  if (typeof value === 'boolean') return nativeToScVal(value, { type: 'bool' });
+  return nativeToScVal(BigInt(value), { type: 'i128' });
+}
 
 beforeEach(() => {
   escrowRouter.clearPositionCache();
-  simulate = jest.spyOn(reader, 'simulateRead').mockImplementation(async (method) => answers[method]);
-  ledger = jest.spyOn(reader, 'latestLedger').mockResolvedValue(5274165);
-});
-afterEach(() => {
-  simulate.mockRestore();
-  ledger.mockRestore();
+  answerMethod = async (method) => answers[method];
+  server = {
+    simulateTransaction: jest.fn(async (tx) => {
+      const { method, args } = methodFromTransaction(tx);
+      return { result: { retval: encodeAnswer(await answerMethod(method, args, tx)) } };
+    }),
+    getLatestLedger: jest.fn().mockResolvedValue({ sequence: 5274165 }),
+  };
+  setRpcServer(server);
 });
 
-test('returns a fully decoded typed position and encodes exact address arg', async () => {
+afterEach(() => {
+  resetRpcServer();
+});
+
+test('returns a decoded position and sends all reads through the injected shared client', async () => {
   const res = await request(app).get(url);
   expect(res.status).toBe(200);
   expect(res.body).toEqual({
@@ -48,9 +71,9 @@ test('returns a fully decoded typed position and encodes exact address arg', asy
     allowlist: { active: true, allowlisted: false, eligible: false },
     latestLedger: 5274165,
   });
-  expect(simulate.mock.calls.map(([method]) => method)).toEqual(methods);
-  for (const [method, args, options] of simulate.mock.calls) {
-    expect(options).toEqual({ timeoutMs: 5000 });
+  const calls = server.simulateTransaction.mock.calls.map(([tx]) => methodFromTransaction(tx));
+  expect(calls.map(({ method }) => method)).toEqual(methods);
+  for (const { method, args } of calls) {
     if (method === 'is_allowlist_active') {
       expect(args).toEqual([]);
     } else {
@@ -59,15 +82,15 @@ test('returns a fully decoded typed position and encodes exact address arg', asy
       expect(Address.fromScVal(args[0]).toString()).toBe(investor);
     }
   }
-  expect(ledger).toHaveBeenCalledTimes(1);
+  expect(server.getLatestLedger).toHaveBeenCalledTimes(1);
 });
 
 test('allowlist inactive makes any investor eligible; date becomes ISO', async () => {
-  simulate.mockImplementation(async (method) => {
-    if (method === 'is_allowlist_active') { return false; }
-    if (method === 'get_investor_claim_not_before') { return '1700000000'; }
+  answerMethod = async (method) => {
+    if (method === 'is_allowlist_active') return false;
+    if (method === 'get_investor_claim_not_before') return '1700000000';
     return answers[method];
-  });
+  };
   const res = await request(app).get(url);
   expect(res.body.allowlist).toEqual({ active: false, allowlisted: false, eligible: true });
   expect(res.body.claimNotBeforeIso).toBe(new Date(1700000000 * 1000).toISOString());
@@ -77,34 +100,115 @@ test.each(['invalid', StrKey.encodeMed25519PublicKey(Buffer.concat([Buffer.alloc
   'rejects invalid or muxed address: %s', async (address) => {
     const res = await request(app).get('/api/escrow/investors/' + address);
     expect(res.status).toBe(400);
-    expect(res.body.code).toBe('INVALID_ADDRESS');
-    expect(simulate).not.toHaveBeenCalled();
-  }
+    expect(res.headers['content-type']).toContain('application/problem+json');
+    expect(res.body.code).toBe('INVALID_INVESTOR_ADDRESS');
+    expect(server.simulateTransaction).not.toHaveBeenCalled();
+  },
 );
 
 test.each(methods)('fails atomically when %s simulation fails', async (failureMethod) => {
-  simulate.mockImplementation(async (method) => {
-    if (method === failureMethod) { throw new Error('private upstream detail'); }
+  answerMethod = async (method) => {
+    if (method === failureMethod) throw new Error('private upstream detail');
     return answers[method];
-  });
+  };
   const res = await request(app).get(url);
   expect(res.status).toBe(502);
-  expect(res.body).toEqual({ code: 'ESCROW_READ_FAILED', method: failureMethod });
+  expect(res.headers['content-type']).toContain('application/problem+json');
+  expect(res.body.code).toBe('ESCROW_READ_FAILED');
+  expect(res.body.method).toBe(failureMethod);
   expect(JSON.stringify(res.body)).not.toContain('private upstream detail');
 });
 
-test('returns 502 for latest-ledger lookup errors', async () => {
-  ledger.mockRejectedValue(new Error('private RPC error'));
+test('returns 502 for latest-ledger lookup errors as problem+json', async () => {
+  server.getLatestLedger.mockRejectedValue(new Error('private RPC error'));
   const res = await request(app).get(url);
   expect(res.status).toBe(502);
-  expect(res.body).toEqual({ code: 'ESCROW_READ_FAILED', method: 'latestLedger' });
+  expect(res.headers['content-type']).toContain('application/problem+json');
+  expect(res.body.code).toBe('ESCROW_READ_FAILED');
+  expect(res.body.method).toBe('latestLedger');
+  expect(JSON.stringify(res.body)).not.toContain('private RPC error');
+});
+
+test('ten concurrent requests share one set of reads (single-flight)', async () => {
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  simulate.mockImplementation(async (method) => {
+    await gate;
+    return answers[method];
+  });
+  ledger.mockImplementation(async () => {
+    await gate;
+    return 5274165;
+  });
+  const requests = Array.from({ length: 10 }, () => request(app).get(url));
+  const responsePromises = requests.map((req) =>
+    new Promise((resolve) => req.end((err, res) => resolve(res))),
+  );
+  // Wait for the first handler to register the single fan-out (7 simulate calls),
+  // then give the remaining handlers a tick to join as coalesced waiters.
+  for (let i = 0; i < 200 && simulate.mock.calls.length < 7; i++) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  await new Promise((r) => setTimeout(r, 100));
+  expect(simulate).toHaveBeenCalledTimes(7);
+  expect(ledger).toHaveBeenCalledTimes(1);
+  release();
+  const responses = await Promise.all(responsePromises);
+  const caches = responses.map((r) => r.headers['x-cache']);
+  expect(caches.filter((c) => c === 'miss')).toHaveLength(1);
+  expect(caches.filter((c) => c === 'coalesced')).toHaveLength(9);
+  for (const res of responses) {
+    expect(res.status).toBe(200);
+    expect(res.body.contribution).toBe('1000000000');
+  }
+});
+
+test('failed read is shared by waiters and not cached', async () => {
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  simulate.mockImplementation(async (method) => {
+    await gate;
+    if (method === 'get_contribution') { throw new Error('private upstream detail'); }
+    return answers[method];
+  });
+  ledger.mockImplementation(async () => {
+    await gate;
+    return 5274165;
+  });
+  const requests = Array.from({ length: 5 }, () => request(app).get(url));
+  const responsePromises = requests.map((req) =>
+    new Promise((resolve) => req.end((err, res) => resolve(res))),
+  );
+  for (let i = 0; i < 200 && simulate.mock.calls.length < 7; i++) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  await new Promise((r) => setTimeout(r, 100));
+  expect(simulate).toHaveBeenCalledTimes(7);
+  release();
+  const responses = await Promise.all(responsePromises);
+  for (const res of responses) {
+    expect(res.status).toBe(502);
+    expect(res.headers['content-type']).toContain('application/problem+json');
+    expect(res.body.code).toBe('ESCROW_READ_FAILED');
+    expect(res.body.method).toBe('get_contribution');
+    expect(JSON.stringify(res.body)).not.toContain('private upstream detail');
+  }
+  // Not cached: a subsequent request retries the read instead of serving the failure.
+  const res = await request(app).get(url);
+  expect(res.status).toBe(502);
+  expect(res.body.method).toBe('get_contribution');
+  expect(simulate).toHaveBeenCalledTimes(14);
 });
 
 test('caches repeated requests for five seconds without re-simulating', async () => {
-  expect((await request(app).get(url)).status).toBe(200);
-  expect((await request(app).get(url)).status).toBe(200);
-  expect(simulate).toHaveBeenCalledTimes(7);
-  expect(ledger).toHaveBeenCalledTimes(1);
+  const first = await request(app).get(url);
+  expect(first.status).toBe(200);
+  expect(first.headers['x-cache']).toBe('miss');
+  const second = await request(app).get(url);
+  expect(second.status).toBe(200);
+  expect(second.headers['x-cache']).toBe('hit');
+  expect(server.simulateTransaction).toHaveBeenCalledTimes(7);
+  expect(server.getLatestLedger).toHaveBeenCalledTimes(1);
 });
 
 test('GET /openapi.json includes endpoint and InvestorPosition schema', async () => {
@@ -117,16 +221,26 @@ test('GET /openapi.json includes endpoint and InvestorPosition schema', async ()
   expect(res.body.components.schemas.InvestorPosition.properties.allowlist.properties.eligible.type).toBe('boolean');
 });
 
-test('simulation reader enforces its per-read timeout', async () => {
-  // Restore the real reader: the suite-wide mock would otherwise bypass the timeout.
-  simulate.mockRestore();
-  const { rpc } = require('@stellar/stellar-sdk');
-  const pending = jest.spyOn(rpc.Server.prototype, 'simulateTransaction')
-    .mockImplementation(() => new Promise(() => {}));
+test('simulation reader clears its timeout and uses the configured source account', async () => {
+  const source = Keypair.fromRawEd25519Seed(Buffer.alloc(32, 9)).publicKey();
+  const previousSource = config.simulationSourceAccount;
+  config.simulationSourceAccount = source;
+  server.simulateTransaction.mockResolvedValue({ result: { retval: nativeToScVal(1n, { type: 'i128' }) } });
+  jest.useFakeTimers();
   try {
-    await expect(reader.simulateRead('get_contribution', [new Address(investor).toScVal()], { timeoutMs: 10 }))
-      .rejects.toThrow('RPC timeout');
+    const result = await reader.simulateRead('get_contribution', [], { timeoutMs: 1000 });
+    expect(result).toBe('1');
+    const [tx] = server.simulateTransaction.mock.calls[0];
+    const sourceKey = tx.toEnvelope().v1().tx().sourceAccount().ed25519();
+    expect(StrKey.encodeEd25519PublicKey(sourceKey)).toBe(source);
+    expect(jest.getTimerCount()).toBe(0);
   } finally {
-    pending.mockRestore();
+    config.simulationSourceAccount = previousSource;
+    jest.useRealTimers();
   }
+});
+
+test('simulation reader enforces its per-read timeout through the injected client', async () => {
+  server.simulateTransaction.mockImplementation(() => new Promise(() => {}));
+  await expect(reader.simulateRead('get_contribution', [], { timeoutMs: 10 })).rejects.toThrow('RPC timeout');
 });

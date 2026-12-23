@@ -424,6 +424,13 @@ const escrowReconciliationDriftAlertsTotal = registry.register(
   }),
 );
 
+const maturityOverdueAlertsTotal = registry.register(
+  new Counter({
+    name: 'maturity_overdue_alerts_total',
+    help: 'Total number of invoice.overdue alerts emitted by the maturity sweep.',
+  }),
+);
+
 module.exports = {
   CONTENT_TYPE,
   DEFAULT_HTTP_BUCKETS,
@@ -445,4 +452,5 @@ module.exports = {
   escrowIndexerLastCursorAdvanceTimestampSeconds,
   escrowReconciliationMismatchesTotal,
   escrowReconciliationDriftAlertsTotal,
+  maturityOverdueAlertsTotal,
 };

@@ -15,6 +15,8 @@ process.env.API_KEYS = [['admin', ADMIN_KEY], ['sme', SME_KEY], ['investor', INV
 const app = require('../src/app');
 const store = require('../src/data/store');
 const contributions = require('../src/data/contributions');
+const config = require('../src/config');
+const { auditLog } = require('../src/audit/audit-log');
 const emitter = require('../src/webhooks/emitter');
 const { parseAmount } = require('../src/lib/money');
 const { auditLog } = require('../src/audit/audit-log');
@@ -27,6 +29,85 @@ beforeEach(() => store.reset());
 const INVESTOR_A = 'GA7TXEBMEPQCLHIYCWDN7RKAO5IMRD2UV7O7TZXMEW6VZUMEXNR4XBB5';
 const INVESTOR_B = 'GBTUJNOF2WAAUPKCJHBB76ID5HGN6KMTUG43F3Z344T7QRTP7B7TVPVC';
 const INVESTOR_EMPTY = 'GBD3OBQM2K3GSBVKRPZOUW3DTZLWMOKIGW2XW6ZQ3PFFNIAT7NFBN6IV';
+
+describe('Settlement payout allocations', () => {
+  const originalFeeBps = config.protocolFeeBps;
+  afterEach(() => { config.protocolFeeBps = originalFeeBps; });
+
+  /** Fills INV_0002 (18000 already seeded, yield 650 bps) from two more investors. */
+  async function fundInv2() {
+    await authedPost('/api/invoices/INV_0002/fund').send({ amount: 3000, investor: INVESTOR_A });
+    await authedPost('/api/invoices/INV_0002/fund').send({ amount: 1000, investor: INVESTOR_B });
+    await authedPost('/api/invoices/INV_0002/fund').send({ amount: 3000, investor: INVESTOR_B });
+    expect(store.get('INV_0002').status).toBe('funded');
+  }
+
+  test('settling records one net-of-fee row per investor, audits totals and sets realisedPayout', async () => {
+    config.protocolFeeBps = 100;
+    await fundInv2();
+
+    const before = await request(app).get('/api/invoices/INV_0002/payouts');
+    expect(before.status).toBe(200);
+    expect(before.body).toMatchObject({ status: 'funded', data: [], totals: { payout: '0', investors: 0 } });
+    const openPortfolio = await request(app).get(`/api/investors/${INVESTOR_A}/portfolio`);
+    expect(openPortfolio.body.positions[0]).not.toHaveProperty('realisedPayout');
+
+    expect((await authedPost('/api/invoices/INV_0002/settle')).status).toBe(200);
+
+    const { status, body } = await request(app).get('/api/invoices/INV_0002/payouts');
+    expect(status).toBe(200);
+    expect(body).toMatchObject({ invoiceId: 'INV_0002', status: 'settled', currency: 'USDC', decimals: 7 });
+    // 25000 + 1625 coupon = 26625 gross; 1% fee = 266.25.
+    const totals = { principal: '25000', coupon: '1625', fee: '266.25', payout: '26358.75', investors: 3 };
+    expect(body.totals).toEqual(totals);
+    expect(body.data.map((row) => row.investor)).toEqual([INVESTOR_A, contributions.DEMO_INVESTOR, INVESTOR_B].sort());
+    expect(body.data.find((row) => row.investor === INVESTOR_B)).toEqual({
+      investor: INVESTOR_B, principal: '4000', coupon: '260', fee: '42.6', payout: '4217.4',
+      createdAt: expect.any(String), claimed: false, claimedAt: null, claimTxHash: null,
+    });
+
+    const portfolio = await request(app).get(`/api/investors/${INVESTOR_B}/portfolio`);
+    expect(portfolio.body.positions[0]).toMatchObject({ status: 'settled', expectedPayout: '4260', realisedPayout: '4217.4' });
+
+    const entry = auditLog.entries().filter((e) => e.action === 'invoice.settle' && e.outcome === 'success').pop();
+    expect(entry.metadata.payouts).toEqual(totals);
+
+    // A second settle is rejected and must not duplicate the ledger.
+    expect((await authedPost('/api/invoices/INV_0002/settle')).status).toBe(409);
+    expect(store.listPayouts('INV_0002')).toHaveLength(3);
+  });
+
+  test('a failed allocation leaves the invoice funded with no rows', () => {
+    const invoice = store.get('INV_0003');
+    expect(() => store.settle(invoice, { protocolFeeBps: 10001 })).toThrow(RangeError);
+    expect(invoice.status).toBe('funded');
+    expect(store.listPayouts('INV_0003')).toEqual([]);
+  });
+
+  test('seeded settled invoice exposes its allocation', async () => {
+    const { body } = await request(app).get(`/api/investors/${contributions.DEMO_INVESTOR}/portfolio?status=settled`);
+    expect(body.positions).toHaveLength(1);
+    expect(body.positions[0]).toMatchObject({ invoiceId: 'INV_0004', realisedPayout: '13625' });
+  });
+
+  test('payouts returns 404 for an unknown invoice', async () => {
+    const res = await request(app).get('/api/invoices/INV_9999/payouts');
+    expect(res.status).toBe(404);
+    expect(res.body.code).toBe('INVOICE_NOT_FOUND');
+  });
+
+  test('payouts is listed in the endpoint index and OpenAPI', async () => {
+    const index = await request(app).get('/').set('Accept', 'application/json');
+    expect(index.body.endpoints).toEqual(expect.arrayContaining([
+      expect.objectContaining({ method: 'GET', path: '/api/invoices/:id/payouts' }),
+    ]));
+    const spec = (await request(app).get('/openapi.json')).body;
+    expect(spec.paths['/api/invoices/{id}/payouts'].get.responses['200']).toBeDefined();
+    const position = spec.paths['/api/investors/{address}/portfolio'].get.responses['200']
+      .content['application/json'].schema.properties.positions.items;
+    expect(position.properties.realisedPayout).toBeDefined();
+  });
+});
 
 describe('Investor Contributions and Portfolio', () => {
   test('funds INV_0002 from two investors and asserts contributions, totals, and each portfolio', async () => {

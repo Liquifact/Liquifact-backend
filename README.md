@@ -8,6 +8,10 @@
 - **API docs (Swagger UI):** https://liquifact-backend.vercel.app/docs
 - **Contract (testnet):** [`CDQCKR2YU6IVQ4GYPBMXBPZ4FGFQB5H25AI7ZSETHS2CZ5ZRCWQDSO6P`](https://stellar.expert/explorer/testnet/contract/CDQCKR2YU6IVQ4GYPBMXBPZ4FGFQB5H25AI7ZSETHS2CZ5ZRCWQDSO6P)
 
+## Documentation
+
+See the [documentation index](docs/README.md) for all backend guides grouped by area (API, invoices, escrow/indexer, webhooks, audit, configuration, operations, metrics, and data). Pages whose described modules or endpoints are not yet in `src/` are marked `Status: planned`.
+
 LiquiFact is an invoice liquidity network on Stellar: SMEs submit invoices,
 investors fund them, and a Soroban escrow contract holds funds until the debtor
 settles. This repository is the HTTP API: a small Express app that runs as a
@@ -39,6 +43,8 @@ Available filters (all scalar, at most once per request):
 - `minYieldBps`/`maxYieldBps` (inclusive integers from 0 to 10000).
 - `dueAfter`/`dueBefore` (inclusive real `YYYY-MM-DD` calendar dates).
 - `onChain=true|false`.
+- `overdue=true|false` (`true` keeps only funded invoices past their UTC due
+  date; settled and cancelled invoices are never overdue).
 
 `sort` accepts `createdAt`, `dueDate`, `yieldBps`, `amount`, or any of these
 prefixed with `-` for descending order. Default: `-createdAt`. Ties always use
@@ -73,7 +79,8 @@ this remains an in-memory demo, with no database-level pagination or FX.
 | GET | `/api/invoices/:id/contributions` | List contributions for an invoice (`?limit=50&cursor=...`) |
 | GET | `/api/invoices/:id/refunds` | List investor refunds of a cancelled invoice |
 | POST | `/api/invoices/:id/refunds/:refundId/complete` | Admin: mark an investor refund as completed |
-| GET | `/api/investors/:address/portfolio` | Investor portfolio summary and expected returns |
+| GET | `/api/invoices/:id/payouts` | List per-investor payout allocations for a settled invoice |
+| GET | `/api/investors/:address/portfolio` | Investor portfolio summary, expected and realised returns |
 | GET | `/api/escrow` | Deployed escrow contract metadata |
 | GET | `/api/escrow/live` | Live `get_escrow` read from Soroban RPC |
 
@@ -113,12 +120,15 @@ works while `API_KEYS` is empty, with a startup warning.
 
 ### Marketplace statistics migration (#1530)
 
-`GET /api/stats` returns `byCurrency`, `byStatus`, `invoices`, `open` and
-`generatedAt`. Each currency contains decimal-string `faceValue`, `funded` and
-`outstanding`, plus an integer `weightedYieldBps`. Cancelled invoices count in
+`GET /api/stats` returns `byCurrency`, `byStatus`, `invoices`, `open`, `overdue`
+and `generatedAt`. Each currency contains decimal-string `faceValue`, `funded`
+and `outstanding`, plus integer `overdue`, decimal-string `overdueOutstanding`
+and integer `weightedYieldBps`. Cancelled invoices count in
 `invoices`/`byStatus` but are excluded from monetary totals and weighted yields.
 Outstanding principal includes only invoices currently in `funded` status;
-settled principal is not outstanding. A zero principal has yield zero.
+settled principal is not outstanding. Overdue counts and overdue outstanding
+principal include only funded invoices whose due date is before today UTC. A
+zero principal has yield zero.
 
 Use `?currency=USDC` to scope the entire response, including the legacy counters.
 Asset codes are case-sensitive, 1–12 alphanumeric characters. Unknown valid

@@ -173,6 +173,28 @@ describe('memory store', () => {
     expect(log.append(event(6)).seq).toBe(6);
   });
 
+  test('ring buffer: append maxEntries + 5 keeps order, size bound, and valid chain after wrap-around', () => {
+    const maxEntries = 4;
+    const log = createAuditLog({ store: createMemoryStore({ maxEntries }) });
+    for (let n = 1; n <= maxEntries + 5; n += 1) {
+      log.append(event(n));
+    }
+    // size() never exceeds maxEntries
+    expect(log.store.size()).toBe(maxEntries);
+    // entries() stays oldest-first after wrap-around: evicted 1..5, retained 6..9
+    const kept = log.entries();
+    expect(kept.map((e) => e.seq)).toEqual([6, 7, 8, 9]);
+    // last() is the newest entry
+    expect(log.store.last().seq).toBe(9);
+    // chain verifies from the oldest retained prevHash (evicted entries are not genesis)
+    expect(kept[0].prevHash).not.toBe(GENESIS_HASH);
+    expect(log.verify()).toEqual({ valid: true, entries: maxEntries });
+    // appending continues the chain from the newest retained entry
+    expect(log.append(event(maxEntries + 6)).seq).toBe(maxEntries + 6);
+    expect(log.store.size()).toBe(maxEntries);
+    expect(log.entries().map((e) => e.seq)).toEqual([7, 8, 9, maxEntries + 6]);
+  });
+
   test('stored entries cannot be edited through the store', () => {
     const log = createAuditLog({ store: createMemoryStore() });
     log.append(event(1));

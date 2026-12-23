@@ -8,6 +8,7 @@
  */
 
 const { EventEmitter } = require('events');
+const logger = require('../logger');
 
 const emitter = new EventEmitter();
 // Prevent accidental memory leaks from test listener accumulation
@@ -17,6 +18,7 @@ emitter.setMaxListeners(50);
  * Emits an invoice lifecycle event.
  *
  * @param {'invoice.created'|'invoice.funding_received'|'invoice.funded'|'invoice.settled'|'invoice.cancelled'|'invoice.refund_recorded'|'invoice.reconciliation_drift'} type
+ * @param {'invoice.created'|'invoice.funding_received'|'invoice.funded'|'invoice.settled'|'invoice.cancelled'|'invoice.reconciliation_drift'|'invoice.overdue'} type
  * @param {object} invoice the invoice data
  */
 function emit(type, invoice) {
@@ -24,7 +26,7 @@ function emit(type, invoice) {
     emitter.emit(type, invoice);
   } catch (err) {
     // Listeners must not crash the calling request
-    console.error(`[webhook-emitter] error in listener for ${type}:`, err);
+    logger.error('[webhook-emitter] error in listener', { type, err });
   }
 }
 

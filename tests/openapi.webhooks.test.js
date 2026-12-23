@@ -23,9 +23,22 @@ describe('OpenAPI spec includes webhook routes', () => {
     expect(spec.paths['/api/webhooks'].get).toBeDefined();
   });
 
-  test('/api/webhooks/{id} path exists with DELETE', () => {
+  test('/api/webhooks/{id} path exists with PATCH and DELETE', () => {
     expect(spec.paths['/api/webhooks/{id}']).toBeDefined();
-    expect(spec.paths['/api/webhooks/{id}'].delete).toBeDefined();
+    const operations = spec.paths['/api/webhooks/{id}'];
+    expect(operations.patch).toBeDefined();
+    expect(operations.delete).toBeDefined();
+  });
+
+  test('PATCH /api/webhooks/{id} documents URL/events update and SSRF rejection', () => {
+    const patch = spec.paths['/api/webhooks/{id}'].patch;
+    const schema = patch.requestBody.content['application/json'].schema;
+    expect(schema.properties.url.format).toBe('uri');
+    expect(schema.properties.events.uniqueItems).toBe(true);
+    expect(patch.description).toContain('SSRF');
+    expect(patch.responses['200']).toBeDefined();
+    expect(patch.responses['400']).toBeDefined();
+    expect(patch.responses['404']).toBeDefined();
   });
 
   test('/api/webhooks/{id}/enable path exists with POST', () => {
@@ -81,5 +94,18 @@ describe('OpenAPI spec includes webhook routes', () => {
     const post = spec.paths['/api/webhooks'].post;
     expect(post.security).toBeDefined();
     expect(post.security.length).toBeGreaterThan(0);
+  });
+
+  test('/api/webhooks/{id}/rotate-secret documents the rotation grace window', () => {
+    const rotate = spec.paths['/api/webhooks/{id}/rotate-secret'].post;
+    expect(rotate).toBeDefined();
+    expect(rotate.description).toContain('v1=<new>,v1=<old>');
+    const grace = rotate.requestBody.content['application/json'].schema.properties.graceSeconds;
+    expect(grace.minimum).toBe(0);
+    expect(grace.maximum).toBe(86400);
+    expect(grace.default).toBe(3600);
+    expect(rotate.responses['200']).toBeDefined();
+    expect(rotate.responses['400']).toBeDefined();
+    expect(rotate.responses['404']).toBeDefined();
   });
 });

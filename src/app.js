@@ -20,6 +20,8 @@ const { getReadiness } = require('./services/readiness');
 const { accessLogMiddleware } = require('./middleware/access-log');
 const { registry, CONTENT_TYPE: METRICS_CONTENT_TYPE, bodySizeLimitRejectionsTotal } = require('./metrics/registry');
 const { metricsMiddleware, requireMetricsAuth } = require('./middleware/metrics');
+const { mountRouter } = require('./utils/mountRouter');
+const logger = require('./logger');
 
 const app = express();
 app.use(accessLogMiddleware);
@@ -64,11 +66,11 @@ app.use(express.json({ limit: '100kb' }));
 
 if (config.apiKeys.length === 0 && config.nodeEnv !== 'test') {
   if (config.nodeEnv === 'production') {
-    console.warn(
+    logger.warn(
       '[auth] API_KEYS is empty: mutating routes fail closed with 503 AUTH_NOT_CONFIGURED until keys are configured',
     );
   } else {
-    console.warn(
+    logger.warn(
       '[auth] API_KEYS is empty: mutating routes only accept the dev key from DEV_API_KEY (never valid in production)',
     );
   }
@@ -105,7 +107,8 @@ const ENDPOINTS = [
   { method: 'GET', path: '/api/audit', description: 'Audit log entries (admin; ?resourceId=&action=&limit=&after=)' },
   { method: 'GET', path: '/api/audit/verify', description: 'Verify the audit hash chain (admin)' },
   { method: 'GET', path: '/api/invoices/:id/contributions', description: 'List contributions for an invoice' },
-  { method: 'GET', path: '/api/investors/:address/portfolio', description: 'Investor portfolio summary and expected returns' },
+  { method: 'GET', path: '/api/invoices/:id/payouts', description: 'List per-investor payout allocations for a settled invoice' },
+  { method: 'GET', path: '/api/investors/:address/portfolio', description: 'Investor portfolio summary, expected and realised returns' },
   { method: 'POST', path: '/api/invoices/:id/document', description: 'Upload invoice PDF document' },
   { method: 'GET', path: '/api/invoices/:id/document', description: 'Download invoice PDF document' },
   { method: 'GET', path: '/api/invoices/:id/document/meta', description: 'Invoice document metadata + attestation hash' },
@@ -116,8 +119,12 @@ const ENDPOINTS = [
   { method: 'POST', path: '/api/escrow/attestations/verify', description: 'Verify a document digest against on-chain attestations' },
   { method: 'GET', path: '/errors/:code', description: 'Error catalog entry by code' },
   { method: 'GET', path: '/api/escrow/events', description: 'Query decoded escrow contract events (paginated)' },
+  { method: 'GET', path: '/api/escrow/events/quarantine', description: 'List quarantined undecodable escrow events (admin, paginated)' },
+  { method: 'POST', path: '/api/escrow/events/quarantine/:id/retry', description: 'Re-decode and ingest a quarantined escrow event (admin)' },
   { method: 'POST', path: '/api/internal/indexer/run', description: 'Manually trigger escrow event indexer (internal, Bearer CRON_SECRET)' },
   { method: 'POST', path: '/api/internal/reconciliation/run', description: 'Run scheduled reconciliation and emit drift alerts (internal, Bearer CRON_SECRET)' },
+  { method: 'POST', path: '/api/internal/maturity/run', description: 'Flag overdue funded invoices and emit invoice.overdue (internal, Bearer CRON_SECRET)' },
+  { method: 'GET', path: '/api/internal/maturity/run', description: 'Same maturity sweep for GET-only schedulers such as Vercel Cron (internal, Bearer CRON_SECRET)' },
   { method: 'GET', path: '/api/reconciliation', description: 'Reconcile all on-chain invoices against escrow state' },
   { method: 'GET', path: '/api/reconciliation/latest', description: 'Cached scheduled reconciliation report and age (admin)' },
   { method: 'GET', path: '/api/reconciliation/:id', description: 'Reconcile one invoice against escrow state' },
@@ -127,7 +134,12 @@ const ENDPOINTS = [
   { method: 'POST', path: '/api/smes/:id/review', description: 'Review an SME: verify | reject | suspend (admin)' },
   { method: 'POST', path: '/api/webhooks', description: 'Register a webhook subscription (admin)' },
   { method: 'GET', path: '/api/webhooks', description: 'List webhook subscriptions (admin)' },
+  { method: 'POST', path: '/api/webhooks/:id/ping', description: 'Send a signed test delivery to a webhook (admin)' },
+  { method: 'GET', path: '/api/webhooks/:id', description: 'Get a webhook subscription (admin)' },
   { method: 'POST', path: '/api/webhooks/:id/enable', description: 'Re-enable a webhook subscription (admin)' },
+  { method: 'POST', path: '/api/webhooks/:id/rotate-secret', description: 'Rotate a webhook signing secret (admin)' },
+  { method: 'POST', path: '/api/webhooks/:id/rotate-secret', description: 'Rotate a webhook signing secret with an optional grace window (admin)' },
+  { method: 'PATCH', path: '/api/webhooks/:id', description: 'Update a webhook subscription URL and/or events (admin)' },
   { method: 'DELETE', path: '/api/webhooks/:id', description: 'Remove a webhook subscription (admin)' },
   { method: 'GET', path: '/api/webhooks/:id/deliveries', description: 'Last 50 delivery records for a webhook (admin)' },
   { method: 'POST', path: '/api/webhooks/:id/deliveries/:deliveryId/replay', description: 'Replay a webhook delivery (admin)' },
@@ -193,22 +205,23 @@ app.get('/errors/:code', (req, res) => {
   res.json({ code: req.params.code, ...entry, type: `${ERROR_BASE_URI}${req.params.code}` });
 });
 
-app.use('/api/invoices', require('./routes/invoices'));
-app.use('/api/audit', require('./routes/audit'));
-app.use('/api/investors', require('./routes/investors'));
-app.use('/api/invoices/:id/document', require('./routes/invoiceDocument'));
-app.use('/api/escrow', require('./routes/escrow'));
-app.use('/api/reconciliation', require('./routes/reconciliation'));
-app.use('/api/webhooks', require('./routes/webhooks'));
-app.use('/api/smes', require('./routes/smes'));
+mountRouter(app, '/api/invoices', require('./routes/invoices'));
+mountRouter(app, '/api/audit', require('./routes/audit'));
+mountRouter(app, '/api/investors', require('./routes/investors'));
+mountRouter(app, '/api/invoices/:id/document', require('./routes/invoiceDocument'));
+mountRouter(app, '/api/escrow', require('./routes/escrow'));
+mountRouter(app, '/api/reconciliation', require('./routes/reconciliation'));
+mountRouter(app, '/api/webhooks', require('./routes/webhooks'));
+mountRouter(app, '/api/smes', require('./routes/smes'));
 
 // Start webhook delivery listener (idempotent, safe to call multiple times)
 require('./webhooks/deliver').startListening();
 
 // Escrow event indexer routes (feat/escrow-event-indexer)
-app.use('/api/escrow/events', require('./routes/escrowEvents'));
-app.use('/api/internal/indexer', require('./routes/indexerTrigger'));
-app.use('/api/internal/reconciliation', require('./routes/reconciliationTrigger'));
+app.use('/api/internal/maturity', require('./routes/maturityTrigger'));
+mountRouter(app, '/api/escrow/events', require('./routes/escrowEvents'));
+mountRouter(app, '/api/internal/indexer', require('./routes/indexerTrigger'));
+mountRouter(app, '/api/internal/reconciliation', require('./routes/reconciliationTrigger'));
 
 // 404 handler for unknown routes
 app.use((_req, _res, _next) => {
@@ -260,8 +273,13 @@ app.use((err, req, res, _next) => {
     return res.status(status).type('application/problem+json').json(error.toProblem(req));
   }
 
-  // 500 errors: log stack server-side only, return generic message
-  console.error('Unhandled error:', err);
+  // 500 errors: log server-side only, return generic message
+  logger.error('Unhandled error', {
+    requestId: req.id,
+    method: req.method,
+    route: req.path,
+    err,
+  });
   const error = internal('An unexpected error occurred');
   return res.status(500).type('application/problem+json').json(error.toProblem(req));
 });

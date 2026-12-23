@@ -1,8 +1,9 @@
 'use strict';
 
 /**
- * Unit tests for issue #1641: hasValidAdminToken and requireAdminToken.
+ * Unit tests for issue #1641 / #1738: hasValidAdminToken and requireAdminToken.
  * Tests edge cases with mock req/res without requiring app or network imports.
+ * Responses use RFC 7807 application/problem+json.
  */
 
 const { requireAdminToken, hasValidAdminToken } = require('../src/middleware/require-admin-token');
@@ -20,6 +21,7 @@ function createMockReq(authorizationHeader) {
   }
   return {
     headers,
+    originalUrl: '/api/admin/test',
     get: jest.fn((name) => headers[name.toLowerCase()]),
   };
 }
@@ -50,6 +52,21 @@ function createMockRes() {
   return res;
 }
 
+
+function expectProblem(res, { status, code, title, detail, error }) {
+  expect(res.status).toHaveBeenCalledWith(status);
+  expect(res.statusCode).toBe(status);
+  expect(res.headers['Content-Type']).toBe('application/problem+json');
+  expect(res.body).toMatchObject({
+    type: `https://liquifact-backend.vercel.app/errors/${code}`,
+    title,
+    status,
+    code,
+    instance: '/api/admin/test',
+  });
+  if (detail !== undefined) expect(res.body.detail).toBe(detail);
+  if (error !== undefined) expect(res.body.error).toBe(error);
+}
 describe('require-admin-token middleware and guard', () => {
   const originalEnvToken = process.env.ADMIN_API_TOKEN;
   const VALID_TOKEN = 'secret-admin-token-12345';
@@ -124,12 +141,13 @@ describe('require-admin-token middleware and guard', () => {
         requireAdminToken(req, res, next);
 
         expect(next).not.toHaveBeenCalled();
-        expect(res.set).toHaveBeenCalledWith('WWW-Authenticate', 'Bearer');
-        expect(res.status).toHaveBeenCalledWith(401);
-        expect(res.statusCode).toBe(401);
-        expect(res.json).toHaveBeenCalledWith({
-          error: 'Admin token required',
+        expect(res.headers['WWW-Authenticate']).toBe('Bearer');
+        expectProblem(res, {
+          status: 401,
           code: 'UNAUTHORIZED',
+          title: 'Unauthorized',
+          detail: 'Admin token required',
+          error: 'Admin token required',
         });
         expect(hasValidAdminToken(req)).toBe(false);
       });
@@ -142,12 +160,13 @@ describe('require-admin-token middleware and guard', () => {
         requireAdminToken(req, res, next);
 
         expect(next).not.toHaveBeenCalled();
-        expect(res.set).toHaveBeenCalledWith('WWW-Authenticate', 'Bearer');
-        expect(res.status).toHaveBeenCalledWith(401);
-        expect(res.statusCode).toBe(401);
-        expect(res.json).toHaveBeenCalledWith({
-          error: 'Admin token required',
+        expect(res.headers['WWW-Authenticate']).toBe('Bearer');
+        expectProblem(res, {
+          status: 401,
           code: 'UNAUTHORIZED',
+          title: 'Unauthorized',
+          detail: 'Admin token required',
+          error: 'Admin token required',
         });
         expect(hasValidAdminToken(req)).toBe(false);
       });
@@ -163,12 +182,13 @@ describe('require-admin-token middleware and guard', () => {
         requireAdminToken(req, res, next);
 
         expect(next).not.toHaveBeenCalled();
-        expect(res.set).toHaveBeenCalledWith('WWW-Authenticate', 'Bearer');
-        expect(res.status).toHaveBeenCalledWith(401);
-        expect(res.statusCode).toBe(401);
-        expect(res.json).toHaveBeenCalledWith({
-          error: 'Admin token required',
+        expect(res.headers['WWW-Authenticate']).toBe('Bearer');
+        expectProblem(res, {
+          status: 401,
           code: 'UNAUTHORIZED',
+          title: 'Unauthorized',
+          detail: 'Admin token required',
+          error: 'Admin token required',
         });
         expect(hasValidAdminToken(req)).toBe(false);
       });
@@ -186,12 +206,13 @@ describe('require-admin-token middleware and guard', () => {
           requireAdminToken(req, res, next);
 
           expect(next).not.toHaveBeenCalled();
-          expect(res.set).toHaveBeenCalledWith('WWW-Authenticate', 'Bearer');
-          expect(res.status).toHaveBeenCalledWith(401);
-          expect(res.statusCode).toBe(401);
-          expect(res.json).toHaveBeenCalledWith({
-            error: 'Admin token required',
+          expect(res.headers['WWW-Authenticate']).toBe('Bearer');
+          expectProblem(res, {
+            status: 401,
             code: 'UNAUTHORIZED',
+            title: 'Unauthorized',
+            detail: 'Admin token required',
+            error: 'Admin token required',
           });
           expect(hasValidAdminToken(req)).toBe(false);
         },
@@ -208,12 +229,13 @@ describe('require-admin-token middleware and guard', () => {
         requireAdminToken(req, res, next);
 
         expect(next).not.toHaveBeenCalled();
-        expect(res.set).toHaveBeenCalledWith('WWW-Authenticate', 'Bearer');
-        expect(res.status).toHaveBeenCalledWith(401);
-        expect(res.statusCode).toBe(401);
-        expect(res.json).toHaveBeenCalledWith({
-          error: 'Admin token required',
+        expect(res.headers['WWW-Authenticate']).toBe('Bearer');
+        expectProblem(res, {
+          status: 401,
           code: 'UNAUTHORIZED',
+          title: 'Unauthorized',
+          detail: 'Admin token required',
+          error: 'Admin token required',
         });
         expect(hasValidAdminToken(req)).toBe(false);
       });
