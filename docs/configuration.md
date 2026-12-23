@@ -1,5 +1,7 @@
 # Configuration Reference
 
+> **Status: planned** — this reference documents the planned unified configuration/admin layer and variables that are not yet consumed by the current `src/config.js`; `.env.example` remains the source for currently supported variables.
+
 This reference is aligned with [`.env.example`](../.env.example). It lists every environment variable in that template, the expected type, the default or fallback behavior, whether startup validation requires it, and the primary consumer.
 
 Secret values are marked **Secret** and must come from local `.env` files, deployment secret stores, or a KMS. Do not commit real secret values.

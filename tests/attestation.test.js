@@ -11,7 +11,7 @@
 
 const request = require('supertest');
 const crypto = require('crypto');
-const { xdr, scValToNative } = require('@stellar/stellar-sdk');
+const { xdr, scValToNative, Keypair, StrKey } = require('@stellar/stellar-sdk');
 
 // Mutating routes require an API key (issue #1534). Configure a single admin
 // key before the app (and its config) is loaded (the app require is below, once
@@ -23,41 +23,19 @@ process.env.API_KEYS = `test-admin:admin:${crypto.createHash('sha256').update(AD
 const authedPost = (url) => request(app).post(url).set('authorization', `Bearer ${ADMIN_KEY}`);
 
 // ---------------------------------------------------------------------------
-// Mock @stellar/stellar-sdk rpc.Server
-//
-// Strategy: mock only the Server constructor so that every instance gets a
-// simulateTransaction spy we can reprogram per-test via setMockResponder().
-// We keep the real codec functions (scValToNative, xdr, etc.) so fixture
-// encoding/decoding works correctly.
-//
-// The factory cannot reference outer-scope variables, so we use a global
-// slot (global.__simResponder) as the shared mutable channel — globals ARE
-// accessible inside jest.mock factories.
+// Shared RPC client fixture. Tests inject one fake client through the same
+// seam used by all production Soroban reads.
 // ---------------------------------------------------------------------------
 
 global.__simResponder = null;
-
-jest.mock('@stellar/stellar-sdk', () => {
-  const real = jest.requireActual('@stellar/stellar-sdk');
-
-  // Build a fake Server class whose simulateTransaction delegates to the
-  // current global.__simResponder so tests can swap it at will.
-  function MockServer(_url) {}
-  MockServer.prototype.simulateTransaction = async function (tx) {
+const server = {
+  simulateTransaction: jest.fn((tx) => {
     if (!global.__simResponder) {
       throw new Error('no mock sim responder configured');
     }
     return global.__simResponder(tx);
-  };
-
-  return {
-    ...real,
-    rpc: {
-      ...real.rpc,
-      Server: MockServer,
-    },
-  };
-});
+  }),
+};
 
 // ---------------------------------------------------------------------------
 // Fixture helpers
@@ -161,11 +139,24 @@ const TWENTY_FIVE_ENTRY_LOG = Array.from({ length: 25 }, (_, i) => ({
 // ---------------------------------------------------------------------------
 
 const app = require('../src/app');
-const { clearCache } = require('../src/routes/attestation');
+const {
+  clearCache,
+  _cache,
+  _CACHE_MAX_ENTRIES,
+} = require('../src/routes/attestation');
+const { setRpcServer, resetRpcServer } = require('../src/stellar/rpc');
+const config = require('../src/config');
 
 beforeEach(() => {
   clearCache();
   global.__simResponder = null;
+  server.simulateTransaction.mockClear();
+  setRpcServer(server);
+});
+
+afterEach(() => {
+  resetRpcServer();
+  jest.useRealTimers();
 });
 
 // ---------------------------------------------------------------------------
@@ -229,11 +220,58 @@ describe('GET /api/escrow/attestations', () => {
     expect(res.body.code).toBe('INVALID_CURSOR');
   });
 
+  test.each(['5abc', '1.5', '', ' 1', '0x10'])(
+    'returns 400 INVALID_CURSOR for cursor=%p',
+    async (cursor) => {
+      const res = await request(app).get(`/api/escrow/attestations?cursor=${encodeURIComponent(cursor)}`);
+      expect(res.status).toBe(400);
+      expect(res.body.code).toBe('INVALID_CURSOR');
+      expect(res.headers['content-type']).toMatch(/application\/problem\+json/);
+    },
+  );
+
+  test.each(['3.9', '5abc', '0', ''])(
+    'returns 400 INVALID_LIMIT for limit=%p',
+    async (limit) => {
+      const res = await request(app).get(`/api/escrow/attestations?limit=${encodeURIComponent(limit)}`);
+      expect(res.status).toBe(400);
+      expect(res.body.code).toBe('INVALID_LIMIT');
+      expect(res.headers['content-type']).toMatch(/application\/problem\+json/);
+    },
+  );
+
   test('returns 502 on RPC failure', async () => {
     global.__simResponder = () => { throw new Error('network error'); };
     const res = await request(app).get('/api/escrow/attestations');
     expect(res.status).toBe(502);
     expect(res.body.code).toBe('ESCROW_READ_FAILED');
+  });
+});
+
+// ===========================================================================
+// Attestation cache bounds
+// ===========================================================================
+
+describe('attestation cache', () => {
+  test('never exceeds the cap after many distinct cursors and evicts oldest first', async () => {
+    setMockResponder(null, []);
+    const count = _CACHE_MAX_ENTRIES + 5;
+    for (let cursor = 0; cursor < count; cursor++) {
+      const res = await request(app).get(`/api/escrow/attestations?cursor=${cursor}&limit=20`);
+      expect(res.status).toBe(200);
+    }
+    expect(_CACHE_MAX_ENTRIES).toBe(500);
+    expect(_cache.size).toBeLessThanOrEqual(_CACHE_MAX_ENTRIES);
+    expect(_cache.has('log:0:20')).toBe(false);
+    expect(_cache.has(`log:${count - 1}:20`)).toBe(true);
+  }, 30000);
+
+  test('drops expired entries on write', async () => {
+    setMockResponder(null, []);
+    _cache.set('stale', { value: [], ts: Date.now() - 20_000 });
+    const res = await request(app).get('/api/escrow/attestations?cursor=0&limit=20');
+    expect(res.status).toBe(200);
+    expect(_cache.has('stale')).toBe(false);
   });
 });
 
@@ -386,6 +424,78 @@ describe('POST /api/escrow/attestations/verify (multipart file upload)', () => {
     expect(res.status).toBe(413);
     expect(res.body.code).toBe('FILE_TOO_LARGE');
   });
+
+  test('a file of exactly 5 MiB is accepted (limit is inclusive)', async () => {
+    const exact = Buffer.alloc(5 * 1024 * 1024, 0x42);
+    const exactSha = crypto.createHash('sha256').update(exact).digest('hex');
+    setMockResponder(exactSha, []);
+    const res = await authedPost('/api/escrow/attestations/verify')
+      .attach('file', exact, 'exact.pdf');
+    expect(res.status).toBe(200);
+    expect(res.body.sha256).toBe(exactSha);
+    expect(res.body.match).toBe('primary');
+  });
+
+  test('400 NO_FILE when multipart body has no file field', async () => {
+    setMockResponder(PRIMARY_DIGEST, THREE_ENTRY_LOG);
+    // multipart/form-data with only a text field — multer parses it, but no
+    // file is present, so the endpoint must answer NO_FILE.
+    const res = await authedPost('/api/escrow/attestations/verify')
+      .field('note', 'no file here');
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe('NO_FILE');
+  });
+
+  test('400 UPLOAD_ERROR when a second file field is supplied', async () => {
+    setMockResponder(PRIMARY_DIGEST, THREE_ENTRY_LOG);
+    const res = await authedPost('/api/escrow/attestations/verify')
+      .attach('file', Buffer.from(KNOWN_CONTENT), 'invoice.pdf')
+      .attach('extra', Buffer.from(KNOWN_CONTENT), 'extra.pdf');
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe('UPLOAD_ERROR');
+  });
+
+  test('hashes exact uploaded bytes (binary content incl. CRLF-like sequences)', async () => {
+    const binary = Buffer.from([0x00, 0x0d, 0x0a, 0xff, 0x25, 0x2d, 0x2d, 0x00, 0x41]);
+    const binarySha = crypto.createHash('sha256').update(binary).digest('hex');
+    setMockResponder(binarySha, []);
+    const res = await authedPost('/api/escrow/attestations/verify')
+      .attach('file', binary, 'blob.bin');
+    expect(res.status).toBe(200);
+    expect(res.body.sha256).toBe(binarySha);
+    expect(res.body.match).toBe('primary');
+  });
+});
+
+// ===========================================================================
+// Upload parser hygiene (issue #1744): the multipart path must not depend on
+// formidable, which is only a transitive dev dependency of supertest.
+// ===========================================================================
+
+describe('POST /api/escrow/attestations/verify — parser hygiene', () => {
+  const fs = require('fs');
+  const path = require('path');
+
+  test('src/ contains no formidable reference', () => {
+    const srcDir = path.join(__dirname, '..', 'src');
+    const offenders = [];
+    const walk = (dir) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) { walk(full); continue; }
+        if (!entry.name.endsWith('.js')) { continue; }
+        if (fs.readFileSync(full, 'utf8').includes('formidable')) { offenders.push(full); }
+      }
+    };
+    walk(srcDir);
+    expect(offenders).toEqual([]);
+  });
+
+  test('multer is declared as a production dependency', () => {
+    const pkg = require('../package.json');
+    expect(pkg.dependencies.multer).toBeDefined();
+    expect(pkg.dependencies.formidable).toBeUndefined();
+  });
 });
 
 // ===========================================================================
@@ -404,6 +514,29 @@ describe('POST /api/escrow/attestations/verify — RPC failure', () => {
 // ===========================================================================
 // OpenAPI document includes new routes
 // ===========================================================================
+
+describe('shared RPC simulation setup', () => {
+  test('uses the configured source account and clears its timeout after success', async () => {
+    const previousSource = config.simulationSourceAccount;
+    const configuredSource = Keypair.fromRawEd25519Seed(Buffer.alloc(32, 9)).publicKey();
+    config.simulationSourceAccount = configuredSource;
+    setMockResponder(PRIMARY_DIGEST, THREE_ENTRY_LOG);
+    jest.useFakeTimers();
+
+    try {
+      const { _simulateCall } = require('../src/routes/attestation');
+      await _simulateCall('get_primary_attestation_hash');
+
+      expect(jest.getTimerCount()).toBe(0);
+      const tx = server.simulateTransaction.mock.calls[0][0];
+      const sourceKey = tx.toEnvelope().v1().tx().sourceAccount().ed25519();
+      expect(StrKey.encodeEd25519PublicKey(sourceKey)).toBe(configuredSource);
+    } finally {
+      config.simulationSourceAccount = previousSource;
+      jest.useRealTimers();
+    }
+  });
+});
 
 describe('OpenAPI document', () => {
   test('GET /openapi.json includes /api/escrow/attestations paths and schemas', async () => {

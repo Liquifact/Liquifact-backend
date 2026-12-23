@@ -39,6 +39,19 @@ const FundingError = {
   },
 };
 
+/** Result of one maturity sweep. */
+const MaturitySweepResult = {
+  type: 'object',
+  required: ['checkedAt', 'graceDays', 'scanned', 'alerts', 'alertedInvoiceIds'],
+  properties: {
+    checkedAt: { type: 'string', format: 'date-time' },
+    graceDays: { type: 'integer', minimum: 0, description: 'Days tolerated after the due date (MATURITY_GRACE_DAYS)' },
+    scanned: { type: 'integer', description: 'Number of invoices inspected' },
+    alerts: { type: 'integer', description: 'Number of invoice.overdue events emitted' },
+    alertedInvoiceIds: { type: 'array', items: { type: 'string' } },
+  },
+};
+
 /** Fund request body, generated from the FundInvoiceBody zod schema. */
 const FundRequest = GENERATED_SCHEMAS.FundInvoiceBody;
 
@@ -221,12 +234,13 @@ const ErrorBody = {
   type: 'object',
   properties: { error: { type: 'string' }, detail: { type: 'string' }, details: { type: 'array', items: { type: 'string' } } },
 };
-const DuplicateError = {
+const DuplicateProblem = {
   type: 'object',
-  required: ['code', 'existingId'],
+  required: ['type', 'title', 'status', 'code', 'instance', 'requestId', 'existingId'],
   properties: {
-    code: { type: 'string', enum: ['DUPLICATE_INVOICE', 'POSSIBLE_DUPLICATE'] },
-    existingId: { type: 'string', pattern: '^[A-Za-z0-9_]{1,32}$' },
+    ...Problem.properties,
+    code: { type: 'string', enum: ['DUPLICATE_INVOICE', 'POSSIBLE_DUPLICATE', 'IDEMPOTENCY_IN_PROGRESS'] },
+    existingId: { type: 'string', pattern: '^[A-Za-z0-9_]{1,32}$', description: 'ID of the invoice that collided' },
   },
 };
 
@@ -244,6 +258,21 @@ const DocumentMeta = {
 const StroopString = { type: 'string', pattern: '^\\d+$', example: '1000000000' };
 
 /** Amount converted to whole units with a fixed 7 decimal places. */
+const Refund = {
+  type: 'object',
+  required: ['id', 'invoiceId', 'investor', 'amount', 'status', 'source', 'createdAt', 'completedAt'],
+  properties: {
+    id: { type: 'string', example: 'RFD_0001' },
+    invoiceId: { type: 'string', example: 'INV_0002' },
+    investor: { type: 'string', description: 'Stellar address owed the refund' },
+    amount: { type: 'string', pattern: '^\\d+(\\.\\d{1,7})?$', example: '18000', description: 'Total principal owed back, as a decimal string in the invoice currency' },
+    status: { type: 'string', enum: ['pending', 'completed'] },
+    source: { type: 'string', enum: ['api', 'chain'], description: 'Whether the API or an on-chain event cancelled the invoice' },
+    createdAt: { type: 'string', format: 'date-time' },
+    completedAt: { type: 'string', format: 'date-time', nullable: true },
+  },
+};
+
 const DecimalString = { type: 'string', pattern: '^\\d+\\.\\d{7}$', example: '100.0000000' };
 
 /**
@@ -394,6 +423,9 @@ const Mismatch = {
   type: 'object',
   properties: {
     field: { type: 'string', example: 'fundedAmount' },
+    investor: { type: 'string', description: 'Investor address for an investorContribution mismatch' },
+    expected: { type: 'string', description: 'Expected contribution in stroops, summed from off-chain records' },
+    actual: { type: 'string', description: 'Actual contribution in stroops read from the linked contract' },
     offChain: { example: '1000000000' },
     onChain: { example: '0' },
     severity: { type: 'string', enum: ['critical', 'warning'] },
@@ -496,7 +528,8 @@ const WebhookSubscription = {
       type: 'array',
       items: {
         type: 'string',
-        enum: ['invoice.created', 'invoice.funding_received', 'invoice.funded', 'invoice.settled', 'invoice.cancelled', 'invoice.reconciliation_drift'],
+        enum: ['invoice.created', 'invoice.funding_received', 'invoice.funded', 'invoice.settled', 'invoice.cancelled', 'invoice.refund_recorded', 'invoice.reconciliation_drift'],
+        enum: ['invoice.created', 'invoice.funding_received', 'invoice.funded', 'invoice.settled', 'invoice.cancelled', 'invoice.reconciliation_drift', 'invoice.overdue'],
       },
     },
     status: { type: 'string', enum: ['enabled', 'disabled', 'half-open'] },
@@ -504,6 +537,7 @@ const WebhookSubscription = {
     disabledAt: { type: 'string', format: 'date-time', nullable: true },
     disabledReason: { type: 'string', nullable: true },
     createdAt: { type: 'string', format: 'date-time' },
+    updatedAt: { type: 'string', format: 'date-time', description: 'Last URL/events update, when one has occurred' },
   },
 };
 
@@ -609,7 +643,10 @@ const API_KEY_OPERATIONS = [
   ['/api/invoices/{id}/fund', 'post', ['investor', 'admin']],
   ['/api/invoices/{id}/settle', 'post', ['admin']],
   ['/api/invoices/{id}/cancel', 'post', ['sme', 'admin']],
+  ['/api/invoices/{id}/refunds/{refundId}/complete', 'post', ['admin']],
   ['/api/invoices/{id}/document', 'post', ['sme', 'admin']],
+  ['/api/invoices/{id}/document', 'get', ['sme', 'investor', 'admin']],
+  ['/api/invoices/{id}/document/meta', 'get', ['sme', 'investor', 'admin']],
   ['/api/escrow/attestations/verify', 'post', ['sme', 'investor', 'admin']],
   ['/api/smes', 'post', ['sme', 'admin']],
 ];
@@ -629,20 +666,32 @@ function applyApiKeySecurity(spec) {
     }
     operation.security = [{ ApiKeyAuth: [] }];
     operation.description = `${operation.description ? `${operation.description} ` : ''}Requires an API key with role: ${roles.join(' or ')}.`;
-    // Keep any route-specific 403 (e.g. SME_NOT_VERIFIED) alongside FORBIDDEN.
+    // Keep any route-specific 403 codes (e.g. SME_NOT_VERIFIED) alongside FORBIDDEN.
     const existing403 = operation.responses[403];
-    const extraCode = existing403 && /^[A-Z_]+/.exec(existing403.description);
-    const ownershipScoped = path === '/api/invoices/{id}/cancel' || path === '/api/invoices/{id}/document';
-    const forbiddenCodes = ownershipScoped
-      ? ['FORBIDDEN', 'NOT_INVOICE_OWNER', ...(extraCode ? [extraCode[0]] : [])]
-      : (extraCode ? ['FORBIDDEN', extraCode[0]] : ['FORBIDDEN']);
+    const ownershipScoped =
+      path === '/api/invoices/{id}/cancel' ||
+      path === '/api/invoices/{id}/document' ||
+      path === '/api/invoices/{id}/document/meta';
+    const extraCodes = existing403
+      ? [...new Set(existing403.description.match(/\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b/g) || [])]
+      : [];
+    const ownershipScoped =
+      path === '/api/invoices/{id}/cancel' ||
+      path === '/api/invoices/{id}/document' ||
+      path === '/api/invoices/{id}/document/meta';
+    const forbiddenCodes = [
+      ...new Set([
+        'FORBIDDEN',
+        ...(ownershipScoped ? ['NOT_INVOICE_OWNER'] : []),
+        ...extraCodes,
+      ]),
+    ];
     operation.responses = {
       ...operation.responses,
       401: { description: 'Missing, malformed or unknown API key', ...problemJson(authProblem(['UNAUTHENTICATED'])) },
       403: {
         description: `API key role not allowed (needs ${roles.join(' or ')})${existing403 ? `; or ${existing403.description}` : ''}`,
         ...problemJson(authProblem(forbiddenCodes)),
-        ...problemJson(authProblem(extraCode ? ['FORBIDDEN', extraCode[0]] : ['FORBIDDEN'])),
       },
       503: { description: 'API_KEYS not configured in production (fail closed)', ...problemJson(authProblem(['AUTH_NOT_CONFIGURED'])) },
     };
@@ -678,6 +727,36 @@ function buildSpec(baseUrl) {
  * @param {string} baseUrl server URL to advertise
  * @returns {object} OpenAPI 3.0 document
  */
+/**
+ * Builds the maturity sweep operation, shared by POST and GET.
+ *
+ * @param {string} summary operation summary
+ * @returns {object} OpenAPI operation
+ */
+function maturitySweepOperation(summary) {
+  const problem = problemJson({ $ref: '#/components/schemas/Problem' });
+  return {
+    tags: ['Internal'],
+    summary,
+    description:
+      'Finds funded invoices more than MATURITY_GRACE_DAYS past their due date, records overdueNotifiedAt, and ' +
+      'emits one invoice.overdue webhook event per invoice; later runs do not repeat it. ' +
+      'Protected by Bearer CRON_SECRET; returns 404 when CRON_SECRET is unset.',
+    security: [{ cronBearer: [] }],
+    responses: {
+      200: { description: 'Sweep summary', ...json(MaturitySweepResult) },
+      401: { description: 'Missing or invalid CRON_SECRET bearer token', ...problem },
+      404: { description: 'Endpoint not available (CRON_SECRET not configured)', ...json(ErrorBody) },
+      409: {
+        description: 'A maturity sweep is already in progress (MATURITY_BUSY)',
+        headers: { 'Retry-After': { schema: { type: 'string' } } },
+        ...problem,
+      },
+      500: { description: 'Maturity sweep failed', ...problem },
+    },
+  };
+}
+
 function createSpec(baseUrl) {
   return applyApiKeySecurity({
     openapi: '3.0.3',
@@ -741,6 +820,7 @@ function createSpec(baseUrl) {
         Escrow,
         LinkError,
         InvestorPosition,
+        Refund,
         DecodedEscrowEvent: {
           type: 'object',
           properties: {
@@ -750,6 +830,30 @@ function createSpec(baseUrl) {
             ledger: { type: 'integer' },
             createdAt: { type: 'string', format: 'date-time' },
             decoded: { type: 'object' },
+          },
+        },
+        QuarantinedEscrowEvent: {
+          type: 'object',
+          required: ['id', 'ledger', 'txHash', 'contractId', 'error', 'quarantinedAt'],
+          properties: {
+            id: { type: 'string', description: 'Raw Soroban event id.' },
+            ledger: { type: 'integer', description: 'Ledger sequence of the failed event.' },
+            ledgerClosedAt: { type: 'string', description: 'ISO-8601 ledger close timestamp.' },
+            txHash: { type: 'string', description: 'Originating transaction hash.' },
+            contractId: { type: 'string', description: 'Originating escrow contract id.' },
+            error: { type: 'string', description: 'Error message thrown by decodeEvent().' },
+            topic: {
+              type: 'array',
+              nullable: true,
+              items: { type: 'string', nullable: true },
+              description: 'Raw event topics serialized as base64 XDR.',
+            },
+            value: {
+              type: 'string',
+              nullable: true,
+              description: 'Raw event value serialized as base64 XDR.',
+            },
+            quarantinedAt: { type: 'string', format: 'date-time', description: 'Timestamp when the event was quarantined.' },
           },
         },
         EscrowState,
@@ -805,16 +909,18 @@ function createSpec(baseUrl) {
         get: {
           tags: ['System'],
           summary: 'Marketplace statistics grouped by asset (no FX conversion)',
+          description: 'Overdue counts and overdue outstanding principal include only funded invoices whose dueDate is before today UTC. Currencies are never combined.',
           parameters: [{ name: 'currency', in: 'query', schema: { type: 'string', pattern: '^[a-zA-Z0-9]{1,12}$' }, description: 'Exact asset code; an unknown valid code returns empty statistics. Repeated values are rejected.' }],
           responses: {
             200: {
               description: 'Statistics for the selected currency, or all currencies',
               ...json({
                 type: 'object',
-                required: ['invoices', 'open', 'byStatus', 'byCurrency', 'generatedAt', 'deprecated'],
+                required: ['invoices', 'open', 'overdue', 'byStatus', 'byCurrency', 'generatedAt', 'deprecated'],
                 properties: {
                   invoices: { type: 'integer', minimum: 0 },
                   open: { type: 'integer', minimum: 0 },
+                  overdue: { type: 'integer', minimum: 0, description: 'Count of funded invoices past their due date' },
                   byStatus: {
                     type: 'object',
                     required: ['open', 'funded', 'settled', 'cancelled'],
@@ -824,12 +930,14 @@ function createSpec(baseUrl) {
                     type: 'object',
                     additionalProperties: {
                       type: 'object',
-                      required: ['invoices', 'faceValue', 'funded', 'outstanding', 'weightedYieldBps'],
+                      required: ['invoices', 'faceValue', 'funded', 'outstanding', 'overdue', 'overdueOutstanding', 'weightedYieldBps'],
                       properties: {
                         invoices: { type: 'integer', minimum: 0, description: 'Includes cancelled invoices in this currency' },
                         faceValue: { type: 'string', pattern: '^\\d+(\\.\\d+)?$', description: 'Non-cancelled principal, as a decimal string' },
                         funded: { type: 'string', pattern: '^\\d+(\\.\\d+)?$', description: 'Non-cancelled funded principal' },
                         outstanding: { type: 'string', pattern: '^\\d+(\\.\\d+)?$', description: 'Funded principal of invoices currently in funded status' },
+                        overdue: { type: 'integer', minimum: 0, description: 'Funded invoices past their due date in this currency' },
+                        overdueOutstanding: { type: 'string', pattern: '^\\d+(\\.\\d+)?$', description: 'Funded principal of overdue invoices in this currency' },
                         weightedYieldBps: { type: 'integer', minimum: 0, maximum: 10000, description: 'Principal-weighted, rounded basis points; zero for zero principal' },
                       },
                     },
@@ -859,6 +967,7 @@ function createSpec(baseUrl) {
         get: {
           tags: ['Invoices'],
           summary: 'List invoices',
+          description: 'Each invoice includes derived `overdue` and `daysOverdue` fields. Use `overdue=true` to keep only funded invoices past their due date.',
           parameters: [
             { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 100, default: 20 } },
             { name: 'cursor', in: 'query', schema: { type: 'string', maxLength: 2048 }, description: 'Opaque base64url cursor from nextCursor; bound to sort. Reuse the same filters.' },
@@ -869,6 +978,7 @@ function createSpec(baseUrl) {
             ...['minYieldBps', 'maxYieldBps'].map((name) => ({ name, in: 'query', schema: { type: 'integer', minimum: 0, maximum: 10000 }, description: 'Inclusive yield bound in basis points' })),
             ...['dueBefore', 'dueAfter'].map((name) => ({ name, in: 'query', schema: { type: 'string', format: 'date' }, description: 'Inclusive real calendar date, YYYY-MM-DD' })),
             { name: 'onChain', in: 'query', schema: { type: 'boolean' } },
+            { name: 'overdue', in: 'query', schema: { type: 'boolean' }, description: 'true keeps only funded invoices past their due date; false keeps every other invoice' },
             { name: 'sort', in: 'query', schema: { type: 'string', enum: SORTS, default: '-createdAt' }, description: 'Primary order; ties always use ascending id. Unknown and repeated query parameters are rejected.' },
           ],
           responses: {
@@ -896,15 +1006,16 @@ function createSpec(baseUrl) {
           responses: {
             201: { description: 'Created', headers: IdempotencyHeaders, ...json({ type: 'object', properties: { data: Invoice } }) },
             400: {
-              description: 'Validation failed (VALIDATION_FAILED, unknown keys rejected), or IDEMPOTENCY_KEY_REQUIRED / INVALID_IDEMPOTENCY_KEY',
-              ...IdempotencyProblem,
+              description: 'Validation failed (VALIDATION_FAILED, unknown keys rejected), SME_ID_REQUIRED (REQUIRE_SME_VERIFICATION=true without smeId), or IDEMPOTENCY_KEY_REQUIRED / INVALID_IDEMPOTENCY_KEY',
+              ...problemJson(authProblem(['VALIDATION_FAILED', 'SME_ID_REQUIRED', 'IDEMPOTENCY_KEY_REQUIRED', 'INVALID_IDEMPOTENCY_KEY'])),
             },
-            403: { description: 'SME_NOT_VERIFIED (REQUIRE_SME_VERIFICATION=true and the SME is not verified)', ...json(ref('ErrorResponse')) },
-            404: { description: 'SME_NOT_FOUND (unknown smeId)', ...json(ref('ErrorResponse')) },
+            403: { description: 'SME_KEY_MISMATCH, SME_KEY_BINDING_REQUIRED or SME_NOT_VERIFIED', ...json(ref('ErrorResponse')) },
+            403: { description: 'SME_NOT_VERIFIED (REQUIRE_SME_VERIFICATION=true and the SME is not verified)', ...problemJson(authProblem(['SME_NOT_VERIFIED'])) },
+            404: { description: 'SME_NOT_FOUND (unknown smeId)', ...problemJson(authProblem(['SME_NOT_FOUND'])) },
             409: {
-              description: 'Duplicate invoice or possible duplicate receivable, or IDEMPOTENCY_IN_PROGRESS (retry after Retry-After)',
+              description: 'Duplicate invoice (DUPLICATE_INVOICE) or possible duplicate receivable (POSSIBLE_DUPLICATE) with existingId, or IDEMPOTENCY_IN_PROGRESS (retry after Retry-After)',
               headers: { 'Retry-After': { description: 'Seconds to wait before retrying', schema: { type: 'string' } } },
-              ...json(DuplicateError),
+              ...problemJson(DuplicateProblem),
             },
             415: { description: 'Content-Type must be application/json (UNSUPPORTED_MEDIA_TYPE)', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
             422: IdempotencyErrors[422],
@@ -932,6 +1043,7 @@ function createSpec(baseUrl) {
             { name: 'id', in: 'path', required: true, schema: { type: 'string' } },
             { name: 'amount', in: 'query', required: true, description: 'Positive decimal contribution, with at most 7 fractional digits', schema: { type: 'string', pattern: '^(?:0|[1-9]\\d*)(?:\\.\\d{1,7})?$' } },
             { name: 'asOf', in: 'query', required: false, description: 'Valuation date in UTC; defaults to today UTC', schema: { type: 'string', format: 'date' } },
+            { name: 'investor', in: 'query', required: false, description: 'Optional Stellar investor G-address to check allowlist eligibility against a linked escrow', schema: { type: 'string' } },
           ],
           responses: {
             200: { description: 'Investment quote; monetary values are decimal strings', ...json({
@@ -946,6 +1058,17 @@ function createSpec(baseUrl) {
                 protocolFeeBps: { type: 'integer', minimum: 0 }, daysToMaturity: { type: 'integer', minimum: 1 },
                 simpleAnnualisedBps: { type: 'integer', minimum: 0 }, effectiveAnnualisedBps: { type: 'integer', minimum: 0 },
                 maturity: { type: 'string', format: 'date' }, asOf: { type: 'string', format: 'date' },
+                eligibility: {
+                  type: 'object',
+                  description: 'Present when the investor query parameter is supplied',
+                  properties: {
+                    checked: { type: 'boolean' },
+                    active: { type: 'boolean' },
+                    allowlisted: { type: 'boolean', nullable: true },
+                    eligible: { type: 'boolean', nullable: true },
+                    reason: { type: 'string', enum: ['ALLOWLIST_UNAVAILABLE'] },
+                  },
+                },
               },
             }) },
             400: { description: 'Invalid amount or asOf', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
@@ -972,6 +1095,10 @@ function createSpec(baseUrl) {
                 'unknown body key or invalid id (VALIDATION_FAILED), or IDEMPOTENCY_KEY_REQUIRED / INVALID_IDEMPOTENCY_KEY',
               ...json(FundingError),
             },
+            403: {
+              description: 'Investor is not allowlisted on the linked escrow contract (INVESTOR_NOT_ALLOWLISTED)',
+              ...problemJson({ $ref: '#/components/schemas/Problem' }),
+            },
             404: { description: 'Not found', ...json(ErrorBody) },
             409: {
               description: 'Invoice not open, or IDEMPOTENCY_IN_PROGRESS (retry after Retry-After)',
@@ -982,6 +1109,10 @@ function createSpec(baseUrl) {
             422: {
               description: 'Contribution exceeds remaining capacity, self-funding not allowed, or IDEMPOTENCY_KEY_REUSED',
               ...json(FundingError),
+            },
+            503: {
+              description: 'Linked escrow allowlist could not be read from Soroban RPC (ALLOWLIST_UNAVAILABLE)',
+              ...problemJson({ $ref: '#/components/schemas/Problem' }),
             },
           },
         },
@@ -1005,11 +1136,21 @@ function createSpec(baseUrl) {
           },
           responses: {
             200: { description: 'Invoice linked or already linked to the same contract', ...json({ type: 'object', properties: { data: Invoice } }) },
-            400: { description: 'INVALID_CONTRACT_ID', ...json(LinkError) },
+            400: { description: 'INVALID_CONTRACT_ID', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
             401: { description: 'UNAUTHORIZED', ...problemJson(authProblem(['UNAUTHORIZED'])) },
-            404: { description: 'INVOICE_NOT_FOUND', ...json(LinkError) },
-            409: { description: 'ALREADY_LINKED or CONTRACT_IN_USE', ...json(LinkError) },
-            422: { description: 'ESCROW_TERMS_MISMATCH or ESCROW_NOT_FOUND', ...json(LinkError) },
+            404: { description: 'INVOICE_NOT_FOUND', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
+            409: { description: 'ALREADY_LINKED or CONTRACT_IN_USE', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
+            412: { description: 'PRECONDITION_FAILED', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
+            422: {
+              description: 'ESCROW_TERMS_MISMATCH or ESCROW_NOT_FOUND',
+              ...problemJson({
+                allOf: [
+                  { $ref: '#/components/schemas/Problem' },
+                  { type: 'object', properties: { mismatches: LinkError.properties.mismatches } },
+                ],
+              }),
+            },
+            428: { description: 'PRECONDITION_REQUIRED', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
             503: { description: 'ADMIN_TOKEN_NOT_CONFIGURED', ...problemJson(authProblem(['ADMIN_TOKEN_NOT_CONFIGURED'])) },
           },
         },
@@ -1021,8 +1162,8 @@ function createSpec(baseUrl) {
               description: 'Decoded get_escrow response',
               ...json({ type: 'object', properties: { contractId: { type: 'string' }, escrow: Escrow } }),
             },
-            404: { description: 'INVOICE_NOT_FOUND or NOT_LINKED', ...json(LinkError) },
-            422: { description: 'ESCROW_NOT_FOUND', ...json(LinkError) },
+            404: { description: 'INVOICE_NOT_FOUND or NOT_LINKED', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
+            422: { description: 'ESCROW_NOT_FOUND', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
           },
         },
       },
@@ -1030,7 +1171,7 @@ function createSpec(baseUrl) {
         post: {
           tags: ['Invoices'],
           summary: 'Mark a fully funded invoice as settled',
-          description: 'Every attempt, accepted or rejected, is recorded in the audit log as `invoice.settle`.',
+          description: 'Every attempt, accepted or rejected, is recorded in the audit log as `invoice.settle`. Settling also records one payout allocation per investor; see `/api/invoices/{id}/payouts`.',
           parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
           responses: {
             200: { description: 'Invoice settled', ...json({ type: 'object', properties: { data: Invoice } }) },
@@ -1043,13 +1184,55 @@ function createSpec(baseUrl) {
         post: {
           tags: ['Invoices'],
           summary: 'Cancel an open or funded invoice',
-          description: 'Every attempt, accepted or rejected, is recorded in the audit log as `invoice.cancel`.',
+          description:
+            'Every attempt, accepted or rejected, is recorded in the audit log as `invoice.cancel`. ' +
+            'Records one pending refund per investor, each audited as `invoice.refund.record` and emitted as `invoice.refund_recorded`.',
           parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
           responses: {
             200: { description: 'Invoice cancelled', ...json({ type: 'object', properties: { data: Invoice } }) },
             403: { description: 'NOT_INVOICE_OWNER', ...problemJson({ $ref: '#/components/schemas/NotInvoiceOwnerProblem' }) },
             404: { description: 'Not found', ...json(ErrorBody) },
             409: { description: 'Invoice not cancellable', ...json(ErrorBody) },
+          },
+        },
+      },
+      '/api/invoices/{id}/refunds': {
+        get: {
+          tags: ['Invoices'],
+          summary: 'List investor refunds of a cancelled invoice',
+          description: 'One refund per investor, recorded when the invoice was cancelled. Empty for invoices that are not cancelled or had no contributions.',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: {
+            200: {
+              description: 'Refunds in the order they were recorded',
+              ...json({
+                type: 'object',
+                required: ['data', 'decimals'],
+                properties: {
+                  data: { type: 'array', items: { $ref: '#/components/schemas/Refund' } },
+                  decimals: { type: 'integer', example: 7 },
+                },
+              }),
+            },
+            400: { description: 'Invalid invoice id', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
+            404: { description: 'Not found', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
+          },
+        },
+      },
+      '/api/invoices/{id}/refunds/{refundId}/complete': {
+        post: {
+          tags: ['Invoices'],
+          summary: 'Mark an investor refund as completed',
+          description: 'Every attempt, accepted or rejected, is recorded in the audit log as `invoice.refund.complete`.',
+          parameters: [
+            { name: 'id', in: 'path', required: true, schema: { type: 'string' } },
+            { name: 'refundId', in: 'path', required: true, schema: { type: 'string' } },
+          ],
+          responses: {
+            200: { description: 'Refund completed', ...json({ type: 'object', properties: { data: { $ref: '#/components/schemas/Refund' } } }) },
+            400: { description: 'Invalid invoice id', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
+            404: { description: 'INVOICE_NOT_FOUND or REFUND_NOT_FOUND', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
+            409: { description: 'REFUND_ALREADY_COMPLETED', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
           },
         },
       },
@@ -1095,10 +1278,68 @@ function createSpec(baseUrl) {
           },
         },
       },
+      '/api/invoices/{id}/payouts': {
+        get: {
+          tags: ['Invoices'],
+          summary: 'List per-investor payout allocations for a settled invoice',
+          description:
+            'Allocations are recorded once, when the invoice settles. Per row and in total, payout = principal + coupon - fee, ' +
+            'where fee is PROTOCOL_FEE_BPS of principal plus coupon. Rounding dust is assigned deterministically, so rows sum ' +
+            'exactly to the totals. `data` is empty until the invoice settles. A row becomes claimed when the indexer sees the ' +
+            'investor\u2019s `investor_payout_claimed` event.',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: {
+            200: {
+              description: 'One row per investor, ordered by address; monetary values are decimal strings',
+              ...json({
+                type: 'object',
+                required: ['invoiceId', 'status', 'currency', 'data', 'totals', 'decimals'],
+                properties: {
+                  invoiceId: { type: 'string' },
+                  status: { type: 'string', enum: ['open', 'funded', 'settled', 'cancelled'] },
+                  currency: { type: 'string' },
+                  data: {
+                    type: 'array',
+                    items: {
+                      type: 'object',
+                      required: ['investor', 'principal', 'coupon', 'fee', 'payout', 'createdAt', 'claimed', 'claimedAt', 'claimTxHash'],
+                      properties: {
+                        investor: { type: 'string' },
+                        principal: { type: 'string' },
+                        coupon: { type: 'string' },
+                        fee: { type: 'string' },
+                        payout: { type: 'string' },
+                        createdAt: { type: 'string', format: 'date-time' },
+                        claimed: { type: 'boolean' },
+                        claimedAt: { type: 'string', format: 'date-time', nullable: true },
+                        claimTxHash: { type: 'string', nullable: true },
+                      },
+                    },
+                  },
+                  totals: {
+                    type: 'object',
+                    required: ['principal', 'coupon', 'fee', 'payout', 'investors'],
+                    properties: {
+                      principal: { type: 'string' },
+                      coupon: { type: 'string' },
+                      fee: { type: 'string' },
+                      payout: { type: 'string' },
+                      investors: { type: 'integer' },
+                    },
+                  },
+                  decimals: { type: 'integer' },
+                },
+              }),
+            },
+            400: { description: 'Invalid id (VALIDATION_FAILED)', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
+            404: { description: 'Not found', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
+          },
+        },
+      },
       '/api/investors/{address}/portfolio': {
         get: {
           tags: ['Investors'],
-          summary: 'Investor portfolio summary and expected returns',
+          summary: 'Investor portfolio summary, expected and realised returns',
           parameters: [
             { name: 'address', in: 'path', required: true, schema: { type: 'string' } },
             { name: 'status', in: 'query', schema: { type: 'string', pattern: '^(open|funded|settled|cancelled)(,(open|funded|settled|cancelled))*$' }, description: 'Comma-separated invoice statuses' },
@@ -1126,12 +1367,19 @@ function createSpec(baseUrl) {
                         dueDate: { type: 'string', format: 'date' },
                         expectedCoupon: { oneOf: [{ type: 'number' }, { type: 'string' }] },
                         expectedPayout: { type: 'number' },
+                        realisedPayout: { type: 'string', description: 'Net payout from the recorded allocation; present only on settled invoices' },
+                        refundStatus: {
+                          type: 'string',
+                          enum: ['refundPending', 'refunded'],
+                          description: 'Present only on cancelled positions',
+                        },
                       },
                     },
                   },
                   nextCursor: { type: 'string', nullable: true, description: 'Invoice ID for the next page, or null when no more positions remain' },
                   totalsByCurrency: {
                     type: 'object',
+                    description: 'Outstanding totals; cancelled positions are excluded',
                     additionalProperties: {
                       type: 'object',
                       properties: {
@@ -1156,8 +1404,18 @@ function createSpec(baseUrl) {
             'Accepts a single `multipart/form-data` upload with field name `file`. ' +
             'Validates PDF magic bytes (`%PDF-` header and `%%EOF` trailer) and rejects unsafe ' +
             'PDFs containing `/JavaScript` or `/Launch` actions. Computes a SHA-256 digest. ' +
-            'Only allowed while the invoice is `open` and has no document yet.',
-          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' }, description: 'Invoice ID' }],
+            'Only allowed while the invoice is `open`. A second upload for an invoice that already ' +
+            'has a document returns 409 `DOCUMENT_EXISTS` unless `replace=true` is supplied.',
+          parameters: [
+            { name: 'id', in: 'path', required: true, schema: { type: 'string' }, description: 'Invoice ID' },
+            {
+              name: 'replace',
+              in: 'query',
+              required: false,
+              schema: { type: 'boolean', default: false },
+              description: 'Replace an existing document (admin or owning SME only).',
+            },
+          ],
           requestBody: {
             required: true,
             content: {
@@ -1174,19 +1432,21 @@ function createSpec(baseUrl) {
           },
           responses: {
             201: {
-              description: 'Document accepted; returns metadata including SHA-256 digest',
+              description: 'Document accepted; returns metadata including SHA-256 digest. When another invoice document was evicted, `warning` and `evictedInvoiceId` are included.',
               ...json({
                 type: 'object',
                 properties: {
                   data: DocumentMeta,
+                  warning: { type: 'string', enum: ['DOCUMENT_EVICTED'], description: 'Present when another invoice document was evicted to make room for this upload' },
+                  evictedInvoiceId: { type: 'string', description: 'ID of the invoice whose document metadata was cleared' },
                 },
               }),
             },
             400: { description: 'NO_FILE (missing file field) or UPLOAD_ERROR (extra file field)', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
             403: { description: 'NOT_INVOICE_OWNER', ...problemJson({ $ref: '#/components/schemas/NotInvoiceOwnerProblem' }) },
             404: { description: 'INVOICE_NOT_FOUND', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
-            409: { description: 'DOCUMENT_EXISTS (invoice not open)', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
-            410: { description: 'DOCUMENT_EVICTED (LRU eviction)', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
+            409: { description: 'CONFLICT (invoice not open) or DOCUMENT_EXISTS (document already uploaded; pass replace=true to overwrite)', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
+            409: { description: 'CONFLICT (invoice not open)', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
             413: { description: 'FILE_TOO_LARGE (exceeds the 5 MiB limit)', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
             415: { description: 'UNSUPPORTED_MEDIA_TYPE (not a valid PDF)', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
             422: { description: 'UNSAFE_PDF (contains /JavaScript or /Launch)', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
@@ -1329,8 +1589,9 @@ function createSpec(baseUrl) {
           tags: ['Escrow'],
           summary: 'Query an investor position from the deployed Soroban escrow',
           description:
-            'Seven read-only contract view simulations plus the latest ledger; responses are cached for 5 seconds per ' +
-            'address (maximum 1000 addresses).',
+            'Seven read-only contract view simulations plus the latest ledger. Concurrent cache misses for the same ' +
+            'address share a single in-flight read (single-flight); responses are cached for 5 seconds per address ' +
+            '(maximum 1000 addresses). X-Cache reports hit, miss or coalesced.',
           parameters: [{
             name: 'address',
             in: 'path',
@@ -1339,15 +1600,16 @@ function createSpec(baseUrl) {
             description: 'Stellar G-account or C-contract address (muxed addresses rejected)',
           }],
           responses: {
-            200: { description: 'Investor position snapshot', ...json({ $ref: '#/components/schemas/InvestorPosition' }) },
-            400: { description: 'INVALID_ADDRESS', ...json({ type: 'object', properties: { code: { type: 'string', enum: ['INVALID_ADDRESS'] } } }) },
+            200: {
+              description: 'Investor position snapshot',
+              ...json({ $ref: '#/components/schemas/InvestorPosition' }),
+              headers: { 'X-Cache': { description: 'hit, miss or coalesced', schema: { type: 'string', enum: ['hit', 'miss', 'coalesced'] } } },
+            },
+            400: { description: 'INVALID_INVESTOR_ADDRESS', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
             502: {
               description: 'ESCROW_READ_FAILED (no partial data)',
-              ...json({
-                type: 'object',
-                required: ['code', 'method'],
-                properties: { code: { type: 'string', enum: ['ESCROW_READ_FAILED'] }, method: { type: 'string' } },
-              }),
+              ...problemJson({ $ref: '#/components/schemas/Problem' }),
+              headers: { 'X-Cache': { description: 'miss or coalesced', schema: { type: 'string', enum: ['miss', 'coalesced'] } } },
             },
           },
         },
@@ -1357,10 +1619,12 @@ function createSpec(baseUrl) {
         get: {
           tags: ['Escrow'],
           summary: 'List decoded escrow contract events',
-          description: 'Returns decoded Soroban escrow contract events stored by the indexer. Supports filtering by type, investor address, and fromLedger. Uses cursor-based pagination via limit and after parameters.',
+          description: 'Returns decoded Soroban escrow contract events stored by the indexer. Supports filtering by type, investor address, contractId, invoiceId, and fromLedger. Uses cursor-based pagination via limit and after parameters.',
           parameters: [
             { name: 'type', in: 'query', schema: { type: 'string', enum: EVENT_TYPES, description: 'Filter events by decoded event type.' } },
             { name: 'investor', in: 'query', schema: { type: 'string', description: 'Filter events by investor Stellar address (G...).' } },
+            { name: 'contractId', in: 'query', schema: { type: 'string', description: 'Filter events by originating escrow contract id (must be a valid Stellar C-address).' } },
+            { name: 'invoiceId', in: 'query', schema: { type: 'string', pattern: '^[A-Za-z0-9_]{1,32}$', description: 'Filter events by invoice id (1–32 alphanumeric/underscore characters).' } },
             { name: 'fromLedger', in: 'query', schema: { type: 'integer', minimum: 0, description: 'Include only events at or after this ledger sequence.' } },
             { name: 'toLedger', in: 'query', schema: { type: 'integer', minimum: 0, description: 'Include only events at or before this ledger sequence.' } },
             { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 200, default: 50, description: 'Maximum number of events to return (1-200).' } },
@@ -1387,7 +1651,7 @@ function createSpec(baseUrl) {
               }),
             },
             400: {
-              description: 'Invalid or evicted cursor',
+              description: 'Invalid query parameter (VALIDATION_FAILED, INVALID_LIMIT, INVALID_CURSOR, or INVALID_INVESTOR_ADDRESS)',
               ...problemJson({
                 type: 'object',
                 required: ['type', 'title', 'status', 'code', 'instance'],
@@ -1395,12 +1659,75 @@ function createSpec(baseUrl) {
                   type: { type: 'string', format: 'uri' },
                   title: { type: 'string' },
                   status: { type: 'integer' },
-                  code: { type: 'string', enum: ['INVALID_CURSOR'] },
+                  code: { type: 'string', enum: ['VALIDATION_FAILED', 'INVALID_LIMIT', 'INVALID_CURSOR', 'INVALID_INVESTOR_ADDRESS'] },
                   detail: { type: 'string' },
                   instance: { type: 'string', format: 'uri' },
                 },
               }),
             },
+          },
+        },
+      },
+
+      '/api/escrow/events/quarantine': {
+        get: {
+          tags: ['Escrow'],
+          summary: 'List quarantined undecodable escrow events (admin)',
+          description: 'Returns raw escrow events that failed to decode during indexing. Bounded list with cursor-based pagination. Requires admin bearer token.',
+          security: adminSecurity,
+          parameters: [
+            { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 200, default: 50, description: 'Maximum number of quarantined events to return (1-200).' } },
+            { name: 'after', in: 'query', schema: { type: 'string', description: 'Return quarantined events after this event id (cursor-based pagination).' } },
+          ],
+          responses: {
+            200: {
+              description: 'Paginated list of quarantined escrow events',
+              ...json({
+                type: 'object',
+                required: ['data', 'nextCursor', 'total'],
+                properties: {
+                  data: {
+                    type: 'array',
+                    items: { $ref: '#/components/schemas/QuarantinedEscrowEvent' },
+                  },
+                  nextCursor: { type: 'string', nullable: true },
+                  total: { type: 'integer' },
+                },
+              }),
+            },
+            400: { description: 'Invalid query parameter or cursor', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
+            401: { description: 'Admin token required', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
+            503: { description: 'Admin API not configured', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
+          },
+        },
+      },
+
+      '/api/escrow/events/quarantine/{id}/retry': {
+        post: {
+          tags: ['Escrow'],
+          summary: 'Retry decoding a quarantined escrow event (admin)',
+          description: 'Attempts to re-decode a quarantined raw escrow event. On success, appends the decoded event to the event store, syncs invoice state, and removes the entry from quarantine. Requires admin bearer token.',
+          security: adminSecurity,
+          parameters: [
+            { name: 'id', in: 'path', required: true, schema: { type: 'string' }, description: 'Quarantined event id.' },
+          ],
+          responses: {
+            200: {
+              description: 'Event decoded and ingested',
+              ...json({
+                type: 'object',
+                required: ['retried', 'appended', 'event'],
+                properties: {
+                  retried: { type: 'boolean' },
+                  appended: { type: 'boolean' },
+                  event: { $ref: '#/components/schemas/DecodedEscrowEvent' },
+                },
+              }),
+            },
+            401: { description: 'Admin token required', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
+            404: { description: 'Quarantined event not found', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
+            422: { description: 'Event still failed to decode', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
+            503: { description: 'Admin API not configured', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
           },
         },
       },
@@ -1573,7 +1900,8 @@ function createSpec(baseUrl) {
           summary: 'Reconcile all on-chain invoices against escrow state',
           description:
             'For every invoice with onChain: true, reads get_escrow from the Soroban RPC and reports ' +
-            'field-level mismatches. RPC reads are deduplicated per contract and bounded to 4 concurrent calls. ' +
+            'field-level mismatches, including per-investor get_contribution checks. RPC reads are deduplicated per ' +
+            'contract/investor pair and bounded to 4 concurrent calls. ' +
             'Always returns 200; individual RPC failures are reported per-invoice with status "error".',
           responses: {
             200: {
@@ -1587,7 +1915,17 @@ function createSpec(baseUrl) {
         get: {
           tags: ['Reconciliation'],
           summary: 'Reconcile one invoice against escrow state',
-          parameters: [{ name: 'invoiceId', in: 'path', required: true, schema: { type: 'string' } }],
+          description: 'Set `investors=true` to compare each off-chain investor contribution total with get_contribution on the invoice contract.',
+          parameters: [
+            { name: 'invoiceId', in: 'path', required: true, schema: { type: 'string' } },
+            {
+              name: 'investors',
+              in: 'query',
+              required: false,
+              schema: { type: 'boolean', default: false },
+              description: 'Include per-investor contribution checks against the linked contract.',
+            },
+          ],
           responses: {
             200: {
               description: 'Reconciliation result for the invoice',
@@ -1656,9 +1994,64 @@ function createSpec(baseUrl) {
             },
             401: { description: 'Missing or invalid CRON_SECRET bearer token', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
             404: { description: 'Endpoint not available (CRON_SECRET not configured)', ...json(ErrorBody) },
+            409: {
+              description: 'A reconciliation run is already in progress (RECONCILIATION_BUSY). Retry after Retry-After.',
+              headers: { 'Retry-After': { description: 'Seconds to wait before retrying', schema: { type: 'string' } } },
+              ...problemJson({ $ref: '#/components/schemas/Problem' }),
+            },
             500: { description: 'Reconciliation run failed', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
           },
         },
+      },
+      '/api/internal/indexer/run': {
+        post: {
+          tags: ['Internal'],
+          summary: 'Trigger one escrow event indexer pass',
+          description:
+            'Pages through Soroban RPC events, persists the indexer cursor, and returns a run summary. ' +
+            'Protected by Bearer CRON_SECRET; returns 404 when CRON_SECRET is unset.',
+          security: [{ cronBearer: [] }],
+          requestBody: {
+            required: false,
+            ...json({
+              type: 'object',
+              properties: {
+                maxPages: { type: 'integer', minimum: 1, maximum: 20, default: 5 },
+              },
+            }),
+          },
+          responses: {
+            200: {
+              description: 'Indexer run completed',
+              ...json({
+                type: 'object',
+                properties: {
+                  ingested: { type: 'integer' },
+                  skipped: { type: 'integer' },
+                  applied: { type: 'integer' },
+                  ignored: { type: 'integer' },
+                  decodeFailures: { type: 'integer' },
+                  cursor: { type: 'string', nullable: true },
+                  cursors: {
+                    type: 'object',
+                    additionalProperties: { type: 'string', nullable: true },
+                  },
+                  contracts: { type: 'array', items: { type: 'string' } },
+                  latestLedger: { type: 'integer' },
+                },
+              }),
+            },
+            400: { description: 'Invalid maxPages (must be an integer from 1 to 20)', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
+            401: { description: 'Missing or invalid CRON_SECRET bearer token', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
+            404: { description: 'Endpoint not available (CRON_SECRET not configured)', ...json(ErrorBody) },
+            409: { description: 'An indexer run is already in progress', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
+            500: { description: 'Indexer run failed', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
+          },
+        },
+      },
+      '/api/internal/maturity/run': {
+        post: maturitySweepOperation('Flag overdue funded invoices and emit invoice.overdue'),
+        get: maturitySweepOperation('Run the maturity sweep from a GET-only scheduler such as Vercel Cron'),
       },
       '/api/smes': {
         get: {
@@ -1764,7 +2157,9 @@ function createSpec(baseUrl) {
           summary: 'Register a webhook subscription',
           description:
             'Requires `Authorization: Bearer <ADMIN_API_TOKEN>`. Returns 503 if ADMIN_API_TOKEN is not configured. ' +
-            'Deliveries are signed with the returned secret (`LiquiFact-Signature` header).',
+            'Deliveries are signed with the returned secret (`LiquiFact-Signature: t=<unix>,v1=<hex>`). ' +
+            'During a rotation grace window the header carries two `v1` values (new and previous); see ' +
+            '`POST /api/webhooks/{id}/rotate-secret`.',
           security: adminSecurity,
           requestBody: {
             required: true,
@@ -1782,7 +2177,8 @@ function createSpec(baseUrl) {
                   type: 'array',
                   items: {
         type: 'string',
-        enum: ['invoice.created', 'invoice.funding_received', 'invoice.funded', 'invoice.settled', 'invoice.cancelled', 'invoice.reconciliation_drift'],
+        enum: ['invoice.created', 'invoice.funding_received', 'invoice.funded', 'invoice.settled', 'invoice.cancelled', 'invoice.refund_recorded', 'invoice.reconciliation_drift'],
+        enum: ['invoice.created', 'invoice.funding_received', 'invoice.funded', 'invoice.settled', 'invoice.cancelled', 'invoice.reconciliation_drift', 'invoice.overdue'],
       },
                   example: ['invoice.created', 'invoice.funded'],
                 },
@@ -1811,7 +2207,84 @@ function createSpec(baseUrl) {
           },
         },
       },
+      '/api/webhooks/{id}/ping': {
+        post: {
+          tags: ['Webhooks'],
+          summary: 'Send a signed test delivery to a webhook',
+          description: 'Queues a webhook.ping event signed with the webhook secret. Works for disabled webhooks and does not affect circuit-breaker state.',
+          security: adminSecurity,
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: {
+            202: {
+              description: 'Ping accepted and queued for asynchronous delivery',
+              ...json({ type: 'object', properties: { data: { type: 'object', properties: {
+                deliveryId: { type: 'string' }, eventId: { type: 'string' }, status: { type: 'string', enum: ['pending'] },
+              } } } }),
+            },
+            404: { description: 'Webhook not found', ...json(ErrorBody) },
+            ...adminErrors,
+          },
+        },
+      },
       '/api/webhooks/{id}': {
+        get: {
+          tags: ['Webhooks'],
+          summary: 'Get a webhook subscription',
+          security: adminSecurity,
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: {
+            200: {
+              description: 'Webhook subscription (secret not included)',
+              ...json({ type: 'object', properties: { data: WebhookSubscription } }),
+            },
+            404: { description: 'Webhook not found', ...json(ErrorBody) },
+            ...adminErrors,
+          },
+        },
+        patch: {
+          tags: ['Webhooks'],
+          summary: 'Update a webhook subscription URL and/or events',
+          description:
+            'Requires `Authorization: Bearer <ADMIN_API_TOKEN>`. Changes the subscription in place: the id, ' +
+            'signing secret and delivery history are preserved. A new URL is re-validated against the SSRF ' +
+            'rules and its pinned IP/host are refreshed; private/reserved addresses are rejected with 400.',
+          security: adminSecurity,
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          requestBody: {
+            required: true,
+            ...json({
+              type: 'object',
+              minProperties: 1,
+              properties: {
+                url: {
+                  type: 'string',
+                  format: 'uri',
+                  description: 'New HTTPS endpoint (http only for localhost outside production). Re-validated for SSRF.',
+                  example: 'https://example.com/new-hook',
+                },
+                events: {
+                  type: 'array',
+                  minItems: 1,
+                  uniqueItems: true,
+                  items: {
+                    type: 'string',
+                    enum: ['invoice.created', 'invoice.funding_received', 'invoice.funded', 'invoice.settled', 'invoice.cancelled', 'invoice.reconciliation_drift'],
+                  },
+                  example: ['invoice.created', 'invoice.funded'],
+                },
+              },
+            }),
+          },
+          responses: {
+            200: {
+              description: 'Subscription updated; id, secret and deliveries unchanged',
+              ...json({ type: 'object', properties: { data: WebhookSubscription } }),
+            },
+            400: { description: 'Validation failed (bad URL, SSRF, invalid events, empty body)', ...json(ErrorBody) },
+            404: { description: 'Webhook not found', ...json(ErrorBody) },
+            ...adminErrors,
+          },
+        },
         delete: {
           tags: ['Webhooks'],
           summary: 'Delete a webhook subscription',
@@ -1819,6 +2292,90 @@ function createSpec(baseUrl) {
           parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
           responses: {
             204: { description: 'Deleted' },
+            404: { description: 'Webhook not found', ...json(ErrorBody) },
+            ...adminErrors,
+          },
+        },
+      },
+      '/api/webhooks/{id}/rotate-secret': {
+        post: {
+          tags: ['Webhooks'],
+          summary: 'Rotate a webhook signing secret',
+          description: 'Returns the new secret exactly once; the previous secret stops signing immediately.',
+          security: adminSecurity,
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: {
+            200: {
+              description: 'Secret rotated; store the new secret securely',
+              ...json({
+                type: 'object',
+                properties: {
+                  data: {
+                    type: 'object',
+                    required: ['id', 'secret', 'rotatedAt'],
+                    properties: {
+                      id: { type: 'string' },
+                      secret: { type: 'string', description: 'Returned once; store securely' },
+                      rotatedAt: { type: 'string', format: 'date-time' },
+                    },
+                  },
+                },
+              }),
+            },
+            404: { description: 'Webhook not found', ...json(ErrorBody) },
+            ...adminErrors,
+          },
+        },
+      },
+      '/api/webhooks/{id}/rotate-secret': {
+        post: {
+          tags: ['Webhooks'],
+          summary: 'Rotate a webhook signing secret with an optional grace window',
+          description:
+            'Requires `Authorization: Bearer <ADMIN_API_TOKEN>`. Returns the new secret exactly once. ' +
+            'For `graceSeconds` (0-86400, default 3600) after rotation, deliveries carry ' +
+            '`LiquiFact-Signature: t=<unix>,v1=<new>,v1=<old>` so receivers can update without downtime. ' +
+            'After the window only the new `v1` value is emitted; receivers should accept any matching `v1`. ' +
+            'Neither the current nor the previous secret is ever returned by GET.',
+          security: adminSecurity,
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          requestBody: {
+            required: false,
+            ...json({
+              type: 'object',
+              properties: {
+                graceSeconds: {
+                  type: 'integer',
+                  minimum: 0,
+                  maximum: 86400,
+                  default: 3600,
+                  description: 'Seconds the previous secret remains valid for signing. 0 disables the grace window.',
+                  example: 3600,
+                },
+              },
+            }),
+          },
+          responses: {
+            200: {
+              description: 'Secret rotated. The `secret` field is shown exactly once; previous secret is never exposed.',
+              ...json({
+                type: 'object',
+                properties: {
+                  data: {
+                    type: 'object',
+                    required: ['id', 'secret', 'rotatedAt', 'graceSeconds', 'previousSecretExpiresAt'],
+                    properties: {
+                      id: { type: 'string', example: 'wh_a1b2c3d4e5f6a7b8' },
+                      secret: { type: 'string', description: 'New base64url-encoded 32-byte secret. Shown once.', example: 'abc123...' },
+                      rotatedAt: { type: 'string', format: 'date-time' },
+                      graceSeconds: { type: 'integer', minimum: 0, maximum: 86400, example: 3600 },
+                      previousSecretExpiresAt: { type: 'string', format: 'date-time' },
+                    },
+                  },
+                },
+              }),
+            },
+            400: { description: 'Invalid graceSeconds (must be 0-86400)', ...json(ErrorBody) },
             404: { description: 'Webhook not found', ...json(ErrorBody) },
             ...adminErrors,
           },

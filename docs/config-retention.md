@@ -1,5 +1,7 @@
 # Config Data-Retention
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 This document describes what the LiquiFact backend's configuration layer stores,
 how long each piece of data is retained, when it is purged, and any PII
 considerations that apply.

@@ -1,5 +1,7 @@
 # Funding error contract
 
+> **Status: planned** — this page describes the planned `/api/invest/fund-invoice` endpoint; the current funding route is `POST /api/invoices/:id/fund`.
+
 `POST /api/invest/fund-invoice` is a capital-moving endpoint. It has a
 dedicated error taxonomy so clients can make safe retry and remediation
 decisions without parsing implementation-specific messages.

@@ -66,6 +66,13 @@ When an incoming event contains an invalid `contractId` or `txHash` identifier:
 - Instead of terminating the cycle, the error is caught at the batch loop level in `runEscrowIndexerCycle`. The cycle increments the skipped counter (`skipped`) and emits a warning log including the error message and event identifier.
 - The `escrow_indexer_events_skipped_total` Prometheus counter is incremented, and the remaining valid events in the batch are processed normally.
 
+## Event Amount Units (Stroops)
+
+On-chain Soroban `i128` amount fields are denominated in **stroops** (minor units, where 1 whole unit = $10^7$ stroops; for example, 100 XLM is `'1000000000'`).
+
+- `src/indexer/decode.js` (`coerceVal` / `scValToAmountString`) preserves `i128` values as raw integer strings in stroops without scaling or converting through IEEE 754 `Number`.
+- `src/services/chain-sync.js` parses `funded` event amounts with `BigInt` and passes minor units directly to `store.fund()`, preserving exact precision above `Number.MAX_SAFE_INTEGER` ($2^{53} - 1$). Non-integer or non-positive amounts are rejected as `malformedData`.
+
 ## Why This Over Captive Core
 - Lower operational overhead for current Express service footprint.
 - Faster delivery for production-ready MVP.
