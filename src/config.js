@@ -450,12 +450,40 @@ function loadConfig(env = process.env) {
     );
   }
 
-  // Transaction wait (ms) for `?wait=true`, capped to stay within Vercel's function limits.
-  const txWaitMs = Math.min(Number(env.TX_WAIT_MS) || 20000, 25000);
+  const rateLimitValue = (name, fallback, max) => {
+    const raw = env[name];
+    if (raw === undefined || raw === '') { return fallback; }
+    const value = Number(raw);
+    if (!Number.isInteger(value) || value < 1 || value > max) {
+      errors.push(`${name} must be an integer between 1 and ${max} (got "${raw}")`);
+      return fallback;
+    }
+    return value;
+  };
 
-  // Protocol fee in basis points (non-negative integer, default 0).
-  const rawFee = Number(env.PROTOCOL_FEE_BPS);
-  const protocolFeeBps = Number.isInteger(rawFee) && rawFee >= 0 ? rawFee : 0;
+  // Strict integer parser for operator-facing numeric settings: a set-but-
+  // invalid value fails startup instead of silently falling back to a
+  // default (e.g. PROTOCOL_FEE_BPS=25bps quoting a 0 fee).
+  const strictInt = (name, fallback, min, max = Number.POSITIVE_INFINITY) => {
+    const raw = env[name];
+    if (raw === undefined || raw === '') {
+      return fallback;
+    }
+    const value = Number(raw);
+    const rangeText = Number.isFinite(max) ? `between ${min} and ${max}` : `of at least ${min}`;
+    if (!Number.isInteger(value) || value < min || value > max) {
+      errors.push(`${name} must be an integer ${rangeText} (got "${raw}")`);
+      return fallback;
+    }
+    return value;
+  };
+
+  // Transaction wait (ms) for `?wait=true`, bounded by Vercel's function
+  // limits (1-25000). Values above the cap are rejected rather than clamped.
+  const txWaitMs = strictInt('TX_WAIT_MS', 20000, 1, 25000);
+
+  // Protocol fee in basis points (0-10000, default 0).
+  const protocolFeeBps = strictInt('PROTOCOL_FEE_BPS', 0, 0, 10000);
 
   // Graceful shutdown timeout (ms, positive integer, default 10000).
   let shutdownTimeoutMs = 10000;
@@ -493,16 +521,6 @@ function loadConfig(env = process.env) {
     }
   }
 
-  const rateLimitValue = (name, fallback, max) => {
-    const raw = env[name];
-    if (raw === undefined || raw === '') { return fallback; }
-    const value = Number(raw);
-    if (!Number.isInteger(value) || value < 1 || value > max) {
-      errors.push(`${name} must be an integer between 1 and ${max} (got "${raw}")`);
-      return fallback;
-    }
-    return value;
-  };
 
   // Strict integer parser: invalid or out-of-range values fail startup instead
   // of being silently coerced to a default.
@@ -544,8 +562,14 @@ function loadConfig(env = process.env) {
     adminAuthMax: rateLimitValue('ADMIN_AUTH_RATE_LIMIT_MAX', 10, 1000000),
   };
 
-  const webhookFailureThreshold = envInt(env.WEBHOOK_FAILURE_THRESHOLD, 10, 1);
-  const webhookCooldownMs = envInt(env.WEBHOOK_COOLDOWN_MS, 300000, 0);
+  const webhookFailureThreshold = strictInt('WEBHOOK_FAILURE_THRESHOLD', 10, 1);
+  const webhookCooldownMs = strictInt('WEBHOOK_COOLDOWN_MS', 300000, 0);
+
+  // Readiness probe: per-check timeout, maximum accepted ledger age and how
+  // long a probe result may be reused before the RPC is called again.
+  const readyCheckTimeoutMs = strictInt('READY_CHECK_TIMEOUT_MS', 2000, 1);
+  const readyMaxLedgerAgeSeconds = strictInt('READY_MAX_LEDGER_AGE_SECONDS', 60, 1);
+  const readyCacheSeconds = strictInt('READY_CACHE_SECONDS', 10, 0);
 
   const positiveIntValue = (name, fallback) => {
     const raw = env[name];
@@ -678,9 +702,9 @@ function loadConfig(env = process.env) {
     trustProxy,
     // Readiness probe: per-check timeout, maximum accepted ledger age and how
     // long a probe result may be reused before the RPC is called again.
-    readyCheckTimeoutMs: envInt(env.READY_CHECK_TIMEOUT_MS, 2000, 1),
-    readyMaxLedgerAgeSeconds: envInt(env.READY_MAX_LEDGER_AGE_SECONDS, 60, 1),
-    readyCacheSeconds: envInt(env.READY_CACHE_SECONDS, 10, 0),
+    readyCheckTimeoutMs,
+    readyMaxLedgerAgeSeconds,
+    readyCacheSeconds,
     nodeEnv: env.NODE_ENV || 'development',
     ROLES,
     apiKeys,

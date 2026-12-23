@@ -9,6 +9,32 @@ The `src/config/` directory contains the internal configuration layer for the Li
 
 This document covers each module's public interface: the environment variables it reads, the values it exports, the error conditions it raises, and a concrete usage example.
 
+> **Note:** the sections below describe the planned `src/config/` module layout. The validated runtime contract today lives in [`src/config.js`](../src/config.js): `loadConfig()` parses `process.env` once at boot and throws `ConfigError` listing every invalid variable. The numeric ranges it enforces are summarised here.
+
+## Validated numeric environment ranges (`src/config.js` `loadConfig()`)
+
+Every set-but-invalid value below fails startup with a `ConfigError` naming the variable; unset values use the documented default.
+
+| Variable | Range | Default | Consumer |
+|---|---|---|---|
+| `PORT` | integer `1–65535` | `3001` | HTTP listen port |
+| `PROTOCOL_FEE_BPS` | integer `0–10000` | `0` | Protocol fee quoted on `/api/invoices/:id/quote` |
+| `TX_WAIT_MS` | integer `1–25000` | `20000` | `?wait=true` transaction wait (Vercel function cap; larger values are rejected, not clamped) |
+| `WEBHOOK_FAILURE_THRESHOLD` | integer `≥ 1` | `10` | Consecutive failures before a webhook is disabled |
+| `WEBHOOK_COOLDOWN_MS` | integer `≥ 0` | `300000` | Half-open probe delay for disabled webhooks |
+| `WEBHOOKS_MAX` | integer `≥ 1` | `100` | Maximum webhook subscriptions |
+| `RATE_LIMIT_WINDOW_MS` | integer `1–86400000` | `60000` | Rate limiter window |
+| `RATE_LIMIT_MAX` | integer `1–1000000` | `60` | Requests per window |
+| `RATE_LIMIT_MAX_CLIENTS` | integer `1–1000000` | `10000` | Tracked clients per window |
+| `ADMIN_AUTH_RATE_LIMIT_WINDOW_MS` | integer `1–86400000` | `60000` | Admin auth limiter window |
+| `ADMIN_AUTH_RATE_LIMIT_MAX` | integer `1–1000000` | `10` | Admin auth attempts per window |
+| `READY_CHECK_TIMEOUT_MS` | integer `≥ 1` | `2000` | Per readiness-check timeout |
+| `READY_MAX_LEDGER_AGE_SECONDS` | integer `≥ 1` | `60` | Maximum accepted ledger age |
+| `READY_CACHE_SECONDS` | integer `≥ 0` | `10` | Readiness probe reuse window (`0` disables caching) |
+| `SHUTDOWN_TIMEOUT_MS` | integer `≥ 1` | `10000` | Graceful shutdown timeout |
+
+`AUDIT_MAX_ENTRIES` parsing is unchanged in this pass and is handled separately.
+
 ---
 
 ## Table of Contents
