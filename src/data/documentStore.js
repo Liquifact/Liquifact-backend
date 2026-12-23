@@ -45,12 +45,16 @@ function createDocumentStore({ maxDocs = DEFAULT_MAX_DOCS } = {}) {
     }
   }
 
-  /** Evict the least-recently-used entry when over capacity. */
+  /** Evict the least-recently-used entry when over capacity.
+   * @returns {string|null} evicted invoice id, or null when nothing was evicted.
+   */
   function _evictIfNeeded() {
-    if (store.size >= maxDocs) {
-      const lruKey = store.keys().next().value;
-      store.delete(lruKey);
+    if (store.size < maxDocs || store.size === 0) {
+      return null;
     }
+    const lruKey = store.keys().next().value;
+    store.delete(lruKey);
+    return lruKey;
   }
 
   /** Store a document. If the store is full, the LRU entry is evicted first.
@@ -58,17 +62,17 @@ function createDocumentStore({ maxDocs = DEFAULT_MAX_DOCS } = {}) {
    * @param {string} invoiceId
    * @param {{ sha256Hex: string, sizeBytes: number, uploadedAt: string, originalName: string }} meta
    * @param {Buffer} buffer - Raw PDF bytes.
-   * @returns {boolean} true if an LRU entry was evicted to make room.
+   * @returns {string|null} id of the evicted invoice, or null when nothing was evicted.
    */
   function save(invoiceId, meta, buffer) {
-    const wasNew = !store.has(invoiceId);
+    let evictedId = null;
     if (store.has(invoiceId)) {
       store.delete(invoiceId);
     } else {
-      _evictIfNeeded();
+      evictedId = _evictIfNeeded();
     }
     store.set(invoiceId, { meta, buffer });
-    return wasNew && store.size >= maxDocs;
+    return evictedId;
   }
 
   /** Retrieve document metadata without the bytes. */

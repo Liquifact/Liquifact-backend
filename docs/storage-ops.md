@@ -1,5 +1,7 @@
 # Object Storage Operations
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 This document describes how the LiquiFact API talks to **AWS S3** (or an
 S3-compatible service such as MinIO) for invoice PDF/JPEG uploads and how to
 diagnose misconfiguration before it breaks production traffic.
