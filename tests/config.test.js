@@ -18,6 +18,7 @@ describe('loadConfig', () => {
     expect(config.frontendUrl).toBe('https://liquifact-frontend.vercel.app');
     expect(config.corsOrigins).toEqual(['*']);
     expect(config.indexerStateFile).toBeNull();
+    expect(config.seedDemoData).toBe(true);
     expect(config.trustProxy).toBe(false);
     expect(config.adminApiToken).toBeNull();
     expect(config.cronSecret).toBeNull();
@@ -98,6 +99,28 @@ describe('loadConfig', () => {
   test('reads INDEXER_STATE_FILE as the persistent indexer state path', () => {
     const config = loadConfig({ INDEXER_STATE_FILE: ' /var/lib/liquifact/indexer.ndjson ' });
     expect(config.indexerStateFile).toBe('/var/lib/liquifact/indexer.ndjson');
+  });
+
+  describe('SEED_DEMO_DATA', () => {
+    const prodEnv = {
+      NODE_ENV: 'production',
+      ALLOW_ANY_ORIGIN: 'true',
+      CORS_ALLOWED_ORIGINS: '*',
+    };
+
+    test('defaults to true in development and test, false in production', () => {
+      expect(loadConfig({}).seedDemoData).toBe(true);
+      expect(loadConfig({ NODE_ENV: 'development' }).seedDemoData).toBe(true);
+      expect(loadConfig({ NODE_ENV: 'test' }).seedDemoData).toBe(true);
+      expect(loadConfig(prodEnv).seedDemoData).toBe(false);
+    });
+
+    test('explicit value overrides the environment default', () => {
+      expect(loadConfig({ ...prodEnv, SEED_DEMO_DATA: 'true' }).seedDemoData).toBe(true);
+      expect(loadConfig({ ...prodEnv, SEED_DEMO_DATA: '1' }).seedDemoData).toBe(true);
+      expect(loadConfig({ NODE_ENV: 'test', SEED_DEMO_DATA: 'false' }).seedDemoData).toBe(false);
+      expect(loadConfig({ NODE_ENV: 'test', SEED_DEMO_DATA: '0' }).seedDemoData).toBe(false);
+    });
   });
 
   describe('table-driven validation failures', () => {
@@ -264,6 +287,47 @@ describe('loadConfig', () => {
       } catch (err) {
         expect(err.errors.some((e) => e.includes('TRUST_PROXY'))).toBe(true);
       }
+    });
+  });
+
+  describe('API_KEYS parsing and SME key binding', () => {
+    const hash = 'a'.repeat(64);
+
+    test('parses unbound keys and a bound sme key with smeId', () => {
+      const config = loadConfig({
+        API_KEYS: [
+          `plain-sme:sme:${hash}`,
+          `ops-admin:admin:${'b'.repeat(64)}`,
+          `bound-sme:sme:${'c'.repeat(64)}:SME_acme-123`,
+        ].join(','),
+      });
+      expect(config.apiKeys).toEqual([
+        { id: 'plain-sme', role: 'sme', hash },
+        { id: 'ops-admin', role: 'admin', hash: 'b'.repeat(64) },
+        { id: 'bound-sme', role: 'sme', hash: 'c'.repeat(64), smeId: 'SME_acme-123' },
+      ]);
+    });
+
+    test.each([
+      ['non-sme role with fourth segment', `k1:admin:${hash}:SME_acme`],
+      ['investor role with fourth segment', `k1:investor:${hash}:SME_acme`],
+      ['smeId without SME_ prefix', `k1:sme:${hash}:acme`],
+      ['empty smeId', `k1:sme:${hash}:`],
+      ['smeId with invalid characters', `k1:sme:${hash}:SME_acme_1`],
+      ['too many segments', `k1:sme:${hash}:SME_acme:extra`],
+    ])('rejects %s', (_name, entry) => {
+      expect(() => loadConfig({ API_KEYS: entry })).toThrow(ConfigError);
+      try {
+        loadConfig({ API_KEYS: entry });
+      } catch (err) {
+        expect(err.errors.some((e) => e.includes('API_KEYS entry #1'))).toBe(true);
+      }
+    });
+
+    test('reads REQUIRE_SME_KEY_BINDING (default false)', () => {
+      expect(loadConfig({}).requireSmeKeyBinding).toBe(false);
+      expect(loadConfig({ REQUIRE_SME_KEY_BINDING: 'true' }).requireSmeKeyBinding).toBe(true);
+      expect(loadConfig({ REQUIRE_SME_KEY_BINDING: 'false' }).requireSmeKeyBinding).toBe(false);
     });
   });
 

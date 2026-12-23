@@ -10,6 +10,8 @@
 
 const LEVELS = { debug: 10, info: 20, warn: 30, error: 40 };
 
+const REDACTED_KEY_PATTERN = /(authorization|x-api-key|secret|token|password|apikey|cookie)/i;
+
 /**
  * Resolves the active minimum log level from the environment. Invalid values
  * fall back to 'info' here; config.js is responsible for rejecting them at startup.
@@ -38,13 +40,17 @@ function serializeError(err) {
 }
 
 /**
- * JSON.stringify replacer that serializes Error instances (at any depth) and
- * replaces circular references with a placeholder instead of throwing.
+ * JSON.stringify replacer that redacts credential-like keys, serializes Error
+ * instances (at any depth), and replaces circular references with a placeholder
+ * instead of throwing.
  * @returns {Function}
  */
 function createReplacer() {
   const ancestors = [];
   return function replacer(key, value) {
+    if (key && REDACTED_KEY_PATTERN.test(key)) {
+      return '[REDACTED]';
+    }
     if (value instanceof Error) {
       return serializeError(value);
     }

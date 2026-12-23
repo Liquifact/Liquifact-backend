@@ -173,4 +173,41 @@ function reconcileInvoice(invoice, escrow) {
   };
 }
 
-module.exports = { reconcileInvoice, toStroops, parseOnChainStroops, STATUS_MAP };
+/**
+ * Compares off-chain contribution totals per investor with get_contribution.
+ *
+ * @param {object} invoice invoice being reconciled
+ * @param {Array<{invoiceId: string, investor: string, amountMinor: bigint}>} contributions
+ * @param {(contractId: string, investor: string) => Promise<string|number|bigint>} readContribution
+ * @returns {Promise<Array<{field: string, investor: string, expected: string, actual: string, severity: 'critical'}>>}
+ */
+async function reconcileInvestors(invoice, contributions, readContribution) {
+  const contractId = invoice.escrowContractId || invoice._resolvedContractId || '';
+  const expectedByInvestor = new Map();
+
+  for (const contribution of contributions) {
+    if (contribution.invoiceId !== invoice.id) { continue; }
+    const amount = BigInt(contribution.amountMinor);
+    expectedByInvestor.set(
+      contribution.investor,
+      (expectedByInvestor.get(contribution.investor) || 0n) + amount,
+    );
+  }
+
+  const mismatches = [];
+  for (const [investor, expected] of expectedByInvestor) {
+    const actual = BigInt(await readContribution(contractId, investor));
+    if (expected !== actual) {
+      mismatches.push({
+        field: 'investorContribution',
+        investor,
+        expected: expected.toString(),
+        actual: actual.toString(),
+        severity: 'critical',
+      });
+    }
+  }
+  return mismatches;
+}
+
+module.exports = { reconcileInvoice, reconcileInvestors, toStroops, parseOnChainStroops, STATUS_MAP };
