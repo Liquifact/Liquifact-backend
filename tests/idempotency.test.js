@@ -664,6 +664,83 @@ describe('problem+json idempotency errors (#1645)', () => {
     expect(second.body).toEqual(first.body);
   });
 
+  test('replays 400 problem response with application/problem+json content-type', async () => {
+    const key = 'problem-400-replay-key';
+    const invalidPayload = { sme: 'Test SME', debtor: 'Buyer', amount: -10, dueDate: '2027-01-01' };
+
+    const first = await request(app)
+      .post('/api/invoices').set(authHeader())
+      .set('Idempotency-Key', key)
+      .send(invalidPayload);
+
+    expect(first.status).toBe(400);
+    expect(first.headers['content-type']).toMatch(/^application\/problem\+json/);
+
+    const second = await request(app)
+      .post('/api/invoices').set(authHeader())
+      .set('Idempotency-Key', key)
+      .send(invalidPayload);
+
+    expect(second.status).toBe(400);
+    expect(second.headers['idempotent-replayed']).toBe('true');
+    expect(second.headers['content-type']).toBe(first.headers['content-type']);
+    expect(second.body).toEqual(first.body);
+  });
+
+  test('replays 201 success response with identical content-type header', async () => {
+    const key = 'success-201-replay-key';
+    const payload = { sme: 'Test SME', debtor: 'Buyer', amount: 500, dueDate: '2027-01-01' };
+
+    const first = await request(app)
+      .post('/api/invoices').set(authHeader())
+      .set('Idempotency-Key', key)
+      .send(payload);
+
+    expect(first.status).toBe(201);
+
+    const second = await request(app)
+      .post('/api/invoices').set(authHeader())
+      .set('Idempotency-Key', key)
+      .send(payload);
+
+    expect(second.status).toBe(201);
+    expect(second.headers['idempotent-replayed']).toBe('true');
+    expect(second.headers['content-type']).toBe(first.headers['content-type']);
+    expect(second.headers.location).toBe(first.headers.location);
+    expect(second.headers.etag).toBe(first.headers.etag);
+    expect(second.body).toEqual(first.body);
+  });
+
+  test('replays explicitly set Content-Type, Location and ETag headers', async () => {
+    const testApp = express();
+    testApp.use(express.json());
+    testApp.use(idempotency);
+    let calls = 0;
+    testApp.post('/test', (_req, res) => {
+      calls += 1;
+      res.status(201)
+        .type('application/vnd.api+json')
+        .location('/test/1')
+        .set('ETag', '"1"')
+        .json({ data: { id: 1 } });
+    });
+
+    const send = () => request(testApp).post('/test').set('Idempotency-Key', 'explicit-headers-key').send({ a: 1 });
+    const first = await send();
+    const second = await send();
+
+    expect(first.headers['content-type']).toMatch(/^application\/vnd\.api\+json/);
+    expect(first.headers.location).toBe('/test/1');
+    expect(first.headers.etag).toBe('"1"');
+    expect(calls).toBe(1);
+    expect(second.status).toBe(201);
+    expect(second.headers['idempotent-replayed']).toBe('true');
+    for (const name of ['content-type', 'location', 'etag']) {
+      expect(second.headers[name]).toBe(first.headers[name]);
+    }
+    expect(second.body).toEqual(first.body);
+  });
+
   test('openapi documents every idempotency error code and the retry header', async () => {
     const spec = (await request(app).get('/openapi.json')).body;
     for (const [path, method] of [['/api/invoices', 'post'], ['/api/smes', 'post']]) {

@@ -1,5 +1,7 @@
 # Webhook Dead-Letter Triage, Replay, and Resolution
 
+> **Status: planned** — outgoing webhook delivery and the per-delivery replay endpoint exist under `/api/webhooks`; the durable dead-letter table and background replay job described here are planned.
+
 Operator runbook for diagnosing and resolving failed webhook deliveries in the
 LiquiFact backend. This document covers the full path from delivery failure to
 the `webhook_dead_letters` table, replay mechanics, authentication requirements,

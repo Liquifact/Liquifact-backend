@@ -27,6 +27,13 @@ function parseDecimal(value) {
 }
 
 function rescale(value, scale) {
+  if (scale < value.scale) {
+    const divisor = 10n ** BigInt(value.scale - scale);
+    if (value.units % divisor !== 0n) {
+      throw new TypeError(`Cannot rescale from scale ${value.scale} to ${scale} without losing precision`);
+    }
+    return value.units / divisor;
+  }
   return value.units * 10n ** BigInt(scale - value.scale);
 }
 

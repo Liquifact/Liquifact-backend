@@ -1,5 +1,7 @@
 # Changelog: Invoice State API
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 All notable changes to the `invoice-state` API will be documented in this file.
 
 **Note to contributors:** Please update this changelog as part of any PR that introduces changes to the `invoice-state` API (features, bug fixes, or notable refactors).

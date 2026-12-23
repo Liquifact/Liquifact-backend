@@ -1,5 +1,7 @@
 # PATCH Invoice Field Guard
 
+> **Status: planned** — the `PATCH /v1/invoices/:id` route and `src/middleware/patchInvoice.js` guard described here are not present in the current `src/` tree.
+
 > **Source of truth:** `src/middleware/patchInvoice.js`
 > Applied to `PATCH /v1/invoices/:id` via `validatePatchFields`.
 

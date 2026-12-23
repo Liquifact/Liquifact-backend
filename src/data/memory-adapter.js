@@ -205,6 +205,7 @@ const seedContributions = () => [
 class MemoryAdapter {
   constructor(options = {}) {
     this.filePath = options.filePath || null;
+    this.seedDemoData = options.seedDemoData ?? config.seedDemoData;
     this.invoices = [];
     this.contributions = [];
     this.invoicesById = new Map();
@@ -353,6 +354,19 @@ class MemoryAdapter {
     return null;
   }
 
+  /**
+   * Records when the overdue alert for an invoice was sent.
+   *
+   * @param {object} invoice stored invoice
+   * @param {string} timestamp ISO timestamp
+   * @returns {object} the updated invoice
+   */
+  setOverdueNotifiedAt(invoice, timestamp) {
+    invoice.overdueNotifiedAt = timestamp;
+    this.persist();
+    return invoice;
+  }
+
   // ── Contributions ──────────────────────────────────────────────────────────
 
   listContributions() {
@@ -390,8 +404,13 @@ class MemoryAdapter {
   // ── Lifecycle ──────────────────────────────────────────────────────────────
 
   reset() {
-    this.contributions = seedContributions();
-    this.invoices = seedInvoices().map((record) => withDerivedOnChain(withMoney(record)));
+    if (this.seedDemoData) {
+      this.contributions = seedContributions();
+      this.invoices = seedInvoices().map((record) => withDerivedOnChain(withMoney(record)));
+    } else {
+      this.contributions = [];
+      this.invoices = [];
+    }
     this.rebuildIndexes();
     this.persist();
   }
