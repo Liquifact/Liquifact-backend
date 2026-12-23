@@ -119,6 +119,43 @@ describe('POST /api/internal/reconciliation/run — cron guard', () => {
       .send({});
     expect(missing.status).toBe(401);
   });
+
+  test('returns a cataloged problem with a generic detail when reconcileAll throws', async () => {
+    process.env.CRON_SECRET = CRON_SECRET;
+    const reconcileSpy = jest
+      .spyOn(reconciliation, 'reconcileAll')
+      .mockRejectedValueOnce(new Error('database password leaked in message'));
+    const stderrLines = [];
+    const stderrSpy = jest.spyOn(process.stderr, 'write').mockImplementation((chunk) => {
+      stderrLines.push(String(chunk));
+      return true;
+    });
+
+    try {
+      const res = await trigger();
+
+      expect(res.status).toBe(500);
+      expect(res.headers['content-type']).toMatch(/application\/problem\+json/);
+      expect(res.body).toMatchObject({
+        status: 500,
+        code: 'RECONCILIATION_RUN_FAILED',
+        title: 'Reconciliation Run Failed',
+        detail: 'The reconciliation run failed unexpectedly.',
+      });
+      expect(res.body.type).toMatch(/\/RECONCILIATION_RUN_FAILED$/);
+      expect(JSON.stringify(res.body)).not.toMatch(/database password leaked/);
+
+      expect(stderrSpy).toHaveBeenCalled();
+      const parsed = JSON.parse(stderrLines[stderrLines.length - 1]);
+      expect(parsed.level).toBe('error');
+      expect(parsed.message).toBe('Scheduled reconciliation run failed');
+      expect(parsed.err).toBe('database password leaked in message');
+      expect(parsed['0']).toBeUndefined();
+    } finally {
+      reconcileSpy.mockRestore();
+      stderrSpy.mockRestore();
+    }
+  });
 });
 
 describe('POST /api/internal/reconciliation/run — concurrency lock', () => {
@@ -193,8 +230,7 @@ describe('POST /api/internal/reconciliation/run — concurrency lock', () => {
   });
 });
 
-// TODO(ci): re-enable — reconciliation summary reports inSync=0/alerts=0 for the seeded fixtures; fixtures or reconciliation logic drifted
-describe.skip('scheduled reconciliation — transitions and dedupe', () => {
+describe('scheduled reconciliation — transitions and dedupe', () => {
   let originalCronSecret;
   let originalAdminToken;
   let emitSpy;
@@ -218,7 +254,10 @@ describe.skip('scheduled reconciliation — transitions and dedupe', () => {
     webhookStore.reset();
     reconciliation.resetLatestReport();
     escrowRoute.readEscrowOnChain.mockReset();
-    escrowRoute.readEscrowOnChain.mockResolvedValue({ ...DEPLOY_SNAPSHOT });
+    escrowRoute.readEscrowOnChain.mockResolvedValue({
+      native: { ...DEPLOY_SNAPSHOT },
+      latestLedger: 123456,
+    });
     emitSpy = jest.spyOn(emitter, 'emit');
   });
 

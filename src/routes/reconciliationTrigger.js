@@ -122,6 +122,7 @@ router.post('/run', requireCronSecret, async (req, res) => {
   }
 
   reconciliationInFlight = true;
+router.post('/run', requireCronSecret, async (req, res) => {
   try {
     const previousReport = typeof reconciliation.getLatestReport === 'function'
       ? reconciliation.getLatestReport()
@@ -142,12 +143,11 @@ router.post('/run', requireCronSecret, async (req, res) => {
       alertedInvoiceIds: alerts.map((a) => a.invoiceId),
     });
   } catch (err) {
-    logger.error({ err }, 'Scheduled reconciliation run failed');
-    return res.status(500).json({
-      type: 'https://liquifact.io/problems/reconciliation-error',
-      title: 'Reconciliation Error',
-      status: 500,
-      detail: err?.message ?? 'Unknown reconciliation error',
+    logger.error('Scheduled reconciliation run failed', {
+      err: err?.message ?? String(err),
+    });
+    return sendProblem(req, res, 'RECONCILIATION_RUN_FAILED', {
+      detail: 'The reconciliation run failed unexpectedly.',
     });
   } finally {
     reconciliationInFlight = false;

@@ -32,8 +32,8 @@ const DEFAULT_CURSOR_KEY = '__default__';
  * @typedef {object} EventStore
  * @property {(events: object[]) => number} append
  * @property {(params?: object) => { data: object[], nextCursor: string | null }} query
- * @property {() => string | null} getCursor
- * @property {(cursor: string) => void} setCursor
+ * @property {(key?: string) => string | null} getCursor
+ * @property {(cursor: string, key?: string) => void} setCursor
  * @property {() => number} size
  * @property {() => void} clear
  */
@@ -188,5 +188,4 @@ function createEventStore({ maxEvents = DEFAULT_MAX_EVENTS, onAppend } = {}) {
 /** Singleton store shared across the process lifetime. */
 const defaultStore = createEventStore();
 
-module.exports = { createEventStore, defaultStore, DEFAULT_MAX_EVENTS };
-module.exports = { createEventStore, defaultStore, DEFAULT_CURSOR_KEY };
+module.exports = { createEventStore, defaultStore, DEFAULT_MAX_EVENTS, DEFAULT_CURSOR_KEY };

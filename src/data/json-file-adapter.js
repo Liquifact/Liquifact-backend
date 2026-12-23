@@ -18,6 +18,58 @@ const {
   withMoney,
 } = require('./memory-adapter');
 
+const SCHEMA_VERSION = 1;
+
+// Getters derived from the persisted minor-unit fields; they are recomputed on load.
+const DERIVED_INVOICE_FIELDS = new Set(['amount', 'fundedAmount', 'onChain']);
+
+/**
+ * Converts BigInt values to strings recursively so JSON.stringify never throws.
+ *
+ * @param {*} value
+ * @returns {*}
+ */
+function serializeValue(value) {
+  if (typeof value === 'bigint') {
+    return value.toString();
+  }
+  if (Array.isArray(value)) {
+    return value.map(serializeValue);
+  }
+  if (value !== null && typeof value === 'object') {
+    const result = {};
+    for (const [key, entry] of Object.entries(value)) {
+      result[key] = serializeValue(entry);
+    }
+    return result;
+  }
+  return value;
+}
+
+/**
+ * Serializes every enumerable invoice field except derived getters, while
+ * preserving the non-enumerable BigInt minor-unit fields as strings.
+ *
+ * @param {object} invoice
+ * @returns {object}
+ */
+function serializeInvoice(invoice) {
+  const serialized = {};
+  for (const [key, value] of Object.entries(invoice)) {
+    if (DERIVED_INVOICE_FIELDS.has(key)) {
+      continue;
+    }
+    serialized[key] = serializeValue(value);
+  }
+  if (invoice.amountMinor !== undefined) {
+    serialized.amountMinor = serializeValue(invoice.amountMinor);
+  }
+  if (invoice.fundedAmountMinor !== undefined) {
+    serialized.fundedAmountMinor = serializeValue(invoice.fundedAmountMinor);
+  }
+  return serialized;
+}
+
 class JsonFileAdapter extends MemoryAdapter {
   /**
    * @param {object} options
@@ -109,22 +161,8 @@ class JsonFileAdapter extends MemoryAdapter {
     if (!this.filePath) {
       return;
     }
-    const serializedInvoices = this.invoices.map((inv) => ({
-      id: inv.id,
-      sme: inv.sme,
-      smeAddress: inv.smeAddress,
-      debtor: inv.debtor,
-      currency: inv.currency,
-      yieldBps: inv.yieldBps,
-      dueDate: inv.dueDate,
-      status: inv.status,
-      escrowContractId: inv.escrowContractId,
-      createdAt: inv.createdAt,
-      invoiceNumber: inv.invoiceNumber,
-      duplicateOverride: inv.duplicateOverride,
-      amountMinor: inv.amountMinor.toString(),
-      fundedAmountMinor: inv.fundedAmountMinor.toString(),
-    }));
+      overdueNotifiedAt: inv.overdueNotifiedAt,
+    const serializedInvoices = this.invoices.map(serializeInvoice);
 
     const serializedContributions = this.contributions.map((c) => ({
       id: c.id,
@@ -136,6 +174,7 @@ class JsonFileAdapter extends MemoryAdapter {
 
     const data = JSON.stringify(
       {
+        schemaVersion: SCHEMA_VERSION,
         invoices: serializedInvoices,
         contributions: serializedContributions,
       },

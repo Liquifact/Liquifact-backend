@@ -222,9 +222,11 @@ function deepFreeze(value) {
 }
 
 /**
- * Bounded in-memory store. Keeps the most recent `maxEntries` entries; older
- * ones are evicted. Stored entries are deeply frozen and reads return a copy of
- * the list, so callers cannot edit history through it.
+ * Bounded in-memory store implemented as a fixed-size ring buffer. Keeps the
+ * most recent `maxEntries` entries; older ones are evicted in O(1) amortised
+ * time instead of re-slicing the whole array on every overflowing append.
+ * Stored entries are deeply frozen and `entries()` returns a copy of the list,
+ * so callers cannot edit history through it.
  *
  * Store interface (synchronous): last(), append(entry), entries(), size().
  *
@@ -233,20 +235,38 @@ function deepFreeze(value) {
  */
 function createMemoryStore({ maxEntries = 10000 } = {}) {
   const limit = Number.isInteger(maxEntries) && maxEntries > 0 ? maxEntries : 10000;
-  let items = [];
+  const buffer = new Array(limit);
+  let start = 0;   // index of the oldest retained entry
+  let count = 0;   // number of entries currently retained
+  let head = 0;    // next slot to write
   return {
-    last: () => (items.length ? items[items.length - 1] : null),
+    last: () => (count ? buffer[(head - 1 + limit) % limit] : null),
     append(entry) {
-      items.push(deepFreeze(entry));
-      if (items.length > limit) {
-        items = items.slice(items.length - limit);
+      const frozen = deepFreeze(entry);
+      buffer[head] = frozen;
+      head = (head + 1) % limit;
+      if (count < limit) {
+        count += 1;
+      } else {
+        start = (start + 1) % limit; // evict the oldest entry
       }
     },
-    entries: () => items.slice(),
-    size: () => items.length,
+    entries: () => {
+      const out = new Array(count);
+      for (let i = 0; i < count; i += 1) {
+        out[i] = buffer[(start + i) % limit];
+      }
+      return out;
+    },
+    size: () => count,
     /** Empties the store. Not reachable from the HTTP API; tests only. */
     resetForTests() {
-      items = [];
+      start = 0;
+      count = 0;
+      head = 0;
+      for (let i = 0; i < limit; i += 1) {
+        buffer[i] = undefined;
+      }
     },
   };
 }

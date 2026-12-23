@@ -1,5 +1,7 @@
 # Escrow Indexer Subsystem Operations Runbook
 
+> **Status: planned** — the service/table names in this runbook are planned; the current indexer code lives in `src/indexer/escrow-indexer.js` and is triggered at `/api/internal/indexer/run`.
+
 Operator runbook for the LiquiFact backend escrow indexer subsystem: the background process responsible for indexing on-chain escrow events from Soroban and syncing them into the relational persistence layer.
 
 > **Scope note.** This runbook covers the indexer pipeline implemented in [src/services/indexerService.js](../src/services/indexerService.js) and [src/services/escrowIndexer.js](../src/services/escrowIndexer.js). It applies to all background indexing cycles, RPC synchronization, and state reconciliation operations.
@@ -81,3 +83,23 @@ If state drift is identified and a historical replay is required:
 To resolve discrepancies between on-chain contract state and local database state:
 1. Invoke the reconciliation utility: run the administrative endpoint `/api/admin/reconcile` or trigger the background reconciliation script.
 2. Monitor `escrow_reconciliation_mismatches_total` and `escrow_reconciliation_drift_alerts_total` to verify that state converges to zero mismatches.
+
+### Triaging Quarantined (Undecodable) Events
+When `decodeEvent()` throws on a raw Soroban event (for example after a contract schema upgrade), the indexer records the raw event (id, ledger, txHash, contractId, error message, and base64 XDR `topic`/`value`) in a bounded quarantine list instead of dropping it silently. When `INDEXER_STATE_FILE` is configured, the quarantine list is persisted alongside it at `<INDEXER_STATE_FILE>.quarantine.json`.
+
+To triage and recover quarantined events:
+1. **Inspect quarantined events** (admin token required):
+   ```bash
+   curl -H "Authorization: Bearer $ADMIN_API_TOKEN" \
+     "https://<api-host>/api/escrow/events/quarantine?limit=50"
+   ```
+   Use the returned `nextCursor` as `?after=<nextCursor>` to page through older entries.
+2. **Diagnose the decode failure**: Check each entry's `error`, `contractId`, `ledger`, `txHash`, and raw base64 XDR `topic`/`value` fields against `docs/EVENT_SCHEMA.md`.
+3. **Deploy decoder fix** (if caused by a contract schema change) and restart the backend.
+4. **Retry the quarantined event** (admin token required):
+   ```bash
+   curl -X POST -H "Authorization: Bearer $ADMIN_API_TOKEN" \
+     "https://<api-host>/api/escrow/events/quarantine/<event-id>/retry"
+   ```
+   - Returns `200 OK` with `{ retried: true, appended, event }` when decoding succeeds; the event is appended to the event store, synced to invoice state, and removed from quarantine.
+   - Returns `422 Unprocessable Entity` (`DECODE_FAILED`) if decoding still fails; the entry remains in quarantine for further investigation.

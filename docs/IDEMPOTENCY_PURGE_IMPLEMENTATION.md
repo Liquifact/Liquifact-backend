@@ -1,5 +1,7 @@
 # Idempotency Purge Job - Implementation Summary
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 ## Overview
 
 Successfully implemented a professional background purge job for expired idempotency keys to prevent unbounded table growth.
