@@ -1,5 +1,7 @@
 # KYC Webhooks Operations Runbook
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 Operator runbook for the LiquiFact backend KYC webhook subsystem. This document covers configuration, common failure modes, alerting signals, and the recovery steps for the inbound webhook path at [src/routes/kyc.js](../src/routes/kyc.js), the provider transport logic in [src/services/kycService.js](../src/services/kycService.js), and the shared signature helpers in [src/services/webhooks.js](../src/services/webhooks.js).
 
 ---

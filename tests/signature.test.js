@@ -77,3 +77,63 @@ describe('signature', () => {
     expect(result.ok).toBe(false);
   });
 });
+
+describe('signature rotation grace window', () => {
+  test('sign emits new and previous v1 values while the grace window is open', () => {
+    const secret = makeSecret();
+    const previousSecret = makeSecret();
+    const body = JSON.stringify({ type: 'invoice.created' });
+    const ts = Math.floor(Date.now() / 1000);
+    const header = sign(secret, body, ts, {
+      previousSecret,
+      previousSecretExpiresAt: new Date(Date.now() + 3600_000).toISOString(),
+    });
+
+    expect(header.startsWith(`t=${ts},`)).toBe(true);
+    expect(header.split(',').filter((p) => p.startsWith('v1='))).toHaveLength(2);
+    expect(verifySignature(secret, header, body).ok).toBe(true);
+    expect(verifySignature(previousSecret, header, body).ok).toBe(true);
+  });
+
+  test('sign emits only the new v1 after the grace window expires', () => {
+    const secret = makeSecret();
+    const previousSecret = makeSecret();
+    const body = '{"type":"invoice.funded"}';
+    const header = sign(secret, body, undefined, {
+      previousSecret,
+      previousSecretExpiresAt: new Date(Date.now() - 1000).toISOString(),
+    });
+
+    expect(header.split(',').filter((p) => p.startsWith('v1='))).toHaveLength(1);
+    expect(verifySignature(secret, header, body).ok).toBe(true);
+    expect(verifySignature(previousSecret, header, body).ok).toBe(false);
+  });
+
+  test('verifySignature accepts a header whose only matching v1 is the second', () => {
+    const newSecret = makeSecret();
+    const oldSecret = makeSecret();
+    const body = '{"id":"evt_1"}';
+    const ts = Math.floor(Date.now() / 1000);
+    const newSig = sign(newSecret, body, ts).split(',')[1];
+    const oldSig = sign(oldSecret, body, ts).split(',')[1];
+    const header = `t=${ts},v1=deadbeefdeadbeefdeadbeefdeadbeef,${oldSig}`;
+
+    expect(header.split(',').filter((p) => p.startsWith('v1='))).toHaveLength(2);
+    expect(verifySignature(oldSecret, header, body).ok).toBe(true);
+    expect(verifySignature(newSecret, header, body).ok).toBe(false);
+    // A non-matching first value does not hide a matching second value.
+    expect(newSig).not.toBe(oldSig);
+  });
+
+  test('verifySignature rejects a dual-v1 header when neither value matches', () => {
+    const secret = makeSecret();
+    const body = '{}';
+    const ts = Math.floor(Date.now() / 1000);
+    const wrongA = sign(makeSecret(), body, ts).split(',')[1];
+    const wrongB = sign(makeSecret(), body, ts).split(',')[1];
+    const result = verifySignature(secret, `t=${ts},${wrongA},${wrongB}`, body);
+
+    expect(result.ok).toBe(false);
+    expect(result.error).toBe('signature mismatch');
+  });
+});

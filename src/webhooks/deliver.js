@@ -226,9 +226,9 @@ async function attempt(wh, rawBody, eventId, signatureHeader) {
  * @param {string} signatureHeader signed header value
  * @returns {Promise<void>}
  */
-function executeDelivery(wh, deliveryRecord, rawBody, signatureHeader) {
+function executeDelivery(wh, deliveryRecord, rawBody, signatureHeader, { skipCircuitBreaker = false } = {}) {
   let attemptCount = 0;
-  const isProbe = wh.status === 'half-open';
+  const isProbe = !skipCircuitBreaker && wh.status === 'half-open';
   return webhookQueue.enqueue({
     webhookId: wh.id,
     deliveryRecord,
@@ -269,14 +269,18 @@ function executeDelivery(wh, deliveryRecord, rawBody, signatureHeader) {
       if (isProbe) { webhookStore.releaseProbe(wh.id); }
       return;
     }
-    webhookStore.recordDeliveryResult(
-      wh.id,
-      deliveryRecord.status === 'delivered',
-      config.webhookFailureThreshold,
-      isProbe,
-    );
+    if (!skipCircuitBreaker) {
+      webhookStore.recordDeliveryResult(
+        wh.id,
+        deliveryRecord.status === 'delivered',
+        config.webhookFailureThreshold,
+        isProbe,
+      );
+    }
   }, (err) => {
-    webhookStore.recordDeliveryResult(wh.id, false, config.webhookFailureThreshold, isProbe);
+    if (!skipCircuitBreaker) {
+      webhookStore.recordDeliveryResult(wh.id, false, config.webhookFailureThreshold, isProbe);
+    }
     throw err;
   });
 }
@@ -289,8 +293,13 @@ function executeDelivery(wh, deliveryRecord, rawBody, signatureHeader) {
  * @returns {{ deliveryRecord: object, signatureHeader: string }}
  */
 function prepareDelivery(wh, { eventId, eventType, rawBody, replayedFrom }) {
-  // Sign with a fresh timestamp using the stored plaintext secret (kept in memory only)
-  const signatureHeader = sign(wh.secret, rawBody);
+  // Sign with a fresh timestamp using the stored plaintext secret (kept in memory only).
+  // During a rotation grace window the previous secret is included as a second
+  // v1 so receivers that have not yet updated can still verify the delivery.
+  const signatureHeader = sign(wh.secret, rawBody, undefined, {
+    previousSecret: wh.previousSecret,
+    previousSecretExpiresAt: wh.previousSecretExpiresAt,
+  });
 
   const deliveryRecord = {
     deliveryId: `dlv_${crypto.randomBytes(6).toString('hex')}`,
@@ -334,6 +343,35 @@ async function deliverToWebhook(wh, eventType, invoice) {
   });
 
   await executeDelivery(wh, deliveryRecord, rawBody, signatureHeader);
+}
+
+/**
+ * Queues a signed test ping. Pings deliberately bypass circuit-breaker
+ * accounting and are allowed for disabled subscriptions.
+ *
+ * @param {object} wh internal webhook record
+ * @returns {{ deliveryId: string, eventId: string, status: string }}
+ */
+function pingDelivery(wh) {
+  const envelope = {
+    id: `evt_${crypto.randomBytes(8).toString('hex')}`,
+    type: 'webhook.ping',
+    createdAt: new Date().toISOString(),
+    data: { webhookId: wh.id },
+  };
+  const rawBody = JSON.stringify(envelope);
+  const { deliveryRecord, signatureHeader } = prepareDelivery(wh, {
+    eventId: envelope.id,
+    eventType: envelope.type,
+    rawBody,
+  });
+  executeDelivery(wh, deliveryRecord, rawBody, signatureHeader, { skipCircuitBreaker: true })
+    .catch((err) => console.error(`[webhook-deliver] unhandled ping error for ${wh.id}:`, err));
+  return {
+    deliveryId: deliveryRecord.deliveryId,
+    eventId: deliveryRecord.eventId,
+    status: deliveryRecord.status,
+  };
 }
 
 /**
@@ -410,6 +448,7 @@ function startListening() {
   emitter.on('invoice.cancelled', (invoice) => dispatch('invoice.cancelled', invoice));
   emitter.on(RECONCILIATION_DRIFT_EVENT, (invoice) =>
     dispatch(RECONCILIATION_DRIFT_EVENT, invoice));
+  emitter.on('invoice.overdue', (invoice) => dispatch('invoice.overdue', invoice));
 }
 
 // Exported for tests
@@ -419,6 +458,7 @@ module.exports = {
   buildEnvelope,
   deliverToWebhook,
   replayDelivery,
+  pingDelivery,
   sleep,
   queue: webhookQueue,
   drain: (timeoutMs) => webhookQueue.drain(timeoutMs),

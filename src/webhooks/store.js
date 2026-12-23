@@ -17,6 +17,8 @@
 
 const crypto = require('crypto');
 
+const INTERNAL_EVENTS = ['webhook.ping'];
+
 const VALID_EVENTS = [
   'invoice.created',
   'invoice.funding_received',
@@ -24,6 +26,7 @@ const VALID_EVENTS = [
   'invoice.settled',
   'invoice.cancelled',
   'invoice.reconciliation_drift',
+  'invoice.overdue',
 ];
 const MAX_DELIVERIES_PER_WEBHOOK = 50;
 const MAX_RAW_BODY_BYTES = 64 * 1024;
@@ -31,6 +34,11 @@ const MAX_RAW_BODY_BYTES = 64 * 1024;
 /**
  * Internal shape:
  * { id, url, pinnedUrl, host, events, secret (base64url), createdAt, updatedAt? }
+ * { id, url, pinnedUrl, host, events, secret (base64url), createdAt,
+ *   previousSecret?, previousSecretExpiresAt? }
+ * `previousSecret` is retained only during a rotation grace window so
+ * deliveries signed just before/after rotation can still be verified. It is
+ * stripped from every public view, just like the current secret.
  *
  * @type {Map<string, object>}
  */
@@ -127,21 +135,34 @@ function deleteWebhook(id) {
 
 /**
  * Rotates a webhook's HMAC signing secret.
- * The new secret replaces the old one in the in-memory record, so deliveries
- * after this call are signed with the new secret. Returns the plaintext new
- * secret exactly once; subsequent GETs never expose it.
+ *
+ * The previous secret is retained for a bounded grace window (default 3600 s,
+ * 0 disables the window) so receivers can update their configuration without
+ * failed verifications. During the window, deliveries carry both the new and
+ * the previous signature; after it expires only the new secret signs.
+ * Returns the plaintext new secret exactly once; neither secret is ever
+ * exposed by a public view.
  *
  * @param {string} id
- * @returns {{ id: string, secret: string, rotatedAt: string }|null}
+ * @param {number} [graceSeconds=3600] 0–86400, 0 means no grace window
+ * @returns {{ id: string, secret: string, rotatedAt: string, graceSeconds: number, previousSecretExpiresAt: string }|null}
  */
-function rotateSecret(id) {
+function rotateSecret(id, graceSeconds = 3600) {
   const record = webhooks.get(id);
   if (!record) { return null; }
   const newSecret = crypto.randomBytes(32).toString('base64url');
   const rotatedAt = new Date().toISOString();
+  record.previousSecret = record.secret;
+  record.previousSecretExpiresAt = new Date(Date.now() + graceSeconds * 1000).toISOString();
   record.secret = newSecret;
   record.secretRotatedAt = rotatedAt;
-  return { id, secret: newSecret, rotatedAt };
+  return {
+    id,
+    secret: newSecret,
+    rotatedAt,
+    graceSeconds,
+    previousSecretExpiresAt: record.previousSecretExpiresAt,
+  };
 }
 
 
@@ -283,8 +304,8 @@ function getDelivery(webhookId, deliveryId) {
   return log.find((d) => d.deliveryId === deliveryId);
 }
 
-/** Strips fields that must not be in API responses. */
-function publicView({ secret: _s, pinnedUrl: _p, host: _h, ...pub }) {
+/** Strips fields that must not be in API responses (including the previous rotation secret). */
+function publicView({ secret: _s, previousSecret: _ps, pinnedUrl: _p, host: _h, ...pub }) {
   return pub;
 }
 
@@ -296,6 +317,7 @@ function reset() {
 
 module.exports = {
   VALID_EVENTS,
+  INTERNAL_EVENTS,
   MAX_RAW_BODY_BYTES,
   createWebhook,
   countWebhooks,

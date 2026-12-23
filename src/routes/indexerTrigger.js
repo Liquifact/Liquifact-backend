@@ -130,11 +130,8 @@ router.post('/run', requireCronSecret, async (req, res) => {
       });
     }
     logger.error('Indexer trigger run failed', { err: err?.message ?? String(err) });
-    return res.status(500).json({
-      type: 'https://liquifact.io/problems/indexer-error',
-      title: 'Indexer Error',
-      status: 500,
-      detail: err?.message ?? 'Unknown indexer error',
+    return sendProblem(req, res, 'INDEXER_RUN_FAILED', {
+      detail: 'The indexer run failed unexpectedly.',
     });
   }
 });
