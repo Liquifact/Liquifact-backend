@@ -20,7 +20,7 @@
  */
 
 const crypto = require('crypto');
-const { sign } = require('./signature');
+const { signForAttempt } = require('./signature');
 const webhookStore = require('./store');
 const emitter = require('./emitter');
 const webhookQueue = require('./queue');
@@ -276,12 +276,15 @@ async function attempt(wh, rawBody, eventId, signatureHeader, meta = {}) {
  *    present, else the standard backoff at this index), retry.
  *  - All retries exhausted → status 'failed', reason 'attempts_exhausted'.
  *
- * @param {object} wh internal webhook record
+ * Each attempt is signed fresh so the timestamp matches the real send time and
+ * retries/replays are not rejected as stale by the receiver.
+ *
+ * @param {object} wh internal webhook record (must contain .secret for signing)
  * @param {object} deliveryRecord delivery record already appended to store
  * @param {string} rawBody serialised event envelope
- * @param {string} signatureHeader signed header value
  * @returns {Promise<void>}
  */
+function executeDelivery(wh, deliveryRecord, rawBody) {
 function executeDelivery(wh, deliveryRecord, rawBody, signatureHeader, { skipCircuitBreaker = false } = {}) {
   let attemptCount = 0;
   const isProbe = !skipCircuitBreaker && wh.status === 'half-open';
@@ -290,13 +293,15 @@ function executeDelivery(wh, deliveryRecord, rawBody, signatureHeader, { skipCir
     deliveryRecord,
     task: async () => {
       attemptCount++;
+      const { header: signatureHeader, timestamp: signedAt } = signForAttempt(wh.secret, rawBody);
+      const result = await module.exports.attempt(wh, rawBody, deliveryRecord.eventId, signatureHeader);
       const result = await attempt(wh, rawBody, deliveryRecord.eventId, signatureHeader, {
         eventType: deliveryRecord.eventType,
         deliveryId: deliveryRecord.deliveryId,
         attempt: attemptCount,
       });
       const { retryAfterMs, ...publicResult } = result;
-      const attemptLog = { attempt: attemptCount, ...publicResult };
+      const attemptLog = { attempt: attemptCount, signedAt, ...publicResult };
       deliveryRecord.attempts.push(attemptLog);
 
       const success = result.status !== null && result.status >= 200 && result.status < 300;
@@ -348,9 +353,12 @@ function executeDelivery(wh, deliveryRecord, rawBody, signatureHeader, { skipCir
 /**
  * Creates a delivery record, persists a bounded rawBody, and appends it to the store.
  *
+ * Signing happens per delivery attempt so retries/replays carry a fresh timestamp
+ * while preserving the same event id and raw body.
+ *
  * @param {object} wh internal webhook record
  * @param {{ eventId: string, eventType: string, rawBody: string, replayedFrom?: string }} opts
- * @returns {{ deliveryRecord: object, signatureHeader: string }}
+ * @returns {{ deliveryRecord: object }}
  */
 function prepareDelivery(wh, { eventId, eventType, rawBody, replayedFrom }) {
   // Sign with a fresh timestamp using the stored plaintext secret (kept in memory only).
@@ -383,7 +391,7 @@ function prepareDelivery(wh, { eventId, eventType, rawBody, replayedFrom }) {
   // Append initial record immediately so it's visible
   webhookStore.appendDelivery(wh.id, deliveryRecord);
 
-  return { deliveryRecord, signatureHeader };
+  return { deliveryRecord };
 }
 
 /**
@@ -396,13 +404,13 @@ function prepareDelivery(wh, { eventId, eventType, rawBody, replayedFrom }) {
  */
 async function deliverToWebhook(wh, eventType, invoice) {
   const { envelope, rawBody } = buildEnvelope(eventType, invoice);
-  const { deliveryRecord, signatureHeader } = prepareDelivery(wh, {
+  const { deliveryRecord } = prepareDelivery(wh, {
     eventId: envelope.id,
     eventType,
     rawBody,
   });
 
-  await executeDelivery(wh, deliveryRecord, rawBody, signatureHeader);
+  await executeDelivery(wh, deliveryRecord, rawBody);
 }
 
 /**
@@ -445,15 +453,15 @@ function pingDelivery(wh) {
  * @returns {{ deliveryId: string, eventId: string, replayedFrom: string, status: string }}
  */
 function replayDelivery(wh, originalDelivery) {
-  const { deliveryRecord, signatureHeader } = prepareDelivery(wh, {
+  const { deliveryRecord } = prepareDelivery(wh, {
     eventId: originalDelivery.eventId,
     eventType: originalDelivery.eventType,
     rawBody: originalDelivery.rawBody,
     replayedFrom: originalDelivery.deliveryId,
   });
 
-  // Fire and forget — errors are caught so the HTTP handler never rejects
-  executeDelivery(wh, deliveryRecord, originalDelivery.rawBody, signatureHeader).catch((err) => {
+  // Fire and forget ? errors are caught so the HTTP handler never rejects
+  executeDelivery(wh, deliveryRecord, originalDelivery.rawBody).catch((err) => {
     console.error(`[webhook-deliver] unhandled replay error for ${wh.id}:`, err);
   });
 
@@ -517,6 +525,9 @@ module.exports = {
   startListening,
   buildEnvelope,
   buildDeliveryHeaders,
+  attempt,
+  executeDelivery,
+  prepareDelivery,
   deliverToWebhook,
   replayDelivery,
   pingDelivery,

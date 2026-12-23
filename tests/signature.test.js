@@ -4,7 +4,8 @@
  * Tests for src/webhooks/signature.js
  */
 
-const { sign, verifySignature } = require('../src/webhooks/signature');
+const { sign, signForAttempt, verifySignature } = require('../src/webhooks/signature');
+const deliver = require('../src/webhooks/deliver');
 const crypto = require('crypto');
 
 function makeSecret() {
@@ -135,5 +136,73 @@ describe('signature rotation grace window', () => {
 
     expect(result.ok).toBe(false);
     expect(result.error).toBe('signature mismatch');
+  });
+});
+
+
+describe('per-attempt signing (issue #1770)', () => {
+  test('signForAttempt returns header and timestamp used', () => {
+    const secret = makeSecret();
+    const body = JSON.stringify({ id: 'evt_1', type: 'invoice.created' });
+    const out = signForAttempt(secret, body, 1700000000);
+    expect(out).toEqual({ header: sign(secret, body, 1700000000), timestamp: 1700000000 });
+    expect(verifySignature(secret, out.header, body, 10 ** 12).ok).toBe(true);
+  });
+
+  test('retry uses a fresh timestamp per attempt while keeping event id/body stable', async () => {
+    jest.useFakeTimers();
+    jest.setSystemTime(new Date('2026-01-01T00:00:00Z'));
+    const secret = makeSecret();
+    const wh = { id: 'wh_test', url: 'https://example.com/hook', secret, status: 'active' };
+    const rawBody = JSON.stringify({ id: 'evt_fixed', type: 'invoice.created', data: { invoice: { id: 'inv_1' } } });
+    const deliveryRecord = {
+      deliveryId: 'dlv_test',
+      eventId: 'evt_fixed',
+      eventType: 'invoice.created',
+      webhookId: wh.id,
+      url: wh.url,
+      attempts: [],
+      status: 'pending',
+      createdAt: new Date().toISOString(),
+    };
+
+    const seen = [];
+    const spy = jest.spyOn(deliver, 'attempt').mockImplementation(async (_wh, body, eventId, signatureHeader) => {
+      seen.push({ body, eventId, signatureHeader });
+      if (seen.length < 3) {
+        return { status: 500, durationMs: 1 };
+      }
+      return { status: 200, durationMs: 1 };
+    });
+
+    const p = deliver.executeDelivery(wh, deliveryRecord, rawBody);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(seen).toHaveLength(1);
+
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(seen).toHaveLength(2);
+
+    await jest.advanceTimersByTimeAsync(4000);
+    await p;
+
+    expect(seen).toHaveLength(3);
+    expect(seen.map((s) => s.eventId)).toEqual(['evt_fixed', 'evt_fixed', 'evt_fixed']);
+    expect(seen.map((s) => s.body)).toEqual([rawBody, rawBody, rawBody]);
+
+    const timestamps = seen.map((s) => Number(s.signatureHeader.match(/^t=(\d+),v1=/)[1]));
+    expect(timestamps).toEqual([1767225600, 1767225601, 1767225605]);
+    expect(new Set(timestamps).size).toBe(3);
+
+    // A receiver checking freshness against "now" accepts the final retry attempt.
+    for (const s of seen) {
+      expect(verifySignature(secret, s.signatureHeader, s.body, 300).ok).toBe(true);
+    }
+
+    expect(deliveryRecord.attempts.map((a) => a.signedAt)).toEqual(timestamps);
+    expect(deliveryRecord.status).toBe('delivered');
+
+    spy.mockRestore();
+    jest.useRealTimers();
   });
 });

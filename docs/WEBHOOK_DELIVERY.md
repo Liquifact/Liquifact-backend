@@ -14,6 +14,7 @@ replay a failed delivery without reconstructing the original payload.
 | Header | `X-Signature: t=<timestamp>,v1=<hex digest>` |
 | Body bytes | The receiver verifies the exact bytes it received |
 | Freshness | Five-minute timestamp tolerance by default |
+| Signing time | A fresh `t=` is generated for every delivery attempt (including retries/replays) |
 | Payload order | Object keys are recursively canonicalized before serialization |
 | Payload bound | 128 KiB default for normal webhook payloads |
 | Retryable delivery | 5xx responses and transient network/timeout errors |
@@ -185,9 +186,15 @@ and the last error before replaying.
 
 Replay reads an unresolved row, rejects rows at the replay cap, and atomically
 claims the row before sending. The claim prevents two administrators or jobs
-from concurrently replaying the same row. Replay signs the stored body with
-the current tenant secret, posts it to the stored endpoint, and resolves the
-row only after a successful response.
+from concurrently replaying the same row. Replay keeps the original event id
+and stored raw body, but signs that body with a fresh timestamp using the
+current tenant secret before posting it to the stored endpoint. The row is
+resolved only after a successful response.
+
+Each retry attempt is also signed immediately before send and records its
+`attempts[].signedAt` timestamp in the delivery log. This means a delayed retry
+or replay is validated against its own send time, not the time of the first
+failed attempt.
 
 If replay fails, the claim is released and the last error is updated. An
 operator can retry later after fixing the receiver. If the tenant secret has
@@ -302,7 +309,10 @@ them green when changing the delivery or replay implementation.
 ## Retry policy
 
 Deliveries are retried up to **5 attempts** with exponential backoff + jitter
-(~1s, 4s, 16s, 64s, 256s).
+(~1s, 4s, 16s, 64s, 256s). Each attempt computes a fresh `LiquiFact-Signature`
+timestamp and records it as `signedAt` (unix seconds) in the delivery attempt
+log. The event id and raw body remain identical across attempts so receivers can
+deduplicate safely.
 
 - **2xx** → `delivered`, no retry.
 - **4xx other than 408 / 425 / 429** → permanent failure. Exactly one attempt;
