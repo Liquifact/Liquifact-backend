@@ -1,5 +1,7 @@
 # Batch escrow reader retries
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 The batch escrow reader classifies per-invoice failures as transient or
 permanent. Transient RPC/ledger errors are retried with bounded backoff;
 permanent validation failures are logged and skipped so the batch can

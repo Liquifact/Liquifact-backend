@@ -1,5 +1,7 @@
 # Metrics Request Input Validation
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 How the SME metrics endpoints validate and bound incoming request data, and what
 a client receives when validation fails.
 

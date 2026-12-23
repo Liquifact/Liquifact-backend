@@ -8,10 +8,10 @@ function jsonSafe(value) {
 }
 
 /** Read a Soroban view. Reject failures; never substitute deployment snapshots. */
-async function simulateRead(method, args = [], { timeoutMs = 5000 } = {}) {
+async function simulateRead(method, args = [], { timeoutMs = 5000, contractId = config.contractId } = {}) {
   const source = new Account(config.simulationSourceAccount, '0');
   const tx = new TransactionBuilder(source, { fee: BASE_FEE, networkPassphrase: config.networkPassphrase })
-    .addOperation(new Contract(config.contractId).call(method, ...args))
+    .addOperation(new Contract(contractId).call(method, ...args))
     .setTimeout(30)
     .build();
   const server = new rpc.Server(config.rpcUrl);

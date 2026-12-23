@@ -1,5 +1,7 @@
 # Config API Changelog
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 Tracks notable, consumer-facing changes to the admin runtime-config API surface:
 
 - `POST /api/admin/config` — validate and accept a `{ section, config }` write for one supported section.
