@@ -3,7 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const { randomUUID } = require('crypto');
-const { createEventStore, DEFAULT_MAX_EVENTS } = require('./EventStore');
+const { createEventStore, DEFAULT_MAX_EVENTS, DEFAULT_CURSOR_KEY } = require('./EventStore');
 const logger = require('../logger');
 
 /**
@@ -22,6 +22,7 @@ function createFileEventStore({ path: filePath, maxEvents = DEFAULT_MAX_EVENTS }
   const resolvedPath = path.resolve(filePath);
   const cursorPath = `${resolvedPath}.cursor`;
   fs.mkdirSync(path.dirname(resolvedPath), { recursive: true });
+  const cursors = new Map();
 
   const store = createEventStore({
     maxEvents,
@@ -81,11 +82,22 @@ function createFileEventStore({ path: filePath, maxEvents = DEFAULT_MAX_EVENTS }
     }
 
     try {
-      const cursor = JSON.parse(contents);
-      if (typeof cursor !== 'string') {
-        throw new TypeError('Cursor file must contain a JSON string');
+      const parsed = JSON.parse(contents);
+      let entries;
+      if (typeof parsed === 'string') {
+        entries = [[DEFAULT_CURSOR_KEY, parsed]];
+      } else if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        entries = Object.entries(parsed);
+        if (entries.some(([, cursor]) => typeof cursor !== 'string')) {
+          throw new TypeError('Cursor file object values must be JSON strings');
+        }
+      } else {
+        throw new TypeError('Cursor file must contain a JSON string or object');
       }
-      store.setCursor(cursor);
+      for (const [key, cursor] of entries) {
+        cursors.set(key, cursor);
+        store.setCursor(cursor, key);
+      }
     } catch (err) {
       logger.warn('Ignoring corrupt indexer cursor file', {
         path: cursorPath,
@@ -94,21 +106,27 @@ function createFileEventStore({ path: filePath, maxEvents = DEFAULT_MAX_EVENTS }
     }
   }
 
-  function setCursor(cursor) {
+  function setCursor(cursor, key = DEFAULT_CURSOR_KEY) {
+    const resolvedKey = key ?? DEFAULT_CURSOR_KEY;
+    const value = String(cursor);
+    const payload = Object.fromEntries(cursors);
+    payload[resolvedKey] = value;
     const temporaryPath = `${cursorPath}.${process.pid}.${randomUUID()}.tmp`;
     try {
-      fs.writeFileSync(temporaryPath, JSON.stringify(String(cursor)), 'utf8');
+      fs.writeFileSync(temporaryPath, JSON.stringify(payload), 'utf8');
       fs.renameSync(temporaryPath, cursorPath);
     } finally {
       if (fs.existsSync(temporaryPath)) {
         fs.unlinkSync(temporaryPath);
       }
     }
-    store.setCursor(cursor);
+    cursors.set(resolvedKey, value);
+    store.setCursor(value, resolvedKey);
   }
 
   function clear() {
     store.clear();
+    cursors.clear();
     fs.writeFileSync(resolvedPath, '', 'utf8');
     try {
       fs.unlinkSync(cursorPath);
