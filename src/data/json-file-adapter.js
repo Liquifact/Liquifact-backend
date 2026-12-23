@@ -176,7 +176,6 @@ class JsonFileAdapter extends MemoryAdapter {
     if (!this.filePath) {
       return;
     }
-      overdueNotifiedAt: inv.overdueNotifiedAt,
     const serializedInvoices = this.invoices.map(serializeInvoice);
 
     const serializedContributions = this.contributions.map((c) => ({

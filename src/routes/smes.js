@@ -147,10 +147,13 @@ router.post('/:id/review', requireAdminToken, mutatingLimiter, validate({ body: 
       code: 'INVALID_TRANSITION',
     });
   }
-  const emitter = require('../webhooks/emitter');
   const updated = updateSmeReview(req.params.id, nextStatus, {
     decision,
-    const eventByStatus = {
+    note: note || '',
+    reviewedAt: new Date().toISOString(),
+  });
+  const emitter = require('../webhooks/emitter');
+  const eventByStatus = {
     verified: 'sme.verified',
     rejected: 'sme.rejected',
     suspended: 'sme.suspended',
@@ -160,9 +163,6 @@ router.post('/:id/review', requireAdminToken, mutatingLimiter, validate({ body: 
     // No contactEmail / registrationNumber in webhook payloads
     emitter.emit(eventType, publicSme(updated, false));
   }
-    note: note || '',
-    reviewedAt: new Date().toISOString(),
-  });
   // Store only the note length: free-text review notes may contain PII.
   req.audit({
     action: 'sme.review',

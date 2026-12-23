@@ -285,8 +285,7 @@ async function attempt(wh, rawBody, eventId, signatureHeader, meta = {}) {
  * @param {string} rawBody serialised event envelope
  * @returns {Promise<void>}
  */
-function executeDelivery(wh, deliveryRecord, rawBody) {
-function executeDelivery(wh, deliveryRecord, rawBody, signatureHeader, { skipCircuitBreaker = false } = {}) {
+function executeDelivery(wh, deliveryRecord, rawBody, _signatureHeader, { skipCircuitBreaker = false } = {}) {
   let attemptCount = 0;
   const isProbe = !skipCircuitBreaker && wh.status === 'half-open';
   return webhookQueue.enqueue({
@@ -295,7 +294,6 @@ function executeDelivery(wh, deliveryRecord, rawBody, signatureHeader, { skipCir
     task: async () => {
       attemptCount++;
       const { header: signatureHeader, timestamp: signedAt } = signForAttempt(wh.secret, rawBody);
-      const result = await module.exports.attempt(wh, rawBody, deliveryRecord.eventId, signatureHeader);
       const result = await attempt(wh, rawBody, deliveryRecord.eventId, signatureHeader, {
         eventType: deliveryRecord.eventType,
         deliveryId: deliveryRecord.deliveryId,
@@ -516,7 +514,7 @@ function startListening() {
   emitter.on('sme.rejected', (sme) => dispatch('sme.rejected', sme));
   emitter.on('sme.suspended', (sme) => dispatch('sme.suspended', sme));
   emitter.on('invoice.refund_recorded', (invoice) => dispatch('invoice.refund_recorded', invoice));
-    dispatch(RECONCILIATION_DRIFT_EVENT, invoice));
+  emitter.on(RECONCILIATION_DRIFT_EVENT, (invoice) => dispatch(RECONCILIATION_DRIFT_EVENT, invoice));
   emitter.on('invoice.overdue', (invoice) => dispatch('invoice.overdue', invoice));
 }
 

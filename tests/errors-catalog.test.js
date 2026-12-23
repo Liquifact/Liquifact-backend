@@ -68,6 +68,43 @@ describe('error catalog', () => {
     expect(missing).toEqual([]);
   });
 
+  test('every error code passed to sendProblem in src/routes/*.js has a catalog entry', () => {
+    const routesDir = path.join(__dirname, '..', 'src', 'routes');
+    const routeFiles = fs.readdirSync(routesDir).filter((file) => file.endsWith('.js'));
+    const sendProblemRegex = /\bsendProblem\(\s*\w+\s*,\s*\w+\s*,\s*['"]([A-Z0-9_]+)['"]/g;
+
+    const foundCodes = new Set();
+    const missing = [];
+
+    for (const file of routeFiles) {
+      const source = fs.readFileSync(path.join(routesDir, file), 'utf8');
+      let match;
+      while ((match = sendProblemRegex.exec(source)) !== null) {
+        foundCodes.add(match[1]);
+        if (!ERROR_CATALOG[match[1]]) {
+          missing.push(`${file}: ${match[1]}`);
+        }
+      }
+    }
+
+    expect(foundCodes.has('RECONCILIATION_REPORT_NOT_FOUND')).toBe(true);
+    expect(foundCodes.has('NOT_ON_CHAIN')).toBe(true);
+    expect(missing).toEqual([]);
+  });
+
+  test('reconciliation catalog entries follow the catalog format', () => {
+    expect(ERROR_CATALOG.RECONCILIATION_REPORT_NOT_FOUND).toEqual({
+      title: 'Reconciliation Report Not Found',
+      status: 404,
+      description: expect.any(String),
+    });
+    expect(ERROR_CATALOG.NOT_ON_CHAIN).toEqual({
+      title: 'Invoice Not On Chain',
+      status: 409,
+      description: expect.any(String),
+    });
+  });
+
   test('invoice creation rejection codes resolve via GET /errors/:code', async () => {
     const expected = {
       DUPLICATE_INVOICE: 409,

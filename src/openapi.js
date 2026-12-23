@@ -443,7 +443,13 @@ const ReconciliationResult = {
       enum: ['in_sync', 'drift', 'missing_on_chain', 'error'],
     },
     code: { type: 'string', example: 'RPC_ERROR', description: 'Only present when status is error' },
-    detail: { type: 'string', description: 'Human-readable error detail (status=error only)' },
+    detail: {
+      type: 'string',
+      enum: ['RPC_TIMEOUT', 'RPC_ERROR'],
+      description:
+        'Short failure code (status=error only): RPC_TIMEOUT when the Soroban RPC read timed out, ' +
+        'RPC_ERROR for any other read failure. Raw RPC error messages are logged server-side and never returned.',
+    },
     mismatches: { type: 'array', items: Mismatch },
   },
   required: ['invoiceId', 'contractId', 'status', 'mismatches'],
@@ -528,13 +534,7 @@ const WebhookSubscription = {
       type: 'array',
       items: {
         type: 'string',
-        'invoice.escrow_linked',
-'invoice.document_uploaded',
-'sme.verified',
-'sme.rejected',
-'sme.suspended',
-        enum: ['invoice.created', 'invoice.funding_received', 'invoice.funded', 'invoice.settled', 'invoice.cancelled', 'invoice.refund_recorded', 'invoice.reconciliation_drift'],
-        enum: ['invoice.created', 'invoice.funding_received', 'invoice.funded', 'invoice.settled', 'invoice.cancelled', 'invoice.reconciliation_drift', 'invoice.overdue'],
+        enum: ['invoice.created', 'invoice.funding_received', 'invoice.funded', 'invoice.settled', 'invoice.cancelled', 'invoice.refund_recorded', 'invoice.reconciliation_drift', 'invoice.overdue'],
       },
     },
     status: { type: 'string', enum: ['enabled', 'disabled', 'half-open'] },
@@ -680,10 +680,6 @@ function applyApiKeySecurity(spec) {
     const extraCodes = existing403
       ? [...new Set(existing403.description.match(/\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b/g) || [])]
       : [];
-    const ownershipScoped =
-      path === '/api/invoices/{id}/cancel' ||
-      path === '/api/invoices/{id}/document' ||
-      path === '/api/invoices/{id}/document/meta';
     const forbiddenCodes = [
       ...new Set([
         'FORBIDDEN',
@@ -1936,13 +1932,13 @@ function createSpec(baseUrl) {
               description: 'Reconciliation result for the invoice',
               ...json(ReconciliationResult),
             },
-            404: { description: 'Invoice not found', ...json(ErrorBody) },
+            404: {
+              description: 'Invoice not found (code INVOICE_NOT_FOUND)',
+              ...problemJson({ $ref: '#/components/schemas/Problem' }),
+            },
             409: {
-              description: 'Invoice is not tracked on-chain (onChain: false)',
-              ...json({
-                type: 'object',
-                properties: { error: { type: 'string', example: 'NOT_ON_CHAIN' }, detail: { type: 'string' } },
-              }),
+              description: 'Invoice is not tracked on-chain, onChain: false (code NOT_ON_CHAIN)',
+              ...problemJson({ $ref: '#/components/schemas/Problem' }),
             },
           },
         },
@@ -1970,7 +1966,10 @@ function createSpec(baseUrl) {
               }),
             },
             401: { description: 'Missing or invalid admin token', ...json(ErrorBody) },
-            404: { description: 'No reconciliation report available', ...json(ErrorBody) },
+            404: {
+              description: 'No reconciliation report available (code RECONCILIATION_REPORT_NOT_FOUND)',
+              ...problemJson({ $ref: '#/components/schemas/Problem' }),
+            },
             503: { description: 'ADMIN_API_TOKEN is not configured on the server', ...json(ErrorBody) },
           },
         },
@@ -2181,10 +2180,9 @@ function createSpec(baseUrl) {
                 events: {
                   type: 'array',
                   items: {
-        type: 'string',
-        enum: ['invoice.created', 'invoice.funding_received', 'invoice.funded', 'invoice.settled', 'invoice.cancelled', 'invoice.refund_recorded', 'invoice.reconciliation_drift'],
-        enum: ['invoice.created', 'invoice.funding_received', 'invoice.funded', 'invoice.settled', 'invoice.cancelled', 'invoice.reconciliation_drift', 'invoice.overdue'],
-      },
+                    type: 'string',
+                    enum: ['invoice.created', 'invoice.funding_received', 'invoice.funded', 'invoice.settled', 'invoice.cancelled', 'invoice.refund_recorded', 'invoice.reconciliation_drift', 'invoice.overdue'],
+                  },
                   example: ['invoice.created', 'invoice.funded'],
                 },
               },

@@ -522,21 +522,6 @@ function loadConfig(env = process.env) {
   }
 
 
-  // Strict integer parser: invalid or out-of-range values fail startup instead
-  // of being silently coerced to a default.
-  const strictInt = (name, fallback, min, max = Number.POSITIVE_INFINITY) => {
-    const raw = env[name];
-    if (raw === undefined || raw === '') {
-      return fallback;
-    }
-    const value = Number(raw);
-    const rangeText = Number.isFinite(max) ? `between ${min} and ${max}` : `of at least ${min}`;
-    if (!Number.isInteger(value) || value < min || value > max) {
-      errors.push(`${name} must be an integer ${rangeText} (got "${raw}")`);
-      return fallback;
-    }
-    return value;
-  };
 
   // Strict boolean parser: only true/false/1/0 accepted, anything else fails startup.
   const strictBool = (name, fallback) => {

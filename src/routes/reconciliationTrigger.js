@@ -122,7 +122,7 @@ router.post('/run', requireCronSecret, async (req, res) => {
   }
 
   reconciliationInFlight = true;
-router.post('/run', requireCronSecret, async (req, res) => {
+
   try {
     const previousReport = typeof reconciliation.getLatestReport === 'function'
       ? reconciliation.getLatestReport()

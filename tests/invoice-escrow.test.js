@@ -9,7 +9,6 @@ const escrowReader = require('../src/routes/escrow');
 const { auditLog } = require('../src/audit/audit-log');
 const contractReader = require('../src/stellar/contract-reader');
 const { exactStroops, clearAllowlistCache } = require('../src/routes/invoices');
-const { auditLog } = require('../src/audit/audit-log');
 
 const INVESTOR_A = StrKey.encodeEd25519PublicKey(Buffer.alloc(32, 11));
 const INVESTOR_B = StrKey.encodeEd25519PublicKey(Buffer.alloc(32, 12));
