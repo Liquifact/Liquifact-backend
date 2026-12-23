@@ -1,5 +1,7 @@
 # Multi-Tenant Isolation Model
 
+> **Status: planned** — only the SME invoice ownership check described first is implemented today; the tenant-resolution middleware, row-level security, storage prefixes, and cache partitioning described below are planned.
+
 ## Invoice SME Ownership
 
 Invoices created by an API key retain the opaque key id in `createdBy`. The

@@ -228,8 +228,15 @@ describe('POST /api/internal/indexer/run — authentication', () => {
         .send({});
 
       expect(res.status).toBe(500);
-      expect(res.body.status).toBe(500);
-      expect(res.body.detail).toMatch(/rpc down/);
+      expect(res.headers['content-type']).toMatch(/application\/problem\+json/);
+      expect(res.body).toMatchObject({
+        status: 500,
+        code: 'INDEXER_RUN_FAILED',
+        title: 'Indexer Run Failed',
+        detail: 'The indexer run failed unexpectedly.',
+      });
+      expect(res.body.type).toMatch(/\/INDEXER_RUN_FAILED$/);
+      expect(JSON.stringify(res.body)).not.toMatch(/rpc down/);
 
       expect(stderrSpy).toHaveBeenCalled();
       const parsed = JSON.parse(stderrLines[stderrLines.length - 1]);

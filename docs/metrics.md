@@ -63,3 +63,9 @@ HTTP labels use Express route patterns (e.g. `/api/invoices/:id`) rather than ra
 | --- | --- | --- | --- |
 | `escrow_reconciliation_mismatches_total` | Counter | — | Total number of escrow reconciliation mismatches detected. |
 | `escrow_reconciliation_drift_alerts_total` | Counter | — | Total number of escrow reconciliation runs exceeding drift threshold. |
+
+### Maturity Sweep Metrics
+
+| Metric | Type | Labels | Description |
+| --- | --- | --- | --- |
+| `maturity_overdue_alerts_total` | Counter | — | Total number of `invoice.overdue` alerts emitted by the maturity sweep. |
