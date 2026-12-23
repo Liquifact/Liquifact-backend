@@ -30,6 +30,7 @@
  */
 
 const { decodeEvent } = require('./decode');
+const { defaultQuarantine } = require('./quarantine');
 const chainSync = require('../services/chain-sync');
 const { defaultStore } = require('./defaultEventStore');
 const { getRpcServer } = require('../stellar/rpc');
@@ -145,7 +146,7 @@ function cursorKeyForChunk(chunk, totalContracts) {
  * @param {number} opts.maxPages - Maximum pages to fetch for this chunk.
  * @returns {Promise<{ ingested: number, cursor: string | null, latestLedger: number }>}
  */
-async function indexChunk({ server, store, log, contractIds, cursorKey, maxPages }) {
+async function indexChunk({ server, store, quarantine = defaultQuarantine, log, contractIds, cursorKey, maxPages }) {
   let ingested = 0;
   let skipped = 0;
   let decodeFailures = 0;
@@ -233,6 +234,7 @@ async function indexChunk({ server, store, log, contractIds, cursorKey, maxPages
       } catch (err) {
         decodeFailures++;
         escrowIndexerEventsSkippedTotal.inc();
+        quarantine.record(raw, err, fallbackContractId);
         log.warn('Failed to decode event; skipping', {
           err: err?.message ?? String(err),
           eventId: raw?.id,
@@ -298,6 +300,7 @@ async function runOnce({
   maxPages = 5,
   server,
   store,
+  quarantine,
   contractId,
   data,
   log,
@@ -310,6 +313,7 @@ async function runOnce({
   try {
     const _server = server ?? buildRpcServer();
     const _store = store ?? defaultStore;
+    const _quarantine = quarantine ?? defaultQuarantine;
     const _log = log ?? logger;
     const _data = data ?? dataStore;
 
@@ -338,6 +342,7 @@ async function runOnce({
       const result = await indexChunk({
         server: _server,
         store: _store,
+        quarantine: _quarantine,
         log: _log,
         contractIds: chunk,
         cursorKey,
