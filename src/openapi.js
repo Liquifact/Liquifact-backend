@@ -94,6 +94,15 @@ const LinkError = {
   },
 };
 
+/** Optional admin override body for settle/cancel on escrow-linked invoices. */
+const ForceTransitionRequest = {
+  type: 'object',
+  properties: {
+    force: { type: 'boolean', description: 'Admin override: bypasses the on-chain escrow state check. Requires a non-empty `reason`.' },
+    reason: { type: 'string', description: 'Audited reason explaining why the on-chain check was bypassed.' },
+  },
+};
+
 const InvestorPosition = {
   type: 'object',
   required: [
@@ -819,6 +828,7 @@ function createSpec(baseUrl) {
         FundRequest,
         FundResponse,
         Escrow,
+        ForceTransitionRequest,
         LinkError,
         InvestorPosition,
         Refund,
@@ -1172,12 +1182,24 @@ function createSpec(baseUrl) {
         post: {
           tags: ['Invoices'],
           summary: 'Mark a fully funded invoice as settled',
-          description: 'Every attempt, accepted or rejected, is recorded in the audit log as `invoice.settle`. Settling also records one payout allocation per investor; see `/api/invoices/{id}/payouts`.',
+          description:
+            'Every attempt, accepted or rejected, is recorded in the audit log as `invoice.settle`. Settling also records one payout allocation per investor; see `/api/invoices/{id}/payouts`. ' +
+            'When the invoice is linked to an escrow contract, the on-chain escrow state is read via `get_escrow` and decoded: settling requires the escrow to be settled on-chain. ' +
+            'An admin may bypass this with `{ "force": true, "reason": "..." }`; the bypass is audited alongside the on-chain status. ' +
+            'RPC failures return 503 ESCROW_READ_FAILED.',
           parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          requestBody: { ...json(ForceTransitionRequest) },
           responses: {
             200: { description: 'Invoice settled', ...json({ type: 'object', properties: { data: Invoice } }) },
             404: { description: 'Not found', ...json(ErrorBody) },
-            409: { description: 'Invoice not funded', ...json(ErrorBody) },
+            409: {
+              description: 'Invoice not funded, or the linked escrow is not settled on-chain (ESCROW_STATE_MISMATCH)',
+              ...json(ErrorBody),
+            },
+            503: {
+              description: 'Linked escrow could not be read from Soroban RPC (ESCROW_READ_FAILED)',
+              ...problemJson({ $ref: '#/components/schemas/Problem' }),
+            },
           },
         },
       },
@@ -1187,13 +1209,24 @@ function createSpec(baseUrl) {
           summary: 'Cancel an open or funded invoice',
           description:
             'Every attempt, accepted or rejected, is recorded in the audit log as `invoice.cancel`. ' +
-            'Records one pending refund per investor, each audited as `invoice.refund.record` and emitted as `invoice.refund_recorded`.',
+            'Records one pending refund per investor, each audited as `invoice.refund.record` and emitted as `invoice.refund_recorded`. ' +
+            'When the invoice is linked to an escrow contract, the on-chain escrow state is read via `get_escrow` and decoded: cancelling requires the escrow to be cancelled on-chain, ' +
+            'or open with zero funded amount. An admin or the SME owner may bypass this with `{ "force": true, "reason": "..." }`; the bypass is audited alongside the on-chain status. ' +
+            'RPC failures return 503 ESCROW_READ_FAILED.',
           parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          requestBody: { ...json(ForceTransitionRequest) },
           responses: {
             200: { description: 'Invoice cancelled', ...json({ type: 'object', properties: { data: Invoice } }) },
             403: { description: 'NOT_INVOICE_OWNER', ...problemJson({ $ref: '#/components/schemas/NotInvoiceOwnerProblem' }) },
             404: { description: 'Not found', ...json(ErrorBody) },
-            409: { description: 'Invoice not cancellable', ...json(ErrorBody) },
+            409: {
+              description: 'Invoice not cancellable, or the linked escrow is not cancellable on-chain (ESCROW_STATE_MISMATCH)',
+              ...json(ErrorBody),
+            },
+            503: {
+              description: 'Linked escrow could not be read from Soroban RPC (ESCROW_READ_FAILED)',
+              ...problemJson({ $ref: '#/components/schemas/Problem' }),
+            },
           },
         },
       },
