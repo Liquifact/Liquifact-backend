@@ -614,6 +614,8 @@ const API_KEY_OPERATIONS = [
   ['/api/invoices/{id}/settle', 'post', ['admin']],
   ['/api/invoices/{id}/cancel', 'post', ['sme', 'admin']],
   ['/api/invoices/{id}/document', 'post', ['sme', 'admin']],
+  ['/api/invoices/{id}/document', 'get', ['sme', 'investor', 'admin']],
+  ['/api/invoices/{id}/document/meta', 'get', ['sme', 'investor', 'admin']],
   ['/api/escrow/attestations/verify', 'post', ['sme', 'investor', 'admin']],
   ['/api/smes', 'post', ['sme', 'admin']],
 ];
@@ -638,7 +640,10 @@ function applyApiKeySecurity(spec) {
     const extraCodes = existing403
       ? [...new Set(existing403.description.match(/\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b/g) || [])]
       : [];
-    const ownershipScoped = path === '/api/invoices/{id}/cancel' || path === '/api/invoices/{id}/document';
+    const ownershipScoped =
+      path === '/api/invoices/{id}/cancel' ||
+      path === '/api/invoices/{id}/document' ||
+      path === '/api/invoices/{id}/document/meta';
     const forbiddenCodes = [
       ...new Set([
         'FORBIDDEN',
@@ -759,6 +764,30 @@ function createSpec(baseUrl) {
             ledger: { type: 'integer' },
             createdAt: { type: 'string', format: 'date-time' },
             decoded: { type: 'object' },
+          },
+        },
+        QuarantinedEscrowEvent: {
+          type: 'object',
+          required: ['id', 'ledger', 'txHash', 'contractId', 'error', 'quarantinedAt'],
+          properties: {
+            id: { type: 'string', description: 'Raw Soroban event id.' },
+            ledger: { type: 'integer', description: 'Ledger sequence of the failed event.' },
+            ledgerClosedAt: { type: 'string', description: 'ISO-8601 ledger close timestamp.' },
+            txHash: { type: 'string', description: 'Originating transaction hash.' },
+            contractId: { type: 'string', description: 'Originating escrow contract id.' },
+            error: { type: 'string', description: 'Error message thrown by decodeEvent().' },
+            topic: {
+              type: 'array',
+              nullable: true,
+              items: { type: 'string', nullable: true },
+              description: 'Raw event topics serialized as base64 XDR.',
+            },
+            value: {
+              type: 'string',
+              nullable: true,
+              description: 'Raw event value serialized as base64 XDR.',
+            },
+            quarantinedAt: { type: 'string', format: 'date-time', description: 'Timestamp when the event was quarantined.' },
           },
         },
         EscrowState,
@@ -1418,6 +1447,69 @@ function createSpec(baseUrl) {
                 },
               }),
             },
+          },
+        },
+      },
+
+      '/api/escrow/events/quarantine': {
+        get: {
+          tags: ['Escrow'],
+          summary: 'List quarantined undecodable escrow events (admin)',
+          description: 'Returns raw escrow events that failed to decode during indexing. Bounded list with cursor-based pagination. Requires admin bearer token.',
+          security: adminSecurity,
+          parameters: [
+            { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 200, default: 50, description: 'Maximum number of quarantined events to return (1-200).' } },
+            { name: 'after', in: 'query', schema: { type: 'string', description: 'Return quarantined events after this event id (cursor-based pagination).' } },
+          ],
+          responses: {
+            200: {
+              description: 'Paginated list of quarantined escrow events',
+              ...json({
+                type: 'object',
+                required: ['data', 'nextCursor', 'total'],
+                properties: {
+                  data: {
+                    type: 'array',
+                    items: { $ref: '#/components/schemas/QuarantinedEscrowEvent' },
+                  },
+                  nextCursor: { type: 'string', nullable: true },
+                  total: { type: 'integer' },
+                },
+              }),
+            },
+            400: { description: 'Invalid query parameter or cursor', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
+            401: { description: 'Admin token required', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
+            503: { description: 'Admin API not configured', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
+          },
+        },
+      },
+
+      '/api/escrow/events/quarantine/{id}/retry': {
+        post: {
+          tags: ['Escrow'],
+          summary: 'Retry decoding a quarantined escrow event (admin)',
+          description: 'Attempts to re-decode a quarantined raw escrow event. On success, appends the decoded event to the event store, syncs invoice state, and removes the entry from quarantine. Requires admin bearer token.',
+          security: adminSecurity,
+          parameters: [
+            { name: 'id', in: 'path', required: true, schema: { type: 'string' }, description: 'Quarantined event id.' },
+          ],
+          responses: {
+            200: {
+              description: 'Event decoded and ingested',
+              ...json({
+                type: 'object',
+                required: ['retried', 'appended', 'event'],
+                properties: {
+                  retried: { type: 'boolean' },
+                  appended: { type: 'boolean' },
+                  event: { $ref: '#/components/schemas/DecodedEscrowEvent' },
+                },
+              }),
+            },
+            401: { description: 'Admin token required', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
+            404: { description: 'Quarantined event not found', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
+            422: { description: 'Event still failed to decode', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
+            503: { description: 'Admin API not configured', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
           },
         },
       },
