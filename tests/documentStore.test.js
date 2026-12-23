@@ -1,22 +1,86 @@
 'use strict';
 
-const { createDocumentStore } = require('../src/data/documentStore');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const crypto = require('crypto');
+const { createDocumentStore, createFileDocumentStore } = require('../src/data/documentStore');
+const { loadConfig } = require('../src/config');
 
-describe('DocumentStore', () => {
-  let store;
+const createBuffer = (id) => Buffer.from(`%PDF-1.4\npdf-content-${id}\n%%EOF`);
 
-  const createMeta = (id) => ({
-    sha256Hex: `sha-${id}`,
-    sizeBytes: 100,
-    uploadedAt: new Date().toISOString(),
-    originalName: `invoice-${id}.pdf`,
-  });
+const createMeta = (id, buf = createBuffer(id)) => ({
+  sha256Hex: crypto.createHash('sha256').update(buf).digest('hex'),
+  sizeBytes: buf.length,
+  uploadedAt: new Date().toISOString(),
+  originalName: `invoice-${id}.pdf`,
+});
 
-  const createBuffer = (id) => Buffer.from(`pdf-content-${id}`);
+function runSharedDocumentStoreSuite(name, makeStore) {
+  describe(`${name} (shared DocumentStore contract)`, () => {
+    let store;
+    let cleanup;
 
-  beforeEach(() => {
-    store = createDocumentStore({ maxDocs: 3 });
-  });
+    beforeEach(() => {
+      const created = makeStore({ maxDocs: 3 });
+      store = created.store;
+      cleanup = created.cleanup;
+    });
+
+    afterEach(() => {
+      if (cleanup) { cleanup(); }
+    });
+
+    describe('LRU eviction order', () => {
+      test('evicts least-recently-used entry when capacity is reached', () => {
+        store.save('INV_0001', createMeta('1'), createBuffer('1'));
+        store.save('INV_0002', createMeta('2'), createBuffer('2'));
+        store.save('INV_0003', createMeta('3'), createBuffer('3'));
+
+        expect(store.size()).toBe(3);
+
+        const evicted = store.save('INV_0004', createMeta('4'), createBuffer('4'));
+        expect(evicted).toBe(true);
+        expect(store.size()).toBe(3);
+        expect(store.has('INV_0001')).toBe(false);
+        expect(store.has('INV_0002')).toBe(true);
+        expect(store.has('INV_0003')).toBe(true);
+        expect(store.has('INV_0004')).toBe(true);
+      });
+
+      test('evicts correct entry with maxDocs=2', () => {
+        const small = makeStore({ maxDocs: 2 });
+        try {
+          small.store.save('INV_0001', createMeta('1'), createBuffer('1'));
+          small.store.save('INV_0002', createMeta('2'), createBuffer('2'));
+
+          expect(small.store.size()).toBe(2);
+
+          small.store.save('INV_0003', createMeta('3'), createBuffer('3'));
+          expect(small.store.size()).toBe(2);
+          expect(small.store.has('INV_0001')).toBe(false);
+          expect(small.store.has('INV_0002')).toBe(true);
+          expect(small.store.has('INV_0003')).toBe(true);
+        } finally {
+          if (small.cleanup) { small.cleanup(); }
+        }
+      });
+
+      test('evicts in LRU order when multiple saves occur', () => {
+        store.save('INV_0001', createMeta('1'), createBuffer('1'));
+        store.save('INV_0002', createMeta('2'), createBuffer('2'));
+        store.save('INV_0003', createMeta('3'), createBuffer('3'));
+
+        store.getMeta('INV_0001');
+
+        store.save('INV_0004', createMeta('4'), createBuffer('4'));
+        expect(store.size()).toBe(3);
+        expect(store.has('INV_0001')).toBe(true);
+        expect(store.has('INV_0002')).toBe(false);
+        expect(store.has('INV_0003')).toBe(true);
+        expect(store.has('INV_0004')).toBe(true);
+      });
+    });
 
   describe('LRU eviction order', () => {
     test('evicts least-recently-used entry when capacity is reached', () => {
@@ -35,15 +99,64 @@ describe('DocumentStore', () => {
       expect(store.has('inv-2')).toBe(true);
       expect(store.has('inv-3')).toBe(true);
       expect(store.has('inv-4')).toBe(true);
+    describe('read operations promote recency', () => {
+      test('getMeta refreshes recency and prevents eviction', () => {
+        store.save('INV_0001', createMeta('1'), createBuffer('1'));
+        store.save('INV_0002', createMeta('2'), createBuffer('2'));
+        store.save('INV_0003', createMeta('3'), createBuffer('3'));
+
+        const meta = store.getMeta('INV_0001');
+        expect(meta).toBeDefined();
+
+        store.save('INV_0004', createMeta('4'), createBuffer('4'));
+        expect(store.has('INV_0001')).toBe(true);
+        expect(store.has('INV_0002')).toBe(false);
+        expect(store.has('INV_0003')).toBe(true);
+        expect(store.has('INV_0004')).toBe(true);
+      });
+
+      test('getBuffer refreshes recency and prevents eviction', () => {
+        store.save('INV_0001', createMeta('1'), createBuffer('1'));
+        store.save('INV_0002', createMeta('2'), createBuffer('2'));
+        store.save('INV_0003', createMeta('3'), createBuffer('3'));
+
+        const buffer = store.getBuffer('INV_0001');
+        expect(buffer).toEqual(createBuffer('1'));
+
+        store.save('INV_0004', createMeta('4'), createBuffer('4'));
+        expect(store.has('INV_0001')).toBe(true);
+        expect(store.has('INV_0002')).toBe(false);
+        expect(store.has('INV_0003')).toBe(true);
+        expect(store.has('INV_0004')).toBe(true);
+      });
+
+      test('multiple reads maintain correct LRU order', () => {
+        store.save('INV_0001', createMeta('1'), createBuffer('1'));
+        store.save('INV_0002', createMeta('2'), createBuffer('2'));
+        store.save('INV_0003', createMeta('3'), createBuffer('3'));
+
+        store.getMeta('INV_0002');
+        store.getBuffer('INV_0003');
+
+        store.save('INV_0004', createMeta('4'), createBuffer('4'));
+        expect(store.has('INV_0001')).toBe(false);
+        expect(store.has('INV_0002')).toBe(true);
+        expect(store.has('INV_0003')).toBe(true);
+        expect(store.has('INV_0004')).toBe(true);
+      });
     });
 
-    test('evicts correct entry with maxDocs=2', () => {
-      const smallStore = createDocumentStore({ maxDocs: 2 });
+    describe('save() with existing id', () => {
+      test('save of existing id does not evict another entry', () => {
+        store.save('INV_0001', createMeta('1'), createBuffer('1'));
+        store.save('INV_0002', createMeta('2'), createBuffer('2'));
+        store.save('INV_0003', createMeta('3'), createBuffer('3'));
 
-      smallStore.save('inv-1', createMeta('1'), createBuffer('1'));
-      smallStore.save('inv-2', createMeta('2'), createBuffer('2'));
+        expect(store.size()).toBe(3);
 
-      expect(smallStore.size()).toBe(2);
+        const evicted = store.save('INV_0002', createMeta('2-updated'), createBuffer('2-updated'));
+        expect(evicted).toBe(false);
+        expect(store.size()).toBe(3);
 
       // Add third entry, should evict inv-1
       const evicted = smallStore.save('inv-3', createMeta('3'), createBuffer('3'));
@@ -53,152 +166,145 @@ describe('DocumentStore', () => {
       expect(smallStore.has('inv-2')).toBe(true);
       expect(smallStore.has('inv-3')).toBe(true);
     });
+        expect(store.has('INV_0001')).toBe(true);
+        expect(store.has('INV_0002')).toBe(true);
+        expect(store.has('INV_0003')).toBe(true);
 
-    test('evicts in LRU order when multiple saves occur', () => {
-      store.save('inv-1', createMeta('1'), createBuffer('1'));
-      store.save('inv-2', createMeta('2'), createBuffer('2'));
-      store.save('inv-3', createMeta('3'), createBuffer('3'));
+        const meta = store.getMeta('INV_0002');
+        expect(meta.originalName).toBe('invoice-2-updated.pdf');
+      });
 
-      // Access inv-1 to make it most recently used
-      store.getMeta('inv-1');
+      test('save of existing id promotes it to most-recently-used', () => {
+        store.save('INV_0001', createMeta('1'), createBuffer('1'));
+        store.save('INV_0002', createMeta('2'), createBuffer('2'));
+        store.save('INV_0003', createMeta('3'), createBuffer('3'));
 
-      // Add new entry, should evict inv-2 (now LRU)
-      store.save('inv-4', createMeta('4'), createBuffer('4'));
-      expect(store.size()).toBe(3);
-      expect(store.has('inv-1')).toBe(true);
-      expect(store.has('inv-2')).toBe(false);
-      expect(store.has('inv-3')).toBe(true);
-      expect(store.has('inv-4')).toBe(true);
-    });
-  });
+        store.save('INV_0001', createMeta('1-updated'), createBuffer('1-updated'));
 
-  describe('read operations promote recency', () => {
-    test('getMeta refreshes recency and prevents eviction', () => {
-      store.save('inv-1', createMeta('1'), createBuffer('1'));
-      store.save('inv-2', createMeta('2'), createBuffer('2'));
-      store.save('inv-3', createMeta('3'), createBuffer('3'));
-
-      // Read inv-1 to promote it
-      const meta = store.getMeta('inv-1');
-      expect(meta).toBeDefined();
-
-      // Add new entry, should evict inv-2 (not inv-1)
-      store.save('inv-4', createMeta('4'), createBuffer('4'));
-      expect(store.has('inv-1')).toBe(true);
-      expect(store.has('inv-2')).toBe(false);
-      expect(store.has('inv-3')).toBe(true);
-      expect(store.has('inv-4')).toBe(true);
+        store.save('INV_0004', createMeta('4'), createBuffer('4'));
+        expect(store.has('INV_0001')).toBe(true);
+        expect(store.has('INV_0002')).toBe(false);
+        expect(store.has('INV_0003')).toBe(true);
+        expect(store.has('INV_0004')).toBe(true);
+      });
     });
 
-    test('getBuffer refreshes recency and prevents eviction', () => {
-      store.save('inv-1', createMeta('1'), createBuffer('1'));
-      store.save('inv-2', createMeta('2'), createBuffer('2'));
-      store.save('inv-3', createMeta('3'), createBuffer('3'));
+    describe('clear and size', () => {
+      test('size returns correct count', () => {
+        expect(store.size()).toBe(0);
 
-      // Read inv-1 buffer to promote it
-      const buffer = store.getBuffer('inv-1');
-      expect(buffer).toBeDefined();
-
-      // Add new entry, should evict inv-2 (not inv-1)
-      store.save('inv-4', createMeta('4'), createBuffer('4'));
-      expect(store.has('inv-1')).toBe(true);
-      expect(store.has('inv-2')).toBe(false);
-      expect(store.has('inv-3')).toBe(true);
-      expect(store.has('inv-4')).toBe(true);
-    });
-
-    test('multiple reads maintain correct LRU order', () => {
-      store.save('inv-1', createMeta('1'), createBuffer('1'));
-      store.save('inv-2', createMeta('2'), createBuffer('2'));
-      store.save('inv-3', createMeta('3'), createBuffer('3'));
-
-      // Read inv-2 and inv-3 to promote them
-      store.getMeta('inv-2');
-      store.getBuffer('inv-3');
-
-      // inv-1 is now LRU
-      store.save('inv-4', createMeta('4'), createBuffer('4'));
-      expect(store.has('inv-1')).toBe(false);
-      expect(store.has('inv-2')).toBe(true);
-      expect(store.has('inv-3')).toBe(true);
-      expect(store.has('inv-4')).toBe(true);
-    });
-  });
-
-  describe('save() with existing id', () => {
-    test('save of existing id does not evict another entry', () => {
-      store.save('inv-1', createMeta('1'), createBuffer('1'));
-      store.save('inv-2', createMeta('2'), createBuffer('2'));
-      store.save('inv-3', createMeta('3'), createBuffer('3'));
-
-      expect(store.size()).toBe(3);
+        store.save('INV_0001', createMeta('1'), createBuffer('1'));
+        expect(store.size()).toBe(1);
 
       // Update existing entry - should not evict
       const evicted = store.save('inv-2', createMeta('2-updated'), createBuffer('2-updated'));
       expect(evicted).toBeNull();
       expect(store.size()).toBe(3);
+        store.save('INV_0002', createMeta('2'), createBuffer('2'));
+        expect(store.size()).toBe(2);
 
-      // All entries should still exist
-      expect(store.has('inv-1')).toBe(true);
-      expect(store.has('inv-2')).toBe(true);
-      expect(store.has('inv-3')).toBe(true);
+        store.save('INV_0003', createMeta('3'), createBuffer('3'));
+        expect(store.size()).toBe(3);
+      });
 
-      // Verify the entry was updated
-      const meta = store.getMeta('inv-2');
-      expect(meta.originalName).toBe('invoice-2-updated.pdf');
+      test('clear removes all entries', () => {
+        store.save('INV_0001', createMeta('1'), createBuffer('1'));
+        store.save('INV_0002', createMeta('2'), createBuffer('2'));
+        store.save('INV_0003', createMeta('3'), createBuffer('3'));
+
+        expect(store.size()).toBe(3);
+
+        store.clear();
+        expect(store.size()).toBe(0);
+        expect(store.has('INV_0001')).toBe(false);
+        expect(store.has('INV_0002')).toBe(false);
+        expect(store.has('INV_0003')).toBe(false);
+      });
+
+      test('clear allows new saves after eviction capacity', () => {
+        store.save('INV_0001', createMeta('1'), createBuffer('1'));
+        store.save('INV_0002', createMeta('2'), createBuffer('2'));
+        store.save('INV_0003', createMeta('3'), createBuffer('3'));
+
+        store.clear();
+
+        const evicted = store.save('INV_0004', createMeta('4'), createBuffer('4'));
+        expect(evicted).toBe(false);
+        expect(store.size()).toBe(1);
+      });
     });
 
-    test('save of existing id promotes it to most-recently-used', () => {
-      store.save('inv-1', createMeta('1'), createBuffer('1'));
-      store.save('inv-2', createMeta('2'), createBuffer('2'));
-      store.save('inv-3', createMeta('3'), createBuffer('3'));
+    describe('remove operation', () => {
+      test('remove deletes specific entry', () => {
+        store.save('INV_0001', createMeta('1'), createBuffer('1'));
+        store.save('INV_0002', createMeta('2'), createBuffer('2'));
+        store.save('INV_0003', createMeta('3'), createBuffer('3'));
 
-      // Update inv-1 to promote it
-      store.save('inv-1', createMeta('1-updated'), createBuffer('1-updated'));
+        store.remove('INV_0002');
+        expect(store.size()).toBe(2);
+        expect(store.has('INV_0001')).toBe(true);
+        expect(store.has('INV_0002')).toBe(false);
+        expect(store.has('INV_0003')).toBe(true);
+      });
 
-      // Add new entry, should evict inv-2 (not inv-1)
-      store.save('inv-4', createMeta('4'), createBuffer('4'));
-      expect(store.has('inv-1')).toBe(true);
-      expect(store.has('inv-2')).toBe(false);
-      expect(store.has('inv-3')).toBe(true);
-      expect(store.has('inv-4')).toBe(true);
+      test('remove of non-existent entry is safe', () => {
+        store.save('INV_0001', createMeta('1'), createBuffer('1'));
+        expect(store.size()).toBe(1);
+
+        store.remove('INV_9999');
+        expect(store.size()).toBe(1);
+      });
+    });
+
+    describe('has operation', () => {
+      test('has returns true for existing entries', () => {
+        store.save('INV_0001', createMeta('1'), createBuffer('1'));
+        expect(store.has('INV_0001')).toBe(true);
+        expect(store.has('INV_9999')).toBe(false);
+      });
+    });
+
+    describe('getMeta and getBuffer return null for missing entries', () => {
+      test('getMeta returns null for missing entry', () => {
+        expect(store.getMeta('INV_9999')).toBeNull();
+      });
+
+      test('getBuffer returns null for missing entry', () => {
+        expect(store.getBuffer('INV_9999')).toBeNull();
+      });
     });
   });
+}
 
-  describe('clear and size', () => {
-    test('size returns correct count', () => {
-      expect(store.size()).toBe(0);
+runSharedDocumentStoreSuite('MemoryDocumentStore', ({ maxDocs }) => ({
+  store: createDocumentStore({ maxDocs }),
+}));
 
-      store.save('inv-1', createMeta('1'), createBuffer('1'));
-      expect(store.size()).toBe(1);
+runSharedDocumentStoreSuite('FileDocumentStore', ({ maxDocs }) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'liquifact-docstore-'));
+  return {
+    store: createFileDocumentStore({ dir, maxDocs }),
+    cleanup: () => fs.rmSync(dir, { recursive: true, force: true }),
+  };
+});
 
-      store.save('inv-2', createMeta('2'), createBuffer('2'));
-      expect(store.size()).toBe(2);
+describe('FileDocumentStore durability, integrity, and security', () => {
+  let dir;
 
-      store.save('inv-3', createMeta('3'), createBuffer('3'));
-      expect(store.size()).toBe(3);
-    });
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'liquifact-docstore-'));
+  });
 
-    test('clear removes all entries', () => {
-      store.save('inv-1', createMeta('1'), createBuffer('1'));
-      store.save('inv-2', createMeta('2'), createBuffer('2'));
-      store.save('inv-3', createMeta('3'), createBuffer('3'));
+  afterEach(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
 
-      expect(store.size()).toBe(3);
+  test('uploaded PDFs are downloadable after store re-instantiation', () => {
+    const buf = createBuffer('persist');
+    const meta = createMeta('persist', buf);
 
-      store.clear();
-      expect(store.size()).toBe(0);
-      expect(store.has('inv-1')).toBe(false);
-      expect(store.has('inv-2')).toBe(false);
-      expect(store.has('inv-3')).toBe(false);
-    });
-
-    test('clear allows new saves after eviction capacity', () => {
-      store.save('inv-1', createMeta('1'), createBuffer('1'));
-      store.save('inv-2', createMeta('2'), createBuffer('2'));
-      store.save('inv-3', createMeta('3'), createBuffer('3'));
-
-      store.clear();
+    const store1 = createFileDocumentStore({ dir });
+    store1.save('INV_0042', meta, buf);
 
       // Should be able to add new entries without eviction
       const evicted = store.save('inv-4', createMeta('4'), createBuffer('4'));
@@ -238,31 +344,56 @@ describe('DocumentStore', () => {
       expect(store.has('inv-2')).toBe(false);
       expect(store.has('inv-3')).toBe(true);
     });
+    // Verify on-disk layout: <sha256>.pdf and <invoiceId>.json
+    expect(fs.existsSync(path.join(dir, `${meta.sha256Hex}.pdf`))).toBe(true);
+    expect(fs.existsSync(path.join(dir, 'INV_0042.json'))).toBe(true);
 
-    test('remove of non-existent entry is safe', () => {
-      store.save('inv-1', createMeta('1'), createBuffer('1'));
-      expect(store.size()).toBe(1);
-
-      store.remove('inv-nonexistent');
-      expect(store.size()).toBe(1);
-    });
+    // Re-instantiate store pointing at the same directory (simulating restart)
+    const store2 = createFileDocumentStore({ dir });
+    expect(store2.size()).toBe(1);
+    expect(store2.has('INV_0042')).toBe(true);
+    expect(store2.getMeta('INV_0042')).toEqual(meta);
+    expect(store2.getBuffer('INV_0042')).toEqual(buf);
   });
 
-  describe('has operation', () => {
-    test('has returns true for existing entries', () => {
-      store.save('inv-1', createMeta('1'), createBuffer('1'));
-      expect(store.has('inv-1')).toBe(true);
-      expect(store.has('inv-nonexistent')).toBe(false);
-    });
+  test('refuses to serve a tampered PDF whose hash does not match metadata', () => {
+    const buf = createBuffer('original');
+    const meta = createMeta('original', buf);
+
+    const store = createFileDocumentStore({ dir });
+    store.save('INV_0099', meta, buf);
+
+    // Tamper with the PDF bytes on disk
+    const pdfPath = path.join(dir, `${meta.sha256Hex}.pdf`);
+    fs.writeFileSync(pdfPath, Buffer.from('%PDF-1.4\ntampered-bytes\n%%EOF'));
+
+    expect(store.getBuffer('INV_0099')).toBeNull();
   });
 
-  describe('getMeta and getBuffer return null for missing entries', () => {
-    test('getMeta returns null for missing entry', () => {
-      expect(store.getMeta('inv-nonexistent')).toBeNull();
-    });
+  test.each([
+    '../etc/passwd',
+    '..\\windows\\system32',
+    'INV/0001',
+    'INV_0001/../other',
+    '',
+    'inv-with-hyphen',
+  ])('rejects path-traversal or invalid invoice id: %s', (badId) => {
+    const store = createFileDocumentStore({ dir });
+    const buf = createBuffer('1');
+    const meta = createMeta('1', buf);
 
-    test('getBuffer returns null for missing entry', () => {
-      expect(store.getBuffer('inv-nonexistent')).toBeNull();
-    });
+    expect(() => store.save(badId, meta, buf)).toThrow(/Invalid invoice ID/);
+    expect(() => store.getMeta(badId)).toThrow(/Invalid invoice ID/);
+    expect(() => store.getBuffer(badId)).toThrow(/Invalid invoice ID/);
+    expect(() => store.has(badId)).toThrow(/Invalid invoice ID/);
+    expect(() => store.remove(badId)).toThrow(/Invalid invoice ID/);
+  });
+
+  test('config defaults documentStoreDir to null and parses DOCUMENT_STORE_DIR when set', () => {
+    const defaultCfg = loadConfig({});
+    expect(defaultCfg.documentStoreDir).toBeNull();
+
+    const diskCfg = loadConfig({ DOCUMENT_STORE_DIR: dir });
+    expect(diskCfg.documentStoreDir).toBe(dir);
   });
 });
