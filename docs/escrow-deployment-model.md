@@ -1,5 +1,7 @@
 # Escrow Deployment Model
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 This document describes how the `POST /api/invest/fund-invoice` endpoint interacts with the on-chain `LiquifactEscrow` Soroban contract, and how to configure and operate each signing mode safely.
 
 ---

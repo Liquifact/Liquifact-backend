@@ -1,5 +1,7 @@
 # Bounty contract compatibility
 
+> **Status: planned** — the `contracts/` crate referenced here is not present in this backend repository; keep this as a planned/compatibility reference until the contract code or submodule is included.
+
 `contracts/src/lib.rs` implements the existing `BountyContract` scaffold. Its
 interface is separate from the intended invoice-based `LiquifactEscrow` described
 in [the escrow integration overview](escrow-integration-overview.md). This fix

@@ -541,9 +541,9 @@ describe('Central Invoice State Machine (src/domain/invoice-state.js)', () => {
     });
   });
 
-  describe('docs/invoice-states.md consistency', () => {
+  describe('docs/invoice-state.md consistency', () => {
     test('documents every status, action, transition, and terminal state from the table', () => {
-      const docPath = path.join(__dirname, '..', 'docs', 'invoice-states.md');
+      const docPath = path.join(__dirname, '..', 'docs', 'invoice-state.md');
       const doc = fs.readFileSync(docPath, 'utf8');
 
       expect(doc).toContain('src/domain/invoice-state.js');

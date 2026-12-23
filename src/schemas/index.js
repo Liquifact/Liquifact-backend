@@ -77,6 +77,7 @@ const ListInvoicesQuery = registry.register(
       dueBefore: z.string().optional().openapi({ format: 'date' }),
       dueAfter: z.string().optional().openapi({ format: 'date' }),
       onChain: z.enum(['true', 'false']).optional(),
+      overdue: z.enum(['true', 'false']).optional().openapi({ description: 'true matches only funded invoices past their due date; false matches all others' }),
       sort: z.string().optional(),
     })
     .strict()
@@ -214,6 +215,8 @@ const Invoice = registry.register(
       yieldBps: z.number().int().openapi({ example: 800 }),
       dueDate: z.string().openapi({ format: 'date', example: '2027-01-17' }),
       status: z.enum(STATUSES),
+      overdue: z.boolean().openapi({ description: 'True only for funded invoices whose dueDate is before today UTC; settled and cancelled are never overdue', example: false, readOnly: true }),
+      daysOverdue: z.number().int().min(0).openapi({ description: 'Whole UTC days past due for funded invoices; 0 otherwise', example: 0, readOnly: true }),
       allowedActions: z
         .array(z.enum(ACTIONS))
         .openapi({
