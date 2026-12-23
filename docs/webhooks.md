@@ -114,6 +114,26 @@ During a secret rotation grace window the header has **two** v1 values, new firs
 ### Secret Management
 Webhook secrets are configured per tenant. Store this secret securely. The backend will not emit webhooks if the secret is not configured or is empty.
 
+### Updating a subscription
+
+`PATCH /api/webhooks/:id` (admin bearer token required) changes a subscription
+without recreating it. Send `url` and/or `events`:
+
+```bash
+curl -X PATCH -H "Authorization: Bearer <ADMIN_API_TOKEN>" \
+  -H "Content-Type: application/json" \
+  -d '{"events":["invoice.created","invoice.funded"]}' \
+  https://api.example.com/api/webhooks/wh_a1b2c3d4e5f6a7b8
+```
+
+- The subscription id, signing secret and existing delivery records are kept.
+- `events` must be a non-empty array of supported event names; duplicates are
+  removed. Unknown values return `400`.
+- A new `url` is re-validated with the same SSRF rules as registration. URLs
+  resolving to private/reserved addresses return `400`, and the pinned IP and
+  Host used for delivery are refreshed.
+- An empty body (neither `url` nor `events`) returns `400`.
+
 ### Code Example (Node.js)
 
 ```javascript

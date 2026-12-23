@@ -33,6 +33,7 @@ const MAX_RAW_BODY_BYTES = 64 * 1024;
 
 /**
  * Internal shape:
+ * { id, url, pinnedUrl, host, events, secret (base64url), createdAt, updatedAt? }
  * { id, url, pinnedUrl, host, events, secret (base64url), createdAt,
  *   previousSecret?, previousSecretExpiresAt? }
  * `previousSecret` is retained only during a rotation grace window so
@@ -164,6 +165,29 @@ function rotateSecret(id, graceSeconds = 3600) {
   };
 }
 
+
+/**
+ * Updates a subscription's URL and/or event list in place.
+ *
+ * The id, signing secret (including any rotation state) and delivery log are
+ * deliberately left untouched so operators can change a destination without
+ * issuing a new secret or losing history. A new URL must already have been
+ * validated by `validateWebhookUrl()` before calling this function.
+ *
+ * @param {string} id
+ * @param {{ url?: string, pinnedUrl?: string, host?: string, events?: string[] }} updates
+ * @returns {object|undefined} public view of the updated record, or undefined if missing
+ */
+function updateWebhook(id, { url, pinnedUrl, host, events } = {}) {
+  const record = webhooks.get(id);
+  if (!record) { return undefined; }
+  if (url !== undefined) { record.url = url; }
+  if (pinnedUrl !== undefined) { record.pinnedUrl = pinnedUrl; }
+  if (host !== undefined) { record.host = host; }
+  if (events !== undefined) { record.events = [...new Set(events)]; }
+  record.updatedAt = new Date().toISOString();
+  return publicView(record);
+}
 
 /**
  * Returns all webhooks subscribed to a given event type (internal records).
@@ -302,6 +326,7 @@ module.exports = {
   getWebhookInternal,
   deleteWebhook,
   rotateSecret,
+  updateWebhook,
   getWebhooksForEvent,
   recordDeliveryResult,
   enableWebhook,

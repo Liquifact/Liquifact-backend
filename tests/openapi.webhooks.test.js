@@ -23,9 +23,22 @@ describe('OpenAPI spec includes webhook routes', () => {
     expect(spec.paths['/api/webhooks'].get).toBeDefined();
   });
 
-  test('/api/webhooks/{id} path exists with DELETE', () => {
+  test('/api/webhooks/{id} path exists with PATCH and DELETE', () => {
     expect(spec.paths['/api/webhooks/{id}']).toBeDefined();
-    expect(spec.paths['/api/webhooks/{id}'].delete).toBeDefined();
+    const operations = spec.paths['/api/webhooks/{id}'];
+    expect(operations.patch).toBeDefined();
+    expect(operations.delete).toBeDefined();
+  });
+
+  test('PATCH /api/webhooks/{id} documents URL/events update and SSRF rejection', () => {
+    const patch = spec.paths['/api/webhooks/{id}'].patch;
+    const schema = patch.requestBody.content['application/json'].schema;
+    expect(schema.properties.url.format).toBe('uri');
+    expect(schema.properties.events.uniqueItems).toBe(true);
+    expect(patch.description).toContain('SSRF');
+    expect(patch.responses['200']).toBeDefined();
+    expect(patch.responses['400']).toBeDefined();
+    expect(patch.responses['404']).toBeDefined();
   });
 
   test('/api/webhooks/{id}/enable path exists with POST', () => {
