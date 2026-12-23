@@ -22,6 +22,8 @@ const emitter = require('../webhooks/emitter');
 
 const router = Router();
 
+let reconciliationInFlight = false;
+
 const DRIFT_EVENT = 'invoice.reconciliation_drift';
 const ALERT_STATUSES = new Set(['drift', 'error']);
 
@@ -112,6 +114,15 @@ function collectDriftAlerts(report, previousReport) {
  *         description: Reconciliation run failed
  */
 router.post('/run', requireCronSecret, async (req, res) => {
+  if (reconciliationInFlight) {
+    res.set('Retry-After', '1');
+    return sendProblem(req, res, 'RECONCILIATION_BUSY', {
+      detail: 'A reconciliation run is already in progress.',
+    });
+  }
+
+  reconciliationInFlight = true;
+router.post('/run', requireCronSecret, async (req, res) => {
   try {
     const previousReport = typeof reconciliation.getLatestReport === 'function'
       ? reconciliation.getLatestReport()
@@ -138,9 +149,13 @@ router.post('/run', requireCronSecret, async (req, res) => {
     return sendProblem(req, res, 'RECONCILIATION_RUN_FAILED', {
       detail: 'The reconciliation run failed unexpectedly.',
     });
+  } finally {
+    reconciliationInFlight = false;
   }
 });
 
 module.exports = router;
 module.exports.collectDriftAlerts = collectDriftAlerts;
 module.exports.DRIFT_EVENT = DRIFT_EVENT;
+/** Resets the in-flight flag; intended for use in tests only. */
+module.exports.resetInFlight = () => { reconciliationInFlight = false; };

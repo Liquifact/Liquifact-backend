@@ -340,6 +340,11 @@ const ERROR_CATALOG = {
     status: 409,
     description: 'A maturity sweep is already in progress; retry the request later.',
   },
+  RECONCILIATION_BUSY: {
+    title: 'Reconciliation Busy',
+    status: 409,
+    description: 'A reconciliation run is already in progress; retry the request later.',
+  },
   IDEMPOTENCY_KEY_REQUIRED: {
     title: 'Idempotency Key Required',
     status: 400,

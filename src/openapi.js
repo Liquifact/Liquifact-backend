@@ -1867,6 +1867,11 @@ function createSpec(baseUrl) {
             },
             401: { description: 'Missing or invalid CRON_SECRET bearer token', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
             404: { description: 'Endpoint not available (CRON_SECRET not configured)', ...json(ErrorBody) },
+            409: {
+              description: 'A reconciliation run is already in progress (RECONCILIATION_BUSY). Retry after Retry-After.',
+              headers: { 'Retry-After': { description: 'Seconds to wait before retrying', schema: { type: 'string' } } },
+              ...problemJson({ $ref: '#/components/schemas/Problem' }),
+            },
             500: { description: 'Reconciliation run failed', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
           },
         },

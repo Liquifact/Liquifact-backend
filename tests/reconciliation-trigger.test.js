@@ -20,6 +20,7 @@ const app = require('../src/app');
 const escrowRoute = require('../src/routes/escrow');
 const store = require('../src/data/store');
 const reconciliation = require('../src/routes/reconciliation');
+const reconciliationTrigger = require('../src/routes/reconciliationTrigger');
 const emitter = require('../src/webhooks/emitter');
 const webhookStore = require('../src/webhooks/store');
 
@@ -154,6 +155,78 @@ describe('POST /api/internal/reconciliation/run — cron guard', () => {
       reconcileSpy.mockRestore();
       stderrSpy.mockRestore();
     }
+  });
+});
+
+describe('POST /api/internal/reconciliation/run — concurrency lock', () => {
+  let originalSecret;
+  const EMPTY_REPORT = {
+    checkedAt: new Date().toISOString(),
+    summary: { inSync: 0, drift: 0, missing: 0, error: 0 },
+    results: [],
+  };
+
+  beforeEach(() => {
+    originalSecret = process.env.CRON_SECRET;
+    process.env.CRON_SECRET = CRON_SECRET;
+    jest.clearAllMocks();
+    reconciliation.resetLatestReport();
+    reconciliationTrigger.resetInFlight();
+    // Replace reconcileAll with a mock returning an empty report by default.
+    // Individual tests can override via mockImplementationOnce.
+    jest.spyOn(reconciliation, 'reconcileAll').mockResolvedValue(EMPTY_REPORT);
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+    if (originalSecret === undefined) {
+      delete process.env.CRON_SECRET;
+    } else {
+      process.env.CRON_SECRET = originalSecret;
+    }
+  });
+
+  test('returns 409 RECONCILIATION_BUSY with Retry-After during an in-flight run', async () => {
+    // Make the first run take long enough for the second request to arrive while in-flight.
+    reconciliation.reconcileAll.mockImplementationOnce(
+      () => new Promise((resolve) => setTimeout(() => resolve(EMPTY_REPORT), 2000)),
+    );
+
+    // Fire both requests without awaiting; the first holds the flag, the second should get 409.
+    const [first, second] = await Promise.all([
+      trigger(),
+      new Promise((resolve) => setTimeout(() => trigger().then(resolve), 50)),
+    ]);
+
+    expect(second.status).toBe(409);
+    expect(second.headers['retry-after']).toBe('1');
+    expect(second.headers['content-type']).toMatch(/application\/problem\+json/);
+    expect(second.body).toMatchObject({
+      status: 409,
+      code: 'RECONCILIATION_BUSY',
+      title: 'Reconciliation Busy',
+    });
+    expect(first.status).toBe(200);
+  }, 10000);
+
+  test('releases the lock after a successful run so the next request succeeds', async () => {
+    const first = await trigger();
+    expect(first.status).toBe(200);
+
+    const second = await trigger();
+    expect(second.status).toBe(200);
+  });
+
+  test('releases the lock after a failed run so the next request succeeds', async () => {
+    reconciliation.reconcileAll
+      .mockRejectedValueOnce(new Error('simulated failure'))
+      .mockResolvedValueOnce(EMPTY_REPORT);
+
+    const failed = await trigger();
+    expect(failed.status).toBe(500);
+
+    const retry = await trigger();
+    expect(retry.status).toBe(200);
   });
 });
 
