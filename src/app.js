@@ -119,6 +119,8 @@ const ENDPOINTS = [
   { method: 'POST', path: '/api/escrow/events/quarantine/:id/retry', description: 'Re-decode and ingest a quarantined escrow event (admin)' },
   { method: 'POST', path: '/api/internal/indexer/run', description: 'Manually trigger escrow event indexer (internal, Bearer CRON_SECRET)' },
   { method: 'POST', path: '/api/internal/reconciliation/run', description: 'Run scheduled reconciliation and emit drift alerts (internal, Bearer CRON_SECRET)' },
+  { method: 'POST', path: '/api/internal/maturity/run', description: 'Flag overdue funded invoices and emit invoice.overdue (internal, Bearer CRON_SECRET)' },
+  { method: 'GET', path: '/api/internal/maturity/run', description: 'Same maturity sweep for GET-only schedulers such as Vercel Cron (internal, Bearer CRON_SECRET)' },
   { method: 'GET', path: '/api/reconciliation', description: 'Reconcile all on-chain invoices against escrow state' },
   { method: 'GET', path: '/api/reconciliation/latest', description: 'Cached scheduled reconciliation report and age (admin)' },
   { method: 'GET', path: '/api/reconciliation/:id', description: 'Reconcile one invoice against escrow state' },
@@ -210,6 +212,7 @@ mountRouter(app, '/api/smes', require('./routes/smes'));
 require('./webhooks/deliver').startListening();
 
 // Escrow event indexer routes (feat/escrow-event-indexer)
+app.use('/api/internal/maturity', require('./routes/maturityTrigger'));
 mountRouter(app, '/api/escrow/events', require('./routes/escrowEvents'));
 mountRouter(app, '/api/internal/indexer', require('./routes/indexerTrigger'));
 mountRouter(app, '/api/internal/reconciliation', require('./routes/reconciliationTrigger'));

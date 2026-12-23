@@ -39,6 +39,19 @@ const FundingError = {
   },
 };
 
+/** Result of one maturity sweep. */
+const MaturitySweepResult = {
+  type: 'object',
+  required: ['checkedAt', 'graceDays', 'scanned', 'alerts', 'alertedInvoiceIds'],
+  properties: {
+    checkedAt: { type: 'string', format: 'date-time' },
+    graceDays: { type: 'integer', minimum: 0, description: 'Days tolerated after the due date (MATURITY_GRACE_DAYS)' },
+    scanned: { type: 'integer', description: 'Number of invoices inspected' },
+    alerts: { type: 'integer', description: 'Number of invoice.overdue events emitted' },
+    alertedInvoiceIds: { type: 'array', items: { type: 'string' } },
+  },
+};
+
 /** Fund request body, generated from the FundInvoiceBody zod schema. */
 const FundRequest = GENERATED_SCHEMAS.FundInvoiceBody;
 
@@ -500,7 +513,7 @@ const WebhookSubscription = {
       type: 'array',
       items: {
         type: 'string',
-        enum: ['invoice.created', 'invoice.funding_received', 'invoice.funded', 'invoice.settled', 'invoice.cancelled', 'invoice.reconciliation_drift'],
+        enum: ['invoice.created', 'invoice.funding_received', 'invoice.funded', 'invoice.settled', 'invoice.cancelled', 'invoice.reconciliation_drift', 'invoice.overdue'],
       },
     },
     status: { type: 'string', enum: ['enabled', 'disabled', 'half-open'] },
@@ -696,6 +709,36 @@ function buildSpec(baseUrl) {
  * @param {string} baseUrl server URL to advertise
  * @returns {object} OpenAPI 3.0 document
  */
+/**
+ * Builds the maturity sweep operation, shared by POST and GET.
+ *
+ * @param {string} summary operation summary
+ * @returns {object} OpenAPI operation
+ */
+function maturitySweepOperation(summary) {
+  const problem = problemJson({ $ref: '#/components/schemas/Problem' });
+  return {
+    tags: ['Internal'],
+    summary,
+    description:
+      'Finds funded invoices more than MATURITY_GRACE_DAYS past their due date, records overdueNotifiedAt, and ' +
+      'emits one invoice.overdue webhook event per invoice; later runs do not repeat it. ' +
+      'Protected by Bearer CRON_SECRET; returns 404 when CRON_SECRET is unset.',
+    security: [{ cronBearer: [] }],
+    responses: {
+      200: { description: 'Sweep summary', ...json(MaturitySweepResult) },
+      401: { description: 'Missing or invalid CRON_SECRET bearer token', ...problem },
+      404: { description: 'Endpoint not available (CRON_SECRET not configured)', ...json(ErrorBody) },
+      409: {
+        description: 'A maturity sweep is already in progress (MATURITY_BUSY)',
+        headers: { 'Retry-After': { schema: { type: 'string' } } },
+        ...problem,
+      },
+      500: { description: 'Maturity sweep failed', ...problem },
+    },
+  };
+}
+
 function createSpec(baseUrl) {
   return applyApiKeySecurity({
     openapi: '3.0.3',
@@ -1873,6 +1916,10 @@ function createSpec(baseUrl) {
           },
         },
       },
+      '/api/internal/maturity/run': {
+        post: maturitySweepOperation('Flag overdue funded invoices and emit invoice.overdue'),
+        get: maturitySweepOperation('Run the maturity sweep from a GET-only scheduler such as Vercel Cron'),
+      },
       '/api/smes': {
         get: {
           tags: ['SMEs'],
@@ -1995,7 +2042,7 @@ function createSpec(baseUrl) {
                   type: 'array',
                   items: {
         type: 'string',
-        enum: ['invoice.created', 'invoice.funding_received', 'invoice.funded', 'invoice.settled', 'invoice.cancelled', 'invoice.reconciliation_drift'],
+        enum: ['invoice.created', 'invoice.funding_received', 'invoice.funded', 'invoice.settled', 'invoice.cancelled', 'invoice.reconciliation_drift', 'invoice.overdue'],
       },
                   example: ['invoice.created', 'invoice.funded'],
                 },

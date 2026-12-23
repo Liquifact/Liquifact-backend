@@ -335,6 +335,11 @@ const ERROR_CATALOG = {
     status: 500,
     description: 'The reconciliation run failed unexpectedly; check the server logs for details.',
   },
+  MATURITY_BUSY: {
+    title: 'Maturity Sweep Busy',
+    status: 409,
+    description: 'A maturity sweep is already in progress; retry the request later.',
+  },
   IDEMPOTENCY_KEY_REQUIRED: {
     title: 'Idempotency Key Required',
     status: 400,
