@@ -9,7 +9,7 @@ const contributions = require('../data/contributions');
 const { toMinor, fromMinor, couponMinor, daysBetween, daysToMaturity, annualisedBps } = require('../domain/returns');
 const { daysOverdue } = require('../domain/invoice-overdue');
 const { todayAsIso } = require('../utils/clock');
-const { STATUS, ACTION, canTransition } = require('../domain/invoice-state');
+const { STATUS, ACTION, canTransition, allowedActions } = require('../domain/invoice-state');
 const { ApiError, badRequest, notFound, conflict, unprocessable, sendProblem } = require('../errors');
 const { parseInvoiceQuery, queryInvoices, InvoiceQueryError } = require('../services/invoice-query');
 const { requireAdminToken } = require('../middleware/require-admin-token');
@@ -81,9 +81,27 @@ function rejectPrecondition(req, res, rejection, action) {
 }
 
 /**
+ * Returns the next actions a client may offer for an invoice. Fund is removed
+ * once the invoice is past its due date, matching POST /:id/fund.
  * Adds computed capacity and overdue fields to an invoice representation.
  *
  * @param {object} invoice invoice record
+ * @returns {string[]} allowed action names
+ */
+function nextActions(invoice) {
+  const actions = [...allowedActions(invoice.status)];
+  if (actions.includes(ACTION.FUND) && daysToMaturity(invoice.dueDate) <= 0) {
+    return actions.filter((action) => action !== ACTION.FUND);
+  }
+  return actions;
+}
+
+/**
+ * Adds the computed remainingCapacity and allowedActions fields to an invoice
+ * representation.
+ *
+ * @param {object} invoice invoice record
+ * @returns {object} invoice with remainingCapacity and allowedActions
  * @returns {object} invoice with derived representation fields
  */
 function present(invoice) {
@@ -91,6 +109,13 @@ function present(invoice) {
     return invoice;
   }
   // amount/fundedAmount are decimal strings (7 decimals, see lib/money.js).
+  return {
+    ...invoice,
+    version: invoice.version || 0,
+    remainingCapacity: formatAmount(store.remaining(invoice)),
+    decimals: 7,
+    allowedActions: nextActions(invoice),
+  };
   const today = todayAsIso();
   const overdueDays = daysOverdue(invoice, today);
   return {
