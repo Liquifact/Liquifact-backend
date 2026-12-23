@@ -20,6 +20,7 @@ const { CreateInvoiceBody, FundInvoiceBodyShape, InvoiceIdParam } = require('../
 const { validate } = require('../middleware/validate');
 const emitter = require('../webhooks/emitter');
 const { parseAmount, formatAmount } = require('../lib/money');
+const { presentInvoice } = require('../domain/invoice-presenter');
 const idempotency = require('../middleware/idempotency');
 const { mutatingLimiter } = require('../middleware/rate-limit');
 const { requireRole, assertOwnerOrAdmin } = require('../middleware/auth');
@@ -85,8 +86,6 @@ function rejectPrecondition(req, res, rejection, action) {
  * Returns the next actions a client may offer for an invoice. Fund is removed
  * once the invoice is past its due date, matching POST /:id/fund.
  * Adds computed capacity and overdue fields to an invoice representation.
- *
- * @param {object} invoice invoice record
  * @returns {string[]} allowed action names
  */
 function nextActions(invoice) {
@@ -104,12 +103,6 @@ function nextActions(invoice) {
  * @param {object} invoice invoice record
  * @returns {object} invoice with remainingCapacity and allowedActions
  * @returns {object} invoice with derived representation fields
- */
-function present(invoice) {
-  if (!invoice) {
-    return invoice;
-  }
-  // amount/fundedAmount are decimal strings (7 decimals, see lib/money.js).
   return {
     ...invoice,
     version: invoice.version || 0,
@@ -127,9 +120,7 @@ function present(invoice) {
     overdue: overdueDays > 0,
     daysOverdue: overdueDays,
   };
-}
 
-/**
  * Maps a parsed CreateInvoiceBody to the stored invoice fields (trim,
  * uppercase currency, defaults: yieldBps 800, currency USDC).
  *
@@ -173,7 +164,7 @@ router.get('/', (req, res) => {
   try {
     const query = parseInvoiceQuery(req.query);
     const page = queryInvoices(store.list(), query);
-    return res.json({ ...page, data: page.data.map(present) });
+    return res.json({ ...page, data: page.data.map(presentInvoice) });
   } catch (error) {
     if (!(error instanceof InvoiceQueryError)) {
       throw error;
@@ -190,7 +181,7 @@ router.get('/:id', idParam(), (req, res) => {
     throw notFound('INVOICE_NOT_FOUND');
   }
   res.set('ETag', etagFor(invoice));
-  return res.json({ data: present(invoice) });
+  return res.json({ data: presentInvoice(invoice) });
 });
 
 const ALLOWLIST_CACHE_LIMIT = 1000;
@@ -486,8 +477,8 @@ router.post('/', mutatingLimiter, requireRole('sme', 'admin'), idempotency, defa
     statusCode: 201,
     after: invoice,
   });
-  emitter.emit('invoice.created', present(invoice));
-  return res.status(201).json({ data: present(invoice) });
+  emitter.emit('invoice.created', presentInvoice(invoice));
+  return res.status(201).json({ data: presentInvoice(invoice) });
 });
 
 router.post('/:id/fund', mutatingLimiter, requireRole('investor', 'admin'), idempotency, validate({ params: InvoiceIdParam, body: FundInvoiceBodyShape, audit: 'invoice.fund' }), async (req, res) => {
@@ -597,9 +588,9 @@ router.post('/:id/fund', mutatingLimiter, requireRole('investor', 'admin'), idem
   const wasFunded = invoice.status === STATUS.FUNDED;
   const updated = store.fund(invoice, acceptedMinor, investor);
   // Emit funding_received for every contribution; emit funded when status flips to funded
-  emitter.emit('invoice.funding_received', present(updated));
+  emitter.emit('invoice.funding_received', presentInvoice(updated));
   if (!wasFunded && updated.status === STATUS.FUNDED) {
-    emitter.emit('invoice.funded', present(updated));
+    emitter.emit('invoice.funded', presentInvoice(updated));
   }
   record({
     outcome: 'success',
@@ -612,9 +603,9 @@ router.post('/:id/fund', mutatingLimiter, requireRole('investor', 'admin'), idem
     },
   });
   if (partial) {
-    return res.json({ data: present(updated), accepted, rejected });
+    return res.json({ data: presentInvoice(updated), accepted, rejected });
   }
-  return res.json({ data: present(updated) });
+  return res.json({ data: presentInvoice(updated) });
 });
 
 router.get('/:id/contributions', idParam(), (req, res) => {
@@ -717,7 +708,7 @@ function transitionAudit(req, res, action) {
         after: { fundedAmount: updated.fundedAmount, status: updated.status },
         ...(metadata ? { metadata } : {}),
       });
-      return res.json({ data: present(updated) });
+      return res.json({ data: presentInvoice(updated) });
     },
   };
 }
@@ -737,7 +728,7 @@ router.post('/:id/settle', mutatingLimiter, requireRole('admin'), idParam('invoi
     return audit.reject(409, `Invoice is ${invoice.status}; only funded invoices can be settled`, before);
   }
   const updated = store.settle(invoice);
-  emitter.emit('invoice.settled', present(updated));
+  emitter.emit('invoice.settled', presentInvoice(updated));
   return audit.success(before, updated, { payouts: payoutTotals(store.listPayouts(updated.id)) });
 });
 
@@ -760,7 +751,7 @@ router.post('/:id/cancel', mutatingLimiter, requireRole('sme', 'admin'), idParam
     return audit.reject(409, `Invoice is ${invoice.status}; only open or funded invoices can be cancelled`, before);
   }
   const updated = store.cancel(invoice, { source: REFUND_SOURCE.API });
-  emitter.emit('invoice.cancelled', present(updated));
+  emitter.emit('invoice.cancelled', presentInvoice(updated));
   announceRefunds(present(updated), store.listRefundsByInvoice(updated.id), { emitter, audit: req.audit });
   return audit.success(before, updated);
 });
@@ -909,7 +900,7 @@ router.post('/:id/escrow', requireAdminToken, mutatingLimiter, idParam(), async 
     return reject(404, 'INVOICE_NOT_FOUND', 'Invoice not found');
   }
   if (invoice.escrowContractId === contractId) {
-    return res.json({ data: present(invoice) });
+    return res.json({ data: presentInvoice(invoice) });
   }
   const preconditionRejection = checkIfMatch(req, invoice);
   if (preconditionRejection) {
@@ -953,7 +944,7 @@ router.post('/:id/escrow', requireAdminToken, mutatingLimiter, idParam(), async 
     before: { escrowContractId: null },
     after: { escrowContractId: contractId },
   });
-  return res.json({ data: present(invoice) });
+  return res.json({ data: presentInvoice(invoice) });
 });
 
 router.get('/:id/escrow', idParam(), async (req, res) => {

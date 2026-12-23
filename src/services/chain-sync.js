@@ -29,6 +29,7 @@ const defaultData = require('../data/store');
 const { InvalidStateTransitionError } = require('../domain/invoice-state');
 const { payoutTotals } = require('../domain/returns');
 const { REFUND_SOURCE, announceRefunds } = require('../domain/refunds');
+const { presentInvoice } = require('../domain/invoice-presenter');
 
 /** Process-lifetime set of event ids already applied. */
 const appliedEventIds = new Set();
@@ -130,6 +131,7 @@ function applyEvents(events, opts = {}) {
           mutated = true;
           break;
         }
+        const previousStatus = invoice.status;
         case 'funding_target_reached': {
           // Status was flipped by store.fund() when the last contribution arrived.
           // Emit the webhook if the invoice is funded and we have not yet (the emitter
@@ -143,6 +145,10 @@ function applyEvents(events, opts = {}) {
           mutated = true;
           break;
         }
+        em.emit('invoice.funding_received', presentInvoice(invoice));
+        if (previousStatus !== 'funded' && invoice.status === 'funded') {
+          em.emit('invoice.funded', presentInvoice(invoice));
+        }
         case 'settled': {
           if (invoice.status === 'settled') { summary.ignored += 1; bumpIgnore('duplicate'); continue; }
           if (invoice.status === 'cancelled') { summary.ignored += 1; bumpIgnore('stateConflict'); continue; }
@@ -151,6 +157,7 @@ function applyEvents(events, opts = {}) {
           mutated = true;
           break;
         }
+        em.emit('invoice.settled', presentInvoice(invoice));
         case 'refunded':
         case 'funding_cancelled': {
           if (invoice.status === 'cancelled') { summary.ignored += 1; bumpIgnore('duplicate'); continue; }
@@ -179,6 +186,7 @@ function applyEvents(events, opts = {}) {
         mutated = true;
         break;
       }
+        em.emit('invoice.cancelled', presentInvoice(invoice));
         data.cancel(invoice, { source: REFUND_SOURCE.CHAIN });
         announceRefunds(invoice, data.listRefundsByInvoice(invoice.id), {
           emitter: em,

@@ -35,7 +35,7 @@ the same signed envelope for every event:
 ```
 
 Subscribers receive this envelope as the request body; the invoice is its
-presented API representation, including computed fields such as
+presented API representation. API routes and chain-sync use the same presenter, so each invoice lifecycle event has identical invoice keys regardless of its source. The representation includes computed fields such as
 `remainingCapacity`.
 
 ## Event Types

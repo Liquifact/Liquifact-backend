@@ -130,26 +130,34 @@ describe('chain-sync.applyEvents', () => {
     expect(inv.status).toBe('settled');
   });
 
-  test('funding_target_reached flips status to funded and emits invoice.funded', () => {
-    const inv = linkInvoice('INV_0002'); // seeded: amountMinor 25000, fundedAmountMinor 18000, remaining 7000
+  test('funded events emit presented payloads and target-reached does not duplicate invoice.funded', () => {
+    const inv = linkInvoice('INV_0002');
     // Fund the remaining capacity (7000 units = 70000000000 stroops) to reach the target.
-    chainSync.applyEvents([
       evt({ id: 'f-full', type: 'funded', data: { investor: 'G', amount: '70000000000' } }),
-    ]);
-    expect(inv.status).toBe('funded');
-
     const received = [];
-    const listener = (invoice) => received.push(invoice.id);
-    emitter.on('invoice.funded', listener);
+    const funded = [];
+    const receivedListener = (invoice) => received.push(invoice);
+    const fundedListener = (invoice) => funded.push(invoice);
+    emitter.on('invoice.funding_received', receivedListener);
+    emitter.on('invoice.funded', fundedListener);
     try {
+      chainSync.applyEvents([
+        evt({ id: 'f-full', type: 'funded', data: { investor: 'G', amount: '7000' } }),
+      ]);
+      expect(inv.status).toBe('funded');
+      expect(received).toEqual([require('../src/domain/invoice-presenter').presentInvoice(inv)]);
+      expect(funded).toEqual([require('../src/domain/invoice-presenter').presentInvoice(inv)]);
+      expect(received[0]).toMatchObject({ remainingCapacity: '0.0000000', decimals: 7 });
+
       const res = chainSync.applyEvents([
         evt({ id: 'tgt-1', type: 'funding_target_reached', data: {} }),
       ]);
       expect(res.applied).toBe(1);
       expect(res.byType.funding_target_reached).toBe(1);
-      expect(received).toEqual([inv.id]);
+      expect(funded).toHaveLength(1);
     } finally {
-      emitter.off('invoice.funded', listener);
+      emitter.off('invoice.funding_received', receivedListener);
+      emitter.off('invoice.funded', fundedListener);
     }
   });
 
