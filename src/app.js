@@ -134,6 +134,7 @@ const ENDPOINTS = [
   { method: 'GET', path: '/api/webhooks/:id', description: 'Get a webhook subscription (admin)' },
   { method: 'POST', path: '/api/webhooks/:id/enable', description: 'Re-enable a webhook subscription (admin)' },
   { method: 'POST', path: '/api/webhooks/:id/rotate-secret', description: 'Rotate a webhook signing secret (admin)' },
+  { method: 'POST', path: '/api/webhooks/:id/rotate-secret', description: 'Rotate a webhook signing secret with an optional grace window (admin)' },
   { method: 'DELETE', path: '/api/webhooks/:id', description: 'Remove a webhook subscription (admin)' },
   { method: 'GET', path: '/api/webhooks/:id/deliveries', description: 'Last 50 delivery records for a webhook (admin)' },
   { method: 'POST', path: '/api/webhooks/:id/deliveries/:deliveryId/replay', description: 'Replay a webhook delivery (admin)' },

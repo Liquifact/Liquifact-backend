@@ -98,15 +98,18 @@ Webhook delivery is at-least-once. Your receiving endpoint should gracefully han
 ### Verifying Signatures
 
 The signature is constructed using a timestamp to prevent replay attacks. The header looks like:
-`t=<timestamp>,v1=<signature>`
+`t=<timestamp>,v1=<signature>` (or `X-Signature` in older documentation).
+
+During a secret rotation grace window the header has **two** v1 values, new first:
+`t=<timestamp>,v1=<new_signature>,v1=<previous_signature>`
 
 **Steps to Verify**:
-1. Split the `X-Signature` header by `,` to extract `t` (timestamp) and `v1` (signature).
+1. Split the `LiquiFact-Signature` header by `,` to extract `t` (timestamp) and **every** `v1` (signature) part.
 2. Read the raw HTTP request body as a string. **Do not serialize an already parsed JSON object**, as serialization key orders or whitespace might differ from the exact bytes sent by LiquiFact.
 3. Prevent replay attacks: compare the timestamp `t` to your current time and reject events outside of your tolerance window (e.g., 5 minutes).
 4. Compute the expected signature:
    `expected_signature = HMAC_SHA256(secret, t + "." + raw_body)`
-5. Use a constant-time comparison to check if your expected signature matches the `v1` signature.
+5. Use a constant-time comparison to check whether the expected signature matches **any** `v1` value. A match on the second value during rotation is valid.
 
 ### Secret Management
 Webhook secrets are configured per tenant. Store this secret securely. The backend will not emit webhooks if the secret is not configured or is empty.
@@ -119,21 +122,40 @@ const crypto = require('crypto');
 function verifyWebhook(secret, rawBody, signatureHeader) {
   const parts = signatureHeader.split(',');
   const t = parts.find(p => p.startsWith('t=')).slice(2);
-  const v1 = parts.find(p => p.startsWith('v1=')).slice(3);
+  // Rotation grace headers carry two v1 values; any matching value is valid.
+  const signatures = parts.filter(p => p.startsWith('v1=')).map(p => p.slice(3));
 
   const expectedSignature = crypto
     .createHmac('sha256', secret)
     .update(`${t}.${rawBody}`)
     .digest('hex');
 
-  const isValid = crypto.timingSafeEqual(
-    Buffer.from(expectedSignature, 'hex'),
-    Buffer.from(v1, 'hex')
-  );
-
-  return isValid;
+  const expected = Buffer.from(expectedSignature, 'hex');
+  return signatures.some(v1 => {
+    const actual = Buffer.from(v1, 'hex');
+    return actual.length === expected.length && crypto.timingSafeEqual(expected, actual);
+  });
 }
 ```
+
+### Secret rotation grace window
+
+`POST /api/webhooks/:id/rotate-secret` rotates the signing secret and accepts an
+optional `graceSeconds` body field (integer `0`–`86400`, default `3600`). The
+new secret is returned exactly once, never by `GET /api/webhooks/:id`.
+
+For the length of the grace window, deliveries are signed with **both** secrets
+and the header contains two v1 values:
+
+```
+LiquiFact-Signature: t=1766400000,v1=<hmac_new>,v1=<hmac_previous>
+```
+
+This lets a receiver update its configured secret without dropping deliveries:
+verify against either value, then switch. Once `previousSecretExpiresAt`
+passes, only the new secret signs and the header returns to a single `v1`.
+Set `graceSeconds` to `0` to make the change effective immediately. Both the
+current and previous secrets are excluded from every public API view.
 
 **Replay Protection:**
 The timestamp in the signature allows receivers to detect and reject replayed webhooks. We recommend a tolerance window of 5 minutes (300,000 ms), which can be configured. Any webhook with a timestamp outside this window should be rejected.

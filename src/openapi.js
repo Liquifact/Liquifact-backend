@@ -2024,7 +2024,9 @@ function createSpec(baseUrl) {
           summary: 'Register a webhook subscription',
           description:
             'Requires `Authorization: Bearer <ADMIN_API_TOKEN>`. Returns 503 if ADMIN_API_TOKEN is not configured. ' +
-            'Deliveries are signed with the returned secret (`LiquiFact-Signature` header).',
+            'Deliveries are signed with the returned secret (`LiquiFact-Signature: t=<unix>,v1=<hex>`). ' +
+            'During a rotation grace window the header carries two `v1` values (new and previous); see ' +
+            '`POST /api/webhooks/{id}/rotate-secret`.',
           security: adminSecurity,
           requestBody: {
             required: true,
@@ -2142,6 +2144,60 @@ function createSpec(baseUrl) {
                 },
               }),
             },
+            404: { description: 'Webhook not found', ...json(ErrorBody) },
+            ...adminErrors,
+          },
+        },
+      },
+      '/api/webhooks/{id}/rotate-secret': {
+        post: {
+          tags: ['Webhooks'],
+          summary: 'Rotate a webhook signing secret with an optional grace window',
+          description:
+            'Requires `Authorization: Bearer <ADMIN_API_TOKEN>`. Returns the new secret exactly once. ' +
+            'For `graceSeconds` (0-86400, default 3600) after rotation, deliveries carry ' +
+            '`LiquiFact-Signature: t=<unix>,v1=<new>,v1=<old>` so receivers can update without downtime. ' +
+            'After the window only the new `v1` value is emitted; receivers should accept any matching `v1`. ' +
+            'Neither the current nor the previous secret is ever returned by GET.',
+          security: adminSecurity,
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          requestBody: {
+            required: false,
+            ...json({
+              type: 'object',
+              properties: {
+                graceSeconds: {
+                  type: 'integer',
+                  minimum: 0,
+                  maximum: 86400,
+                  default: 3600,
+                  description: 'Seconds the previous secret remains valid for signing. 0 disables the grace window.',
+                  example: 3600,
+                },
+              },
+            }),
+          },
+          responses: {
+            200: {
+              description: 'Secret rotated. The `secret` field is shown exactly once; previous secret is never exposed.',
+              ...json({
+                type: 'object',
+                properties: {
+                  data: {
+                    type: 'object',
+                    required: ['id', 'secret', 'rotatedAt', 'graceSeconds', 'previousSecretExpiresAt'],
+                    properties: {
+                      id: { type: 'string', example: 'wh_a1b2c3d4e5f6a7b8' },
+                      secret: { type: 'string', description: 'New base64url-encoded 32-byte secret. Shown once.', example: 'abc123...' },
+                      rotatedAt: { type: 'string', format: 'date-time' },
+                      graceSeconds: { type: 'integer', minimum: 0, maximum: 86400, example: 3600 },
+                      previousSecretExpiresAt: { type: 'string', format: 'date-time' },
+                    },
+                  },
+                },
+              }),
+            },
+            400: { description: 'Invalid graceSeconds (must be 0-86400)', ...json(ErrorBody) },
             404: { description: 'Webhook not found', ...json(ErrorBody) },
             ...adminErrors,
           },

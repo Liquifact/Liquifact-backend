@@ -653,6 +653,100 @@ describe('POST /api/webhooks/:id/rotate-secret', () => {
     expect(verifySignature(internal.secret, header, body).ok).toBe(true);
   });
 
+  test('keeps the previous secret for a default 3600s grace and never exposes either secret', async () => {
+    const created = webhookStore.createWebhook({
+      url: 'https://example.com/hook',
+      pinnedUrl: 'https://93.184.216.34/hook',
+      host: 'example.com',
+      events: ['invoice.created'],
+    });
+    const oldSecret = created.secret;
+
+    const res = await request(app)
+      .post(`/api/webhooks/${created.id}/rotate-secret`)
+      .set('Authorization', `Bearer ${ADMIN}`)
+      .send({});
+
+    expect(res.status).toBe(200);
+    expect(res.body.data.graceSeconds).toBe(3600);
+    const internal = webhookStore.getWebhookInternal(created.id);
+    expect(internal.previousSecret).toBe(oldSecret);
+    const expiresMs = Date.parse(internal.previousSecretExpiresAt);
+    expect(expiresMs).toBeGreaterThan(Date.now() + 3500_000);
+    expect(expiresMs).toBeLessThan(Date.now() + 3650_000);
+
+    const one = await request(app)
+      .get(`/api/webhooks/${created.id}`)
+      .set('Authorization', `Bearer ${ADMIN}`);
+    expect(one.status).toBe(200);
+    expect(one.body.data.secret).toBeUndefined();
+    expect(one.body.data.previousSecret).toBeUndefined();
+
+    const list = await request(app)
+      .get('/api/webhooks')
+      .set('Authorization', `Bearer ${ADMIN}`);
+    expect(list.body.data[0].secret).toBeUndefined();
+    expect(list.body.data[0].previousSecret).toBeUndefined();
+  });
+
+  test('dual-signs during the grace window and uses only the new secret after expiry', async () => {
+    const created = webhookStore.createWebhook({
+      url: 'https://example.com/hook',
+      pinnedUrl: 'https://93.184.216.34/hook',
+      host: 'example.com',
+      events: ['invoice.created'],
+    });
+
+    await request(app)
+      .post(`/api/webhooks/${created.id}/rotate-secret`)
+      .set('Authorization', `Bearer ${ADMIN}`)
+      .send({ graceSeconds: 60 });
+
+    const internal = webhookStore.getWebhookInternal(created.id);
+    const body = '{"id":"evt_grace"}';
+    const { sign } = require('../src/webhooks/signature');
+    const graceHeader = sign(internal.secret, body, undefined, {
+      previousSecret: internal.previousSecret,
+      previousSecretExpiresAt: internal.previousSecretExpiresAt,
+    });
+    expect(graceHeader.split(',').filter((p) => p.startsWith('v1='))).toHaveLength(2);
+    expect(verifySignature(internal.secret, graceHeader, body).ok).toBe(true);
+    expect(verifySignature(internal.previousSecret, graceHeader, body).ok).toBe(true);
+
+    internal.previousSecretExpiresAt = new Date(Date.now() - 1000).toISOString();
+    const expiredHeader = sign(internal.secret, body, undefined, {
+      previousSecret: internal.previousSecret,
+      previousSecretExpiresAt: internal.previousSecretExpiresAt,
+    });
+    expect(expiredHeader.split(',').filter((p) => p.startsWith('v1='))).toHaveLength(1);
+    expect(verifySignature(internal.previousSecret, expiredHeader, body).ok).toBe(false);
+  });
+
+  test('rejects out-of-range graceSeconds and accepts 0 for an immediate rotation', async () => {
+    const created = webhookStore.createWebhook({
+      url: 'https://example.com/hook',
+      pinnedUrl: 'https://93.184.216.34/hook',
+      host: 'example.com',
+      events: ['invoice.created'],
+    });
+
+    for (const graceSeconds of [-1, 86401, 1.5, '3600']) {
+      const bad = await request(app)
+        .post(`/api/webhooks/${created.id}/rotate-secret`)
+        .set('Authorization', `Bearer ${ADMIN}`)
+        .send({ graceSeconds });
+      expect(bad.status).toBe(400);
+    }
+
+    const ok = await request(app)
+      .post(`/api/webhooks/${created.id}/rotate-secret`)
+      .set('Authorization', `Bearer ${ADMIN}`)
+      .send({ graceSeconds: 0 });
+    expect(ok.status).toBe(200);
+    expect(ok.body.data.graceSeconds).toBe(0);
+    expect(Date.parse(ok.body.data.previousSecretExpiresAt)).toBeLessThanOrEqual(Date.now());
+  });
+
   test('returns 404 for unknown webhook', async () => {
     const res = await request(app)
       .post('/api/webhooks/wh_missing/rotate-secret')

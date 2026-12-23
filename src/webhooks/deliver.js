@@ -293,8 +293,13 @@ function executeDelivery(wh, deliveryRecord, rawBody, signatureHeader, { skipCir
  * @returns {{ deliveryRecord: object, signatureHeader: string }}
  */
 function prepareDelivery(wh, { eventId, eventType, rawBody, replayedFrom }) {
-  // Sign with a fresh timestamp using the stored plaintext secret (kept in memory only)
-  const signatureHeader = sign(wh.secret, rawBody);
+  // Sign with a fresh timestamp using the stored plaintext secret (kept in memory only).
+  // During a rotation grace window the previous secret is included as a second
+  // v1 so receivers that have not yet updated can still verify the delivery.
+  const signatureHeader = sign(wh.secret, rawBody, undefined, {
+    previousSecret: wh.previousSecret,
+    previousSecretExpiresAt: wh.previousSecretExpiresAt,
+  });
 
   const deliveryRecord = {
     deliveryId: `dlv_${crypto.randomBytes(6).toString('hex')}`,
