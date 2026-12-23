@@ -9,7 +9,12 @@ function invoiceMinor(invoice, minorKey, decimalKey) {
   if (typeof invoice[minorKey] === 'bigint') {
     return invoice[minorKey];
   }
-  return rescale(parseDecimal(invoice[decimalKey]), 7);
+  try {
+    return rescale(parseDecimal(invoice[decimalKey]), 7);
+  } catch (err) {
+    console.warn(`Skipping unscalable ${decimalKey} on invoice ${invoice.id || 'unknown'}: ${err.message}`);
+    return 0n;
+  }
 }
 
 /** Pure aggregation of a snapshot; no mutation, FX conversion or persistence. */
