@@ -348,7 +348,7 @@ router.get('/:id/quote', idParam(), async (req, res) => {
  * @returns {{ status: number, error: string, code: string, problem?: boolean }|null} rejection, or null when accepted
  */
 function applySmeIdentity(value, principal = null) {
-  const enforce = process.env.REQUIRE_SME_VERIFICATION === 'true';
+  const enforce = config.isSmeVerificationRequired();
   const envBinding =
     process.env.REQUIRE_SME_KEY_BINDING !== undefined
       ? process.env.REQUIRE_SME_KEY_BINDING === 'true'

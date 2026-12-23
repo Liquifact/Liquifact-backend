@@ -15,6 +15,7 @@
 const crypto = require('crypto');
 const express = require('express');
 const multer = require('multer');
+const config = require('../config');
 const store = require('../data/store');
 const { ACTION, canTransition } = require('../domain/invoice-state');
 const { defaultDocumentStore } = require('../data/documentStore');
@@ -27,7 +28,7 @@ router.use(auditContext());
 
 // ── Constants ──────────────────────────────────────────────────────────────
 
-const MAX_DOCUMENT_BYTES = parseInt(process.env.MAX_DOCUMENT_BYTES || '', 10) || 5 * 1024 * 1024; // 5 MiB
+const MAX_DOCUMENT_BYTES = config.maxDocumentBytes; // default 5 MiB, validated in loadConfig
 
 /** PDF magic-byte header: %PDF- */
 const PDF_MAGIC = Buffer.from('%PDF-');

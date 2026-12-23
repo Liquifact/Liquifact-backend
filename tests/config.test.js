@@ -24,7 +24,93 @@ describe('loadConfig', () => {
     expect(config.cronSecret).toBeNull();
     expect(config.webhookFailureThreshold).toBe(10);
     expect(config.webhookCooldownMs).toBe(300000);
+    expect(config.maxDocumentBytes).toBe(5 * 1024 * 1024);
+    expect(config.idempotencyMaxEntries).toBe(10000);
+    expect(config.idempotencyTtlSeconds).toBe(86400);
+    expect(config.idempotencyRequired).toBe(false);
+    expect(config.requireSmeVerification).toBe(false);
+    expect(config.webhookConcurrency).toBe(8);
+    expect(config.webhookQueueMax).toBe(1000);
+    expect(config.indexerStartLedger).toBe(0);
+    expect(config.dataFile).toBeNull();
+    expect(config.metricsToken).toBeNull();
+    expect(config.accessLog).toBe(false);
+    expect(config.sorobanContractId).toBeNull();
     expect(config.version).toBeDefined();
+  });
+
+  test('loads centralised runtime settings from environment', () => {
+    const config = loadConfig({
+      MAX_DOCUMENT_BYTES: '1048576',
+      IDEMPOTENCY_MAX_ENTRIES: '5',
+      IDEMPOTENCY_TTL_SECONDS: '60',
+      IDEMPOTENCY_REQUIRED: 'true',
+      WEBHOOK_CONCURRENCY: '4',
+      WEBHOOK_QUEUE_MAX: '25',
+      INDEXER_START_LEDGER: '500',
+      DATA_FILE: ' /tmp/liquifact-data.json ',
+      METRICS_TOKEN: 'metrics-token',
+      ACCESS_LOG: 'true',
+      REQUIRE_SME_VERIFICATION: 'true',
+      SOROBAN_CONTRACT_ID: baseValidContract,
+    });
+    expect(config.maxDocumentBytes).toBe(1048576);
+    expect(config.idempotencyMaxEntries).toBe(5);
+    expect(config.idempotencyTtlSeconds).toBe(60);
+    expect(config.idempotencyRequired).toBe(true);
+    expect(config.requireSmeVerification).toBe(true);
+    expect(config.webhookConcurrency).toBe(4);
+    expect(config.webhookQueueMax).toBe(25);
+    expect(config.indexerStartLedger).toBe(500);
+    expect(config.dataFile).toBe('/tmp/liquifact-data.json');
+    expect(config.metricsToken).toBe('metrics-token');
+    expect(config.accessLog).toBe(true);
+    expect(config.sorobanContractId).toBe(baseValidContract);
+  });
+
+  test('accepts false/0 aliases for validated booleans', () => {
+    const config = loadConfig({
+      IDEMPOTENCY_REQUIRED: 'false',
+      REQUIRE_SME_VERIFICATION: '0',
+      ACCESS_LOG: 'true',
+    });
+    expect(config.idempotencyRequired).toBe(false);
+    expect(config.requireSmeVerification).toBe(false);
+    expect(config.accessLog).toBe(true);
+  });
+
+  test('runtime getters re-read toggled values per call', () => {
+    const config = require('../src/config');
+    const toggles = ['IDEMPOTENCY_REQUIRED', 'REQUIRE_SME_VERIFICATION', 'ACCESS_LOG', 'INDEXER_START_LEDGER', 'METRICS_TOKEN'];
+    const originals = Object.fromEntries(toggles.map((name) => [name, process.env[name]]));
+    const restore = () => toggles.forEach((name) => {
+      if (originals[name] === undefined) { delete process.env[name]; } else { process.env[name] = originals[name]; }
+    });
+
+    try {
+      toggles.forEach((name) => { delete process.env[name]; });
+      expect(config.isIdempotencyRequired()).toBe(false);
+      expect(config.isSmeVerificationRequired()).toBe(false);
+      expect(config.isAccessLogEnabled()).toBe(false);
+      expect(config.getIndexerStartLedger()).toBe(0);
+      expect(config.getMetricsToken()).toBeNull();
+
+      process.env.IDEMPOTENCY_REQUIRED = 'true';
+      process.env.REQUIRE_SME_VERIFICATION = 'true';
+      process.env.ACCESS_LOG = 'true';
+      process.env.INDEXER_START_LEDGER = '500';
+      process.env.METRICS_TOKEN = 'live-metrics-token';
+      expect(config.isIdempotencyRequired()).toBe(true);
+      expect(config.isSmeVerificationRequired()).toBe(true);
+      expect(config.isAccessLogEnabled()).toBe(true);
+      expect(config.getIndexerStartLedger()).toBe(500);
+      expect(config.getMetricsToken()).toBe('live-metrics-token');
+
+      process.env.INDEXER_START_LEDGER = 'abc';
+      expect(config.getIndexerStartLedger()).toBe(0);
+    } finally {
+      restore();
+    }
   });
 
   test('loads webhook breaker settings from environment', () => {
@@ -200,6 +286,61 @@ describe('loadConfig', () => {
         name: 'invalid PUBLIC_API_BASE_URL',
         env: { PUBLIC_API_BASE_URL: 'ftp://not-http-api' },
         expectedError: 'PUBLIC_API_BASE_URL must be an absolute URL',
+      },
+      {
+        name: 'MAX_DOCUMENT_BYTES=abc',
+        env: { MAX_DOCUMENT_BYTES: 'abc' },
+        expectedError: 'MAX_DOCUMENT_BYTES must be an integer',
+      },
+      {
+        name: 'MAX_DOCUMENT_BYTES below 1',
+        env: { MAX_DOCUMENT_BYTES: '0' },
+        expectedError: 'MAX_DOCUMENT_BYTES must be an integer',
+      },
+      {
+        name: 'IDEMPOTENCY_MAX_ENTRIES=abc',
+        env: { IDEMPOTENCY_MAX_ENTRIES: 'abc' },
+        expectedError: 'IDEMPOTENCY_MAX_ENTRIES must be an integer',
+      },
+      {
+        name: 'IDEMPOTENCY_TTL_SECONDS negative',
+        env: { IDEMPOTENCY_TTL_SECONDS: '-5' },
+        expectedError: 'IDEMPOTENCY_TTL_SECONDS must be an integer',
+      },
+      {
+        name: 'WEBHOOK_CONCURRENCY below 1',
+        env: { WEBHOOK_CONCURRENCY: '0' },
+        expectedError: 'WEBHOOK_CONCURRENCY must be an integer',
+      },
+      {
+        name: 'WEBHOOK_QUEUE_MAX=abc',
+        env: { WEBHOOK_QUEUE_MAX: 'abc' },
+        expectedError: 'WEBHOOK_QUEUE_MAX must be an integer',
+      },
+      {
+        name: 'INDEXER_START_LEDGER negative',
+        env: { INDEXER_START_LEDGER: '-1' },
+        expectedError: 'INDEXER_START_LEDGER must be an integer',
+      },
+      {
+        name: 'IDEMPOTENCY_REQUIRED=maybe',
+        env: { IDEMPOTENCY_REQUIRED: 'maybe' },
+        expectedError: 'IDEMPOTENCY_REQUIRED must be "true" or "false"',
+      },
+      {
+        name: 'REQUIRE_SME_VERIFICATION=yes',
+        env: { REQUIRE_SME_VERIFICATION: 'yes' },
+        expectedError: 'REQUIRE_SME_VERIFICATION must be "true" or "false"',
+      },
+      {
+        name: 'ACCESS_LOG=nope',
+        env: { ACCESS_LOG: 'nope' },
+        expectedError: 'ACCESS_LOG must be "true" or "false"',
+      },
+      {
+        name: 'invalid SOROBAN_CONTRACT_ID',
+        env: { SOROBAN_CONTRACT_ID: 'CNOPE' },
+        expectedError: 'SOROBAN_CONTRACT_ID must be a valid Stellar contract address',
       },
     ];
 
