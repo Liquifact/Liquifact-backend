@@ -8,6 +8,7 @@ const { getRpcServer } = require('../stellar/rpc');
 const contractReader = require('../stellar/contract-reader');
 const { Address, StrKey } = require('@stellar/stellar-sdk');
 const { mountRouter } = require('../utils/mountRouter');
+const logger = require('../logger');
 
 const router = express.Router();
 
@@ -101,7 +102,10 @@ router.get('/live', async (req, res) => {
     }
     return res.json(body);
   } catch (err) {
-    console.warn(`escrow live read failed, serving snapshot fallback: ${err.message}`);
+    logger.warn('escrow live read failed, serving snapshot fallback', {
+      contractId: config.contractId,
+      err,
+    });
     if (strict) {
       throw conflict('ESCROW_LIVE_UNAVAILABLE');
     }

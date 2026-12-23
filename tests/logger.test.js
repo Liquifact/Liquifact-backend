@@ -116,6 +116,60 @@ describe('logger', () => {
     });
   });
 
+  describe('global error handler (500 path)', () => {
+    function appWithThrowingRoute() {
+      const express = require('express');
+      const requestId = require('../src/middleware/request-id');
+      const realApp = require('../src/app');
+      const errorHandler = realApp.router.stack.find((layer) => layer.handle.length === 4).handle;
+
+      const testApp = express();
+      testApp.use(requestId);
+      testApp.get('/boom', () => {
+        throw new Error('boom');
+      });
+      testApp.use(errorHandler);
+      return testApp;
+    }
+
+    test('logs one JSON line with request id, method, route and serialized error', async () => {
+      const request = require('supertest');
+      const app = appWithThrowingRoute();
+
+      const res = await request(app).get('/boom?secret=1').set('X-Request-Id', 'req-500');
+
+      expect(res.status).toBe(500);
+      expect(res.body.requestId).toBe('req-500');
+      expect(stderrSpy).toHaveBeenCalledTimes(1);
+
+      const chunk = String(stderrSpy.mock.calls[0][0]);
+      const lines = chunk.trim().split('\n');
+      expect(lines).toHaveLength(1);
+      const entry = JSON.parse(lines[0]);
+      expect(entry).toMatchObject({
+        level: 'error',
+        requestId: 'req-500',
+        method: 'GET',
+        route: '/boom',
+        err: { name: 'Error', message: 'boom' },
+      });
+      expect(entry.message).toEqual(expect.any(String));
+      expect(entry.err.stack).toBeUndefined();
+    });
+
+    test('uses the generated request id when none is supplied', async () => {
+      const request = require('supertest');
+      const app = appWithThrowingRoute();
+
+      const res = await request(app).get('/boom');
+
+      expect(res.status).toBe(500);
+      expect(stderrSpy).toHaveBeenCalledTimes(1);
+      const entry = JSON.parse(String(stderrSpy.mock.calls[0][0]).trim());
+      expect(entry.requestId).toBe(res.headers['x-request-id']);
+    });
+  });
+
   describe('LOG_LEVEL filtering', () => {
     test('LOG_LEVEL=warn suppresses info and debug', () => {
       const logger = loadLogger('warn');

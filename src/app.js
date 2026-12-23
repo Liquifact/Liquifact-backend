@@ -21,6 +21,7 @@ const { accessLogMiddleware } = require('./middleware/access-log');
 const { registry, CONTENT_TYPE: METRICS_CONTENT_TYPE, bodySizeLimitRejectionsTotal } = require('./metrics/registry');
 const { metricsMiddleware, requireMetricsAuth } = require('./middleware/metrics');
 const { mountRouter } = require('./utils/mountRouter');
+const logger = require('./logger');
 
 const app = express();
 app.use(accessLogMiddleware);
@@ -65,11 +66,11 @@ app.use(express.json({ limit: '100kb' }));
 
 if (config.apiKeys.length === 0 && config.nodeEnv !== 'test') {
   if (config.nodeEnv === 'production') {
-    console.warn(
+    logger.warn(
       '[auth] API_KEYS is empty: mutating routes fail closed with 503 AUTH_NOT_CONFIGURED until keys are configured',
     );
   } else {
-    console.warn(
+    logger.warn(
       '[auth] API_KEYS is empty: mutating routes only accept the dev key from DEV_API_KEY (never valid in production)',
     );
   }
@@ -269,8 +270,13 @@ app.use((err, req, res, _next) => {
     return res.status(status).type('application/problem+json').json(error.toProblem(req));
   }
 
-  // 500 errors: log stack server-side only, return generic message
-  console.error('Unhandled error:', err);
+  // 500 errors: log server-side only, return generic message
+  logger.error('Unhandled error', {
+    requestId: req.id,
+    method: req.method,
+    route: req.path,
+    err,
+  });
   const error = internal('An unexpected error occurred');
   return res.status(500).type('application/problem+json').json(error.toProblem(req));
 });

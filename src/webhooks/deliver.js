@@ -25,6 +25,7 @@ const webhookStore = require('./store');
 const emitter = require('./emitter');
 const webhookQueue = require('./queue');
 const config = require('../config');
+const logger = require('../logger');
 
 function readPackageVersion() {
   try {
@@ -462,7 +463,7 @@ function replayDelivery(wh, originalDelivery) {
 
   // Fire and forget ? errors are caught so the HTTP handler never rejects
   executeDelivery(wh, deliveryRecord, originalDelivery.rawBody).catch((err) => {
-    console.error(`[webhook-deliver] unhandled replay error for ${wh.id}:`, err);
+    logger.error('[webhook-deliver] unhandled replay error', { webhookId: wh.id, err });
   });
 
   return {
@@ -494,7 +495,7 @@ function dispatch(eventType, invoice) {
   for (const wh of subscribers) {
     // Fire and forget — errors are caught inside deliverToWebhook
     deliverToWebhook(wh, eventType, invoice).catch((err) => {
-      console.error(`[webhook-deliver] unhandled error for ${wh.id}:`, err);
+      logger.error('[webhook-deliver] unhandled error', { webhookId: wh.id, err });
     });
   }
 }
