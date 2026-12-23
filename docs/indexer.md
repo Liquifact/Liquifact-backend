@@ -13,7 +13,7 @@
 The Soroban escrow indexer keeps decoded events and its RPC pagination cursor
 in memory by default. To persist them across process restarts, set
 `INDEXER_STATE_FILE` to a writable file path. The file stores events as
-append-only NDJSON records; the cursor is written to a sibling
+appended NDJSON records and is periodically [compacted](#event-log-compaction); the cursor is written to a sibling
 `<path>.cursor` file using an atomic rename. The parent directory is created
 when needed.
 
@@ -22,6 +22,32 @@ On startup, valid event records are replayed in order and the in-memory
 skipped; an incomplete final line is ignored with a warning. A missing cursor
 file starts indexing without a stored cursor. If `INDEXER_STATE_FILE` is unset
 or blank, the indexer uses its existing in-memory store.
+
+### Event log compaction
+
+Only the newest `MAX_EVENTS` (10,000) events are usable, so the event log is
+compacted to keep its size and the startup time bounded. When the file holds
+more than `2 × MAX_EVENTS` lines, it is rewritten with only the retained events,
+in their original order. The check runs after every appended event and once on
+startup, which also shrinks oversized files written by earlier versions.
+Corrupt and blank lines count towards the limit and are dropped by compaction.
+
+- **Crash safety:** the retained events are written and flushed to
+  `<path>.compact.tmp`, which then replaces the log by rename. A crash before the
+  rename leaves the old log intact. A leftover temp file is never read, and the
+  next compaction overwrites it.
+- **Concurrency:** appends and compaction are synchronous, so an append in the
+  same process cannot interleave with a compaction. Only one process may use a
+  given `INDEXER_STATE_FILE`; a second writer could lose events.
+- **Logging:** each compaction logs `Compacted indexer event log` at `info` with
+  the `before` and `after` line counts.
+- **Failure:** if the rewrite fails (for example, on a full disk), the old log is
+  kept, `Failed to compact indexer event log` is logged at `error`, and ingestion
+  continues. Compaction is retried after another `MAX_EVENTS` appended events, or
+  on restart, so the file can exceed the limit until a retry succeeds.
+
+The compaction temp file is created beside the log, so the directory must be
+writable and have room for a second copy of the retained events.
 
 ## Overview
 
