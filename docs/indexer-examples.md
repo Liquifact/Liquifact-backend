@@ -1,5 +1,7 @@
 # Indexer endpoint examples
 
+> **Status: planned** — these examples target the planned admin indexer listing endpoint; the current indexer endpoints are `/api/internal/indexer/run` and `/api/escrow/events`.
+
 This document provides ready-to-run `curl` examples for the admin indexer endpoint exposed by the backend.
 
 ## Base URL

@@ -54,6 +54,23 @@ describe('error catalog', () => {
     expect(missing).toEqual([]);
   });
 
+  test('invoice creation rejection codes resolve via GET /errors/:code', async () => {
+    const expected = {
+      DUPLICATE_INVOICE: 409,
+      POSSIBLE_DUPLICATE: 409,
+      SME_ID_REQUIRED: 400,
+      SME_NOT_FOUND: 404,
+      SME_NOT_VERIFIED: 403,
+    };
+    for (const [code, status] of Object.entries(expected)) {
+      const res = await request(app).get(`/errors/${code}`);
+      expect(res.status).toBe(200);
+      expect(res.body.code).toBe(code);
+      expect(res.body.status).toBe(status);
+      expect(res.body.type).toBe(`https://liquifact-backend.vercel.app/errors/${code}`);
+    }
+  });
+
   test('error helper functions throw if an unknown code is missing from the catalog', () => {
     for (const helper of [badRequest, notFound, conflict, unprocessable]) {
       expect(() => helper('MISSING_FROM_CATALOG')).toThrow('Unknown error code: MISSING_FROM_CATALOG');
