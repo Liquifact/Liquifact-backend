@@ -205,6 +205,7 @@ const seedContributions = () => [
 class MemoryAdapter {
   constructor(options = {}) {
     this.filePath = options.filePath || null;
+    this.seedDemoData = options.seedDemoData ?? config.seedDemoData;
     this.invoices = [];
     this.contributions = [];
     this.invoicesById = new Map();
@@ -390,8 +391,13 @@ class MemoryAdapter {
   // ── Lifecycle ──────────────────────────────────────────────────────────────
 
   reset() {
-    this.contributions = seedContributions();
-    this.invoices = seedInvoices().map((record) => withDerivedOnChain(withMoney(record)));
+    if (this.seedDemoData) {
+      this.contributions = seedContributions();
+      this.invoices = seedInvoices().map((record) => withDerivedOnChain(withMoney(record)));
+    } else {
+      this.contributions = [];
+      this.invoices = [];
+    }
     this.rebuildIndexes();
     this.persist();
   }

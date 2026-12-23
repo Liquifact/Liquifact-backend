@@ -13,17 +13,21 @@ const sha256 = (value) => crypto.createHash('sha256').update(value).digest('hex'
 const SME_KEY = 'lf_sme_key_1111111111';
 const INVESTOR_KEY = 'lf_investor_key_22222222';
 const ADMIN_KEY = 'lf_admin_key_3333333333';
+const BOUND_SME_KEY = 'lf_bound_sme_key_44444444';
+const BOUND_SME_ID = 'SME_bound-acme';
 
 process.env.API_KEYS = [
   `test-sme:sme:${sha256(SME_KEY)}`,
   `test-investor:investor:${sha256(INVESTOR_KEY)}`,
   `test-admin:admin:${sha256(ADMIN_KEY)}`,
+  `test-bound-sme:sme:${sha256(BOUND_SME_KEY)}:${BOUND_SME_ID}`,
 ].join(',');
 
 const app = require('../src/app');
 const config = require('../src/config');
 const { auditLog } = require('../src/audit/audit-log');
-const { constantTimeEqual, sha256Hex, requireRole } = require('../src/middleware/auth');
+const { authenticate, constantTimeEqual, sha256Hex, requireRole } = require('../src/middleware/auth');
+const smes = require('../src/data/smes');
 
 const bearer = (key) => ({ authorization: `Bearer ${key}` });
 
@@ -82,6 +86,65 @@ describe('POST /api/invoices — authentication', () => {
     const res = await request(app).get('/api/invoices');
     expect(res.status).toBe(200);
     expect(res.headers['www-authenticate']).toBeUndefined();
+  });
+});
+
+describe('SME key binding on POST /api/invoices (#1789)', () => {
+  const boundInvoice = { sme: 'Acme', debtor: 'Buyer', amount: 500, dueDate: '2027-01-01' };
+
+  afterEach(() => {
+    smes.resetSmes();
+    require('../src/data/store').reset();
+    delete process.env.REQUIRE_SME_KEY_BINDING;
+  });
+
+  test('authenticate returns smeId on the principal for a bound key', () => {
+    expect(authenticate(BOUND_SME_KEY)).toEqual({
+      keyId: 'test-bound-sme',
+      role: 'sme',
+      smeId: BOUND_SME_ID,
+    });
+    expect(authenticate(SME_KEY)).toEqual({ keyId: 'test-sme', role: 'sme' });
+  });
+
+  test('a bound key creating an invoice for another smeId gets 403 SME_KEY_MISMATCH', async () => {
+    const res = await request(app)
+      .post('/api/invoices')
+      .set(bearer(BOUND_SME_KEY))
+      .send({ ...boundInvoice, smeId: 'SME_other-company' });
+    expect(res.status).toBe(403);
+    expect(res.headers['content-type']).toMatch(/^application\/problem\+json\b/);
+    expect(res.body.code).toBe('SME_KEY_MISMATCH');
+  });
+
+  test('a bound key without smeId in the body gets its own SME', async () => {
+    const sme = smes.createSme({
+      legalName: 'Bound Co',
+      registrationNumber: 'BOUND-1',
+      country: 'GB',
+      stellarAddress: 'GA7TXEBMEPQCLHIYCWDN7RKAO5IMRD2UV7O7TZXMEW6VZUMEXNR4XBB5',
+      contactEmail: 'bound@acme.test',
+    });
+    const key = 'lf_dynamic_bound_key';
+    config.apiKeys.push({ id: 'dynamic-bound', role: 'sme', hash: sha256(key), smeId: sme.id });
+    try {
+      const body = { debtor: 'Buyer', amount: 500, dueDate: '2027-01-01' };
+      const res = await request(app).post('/api/invoices').set(bearer(key)).send(body);
+      expect(res.status).toBe(201);
+      expect(res.body.data.smeId).toBe(sme.id);
+      expect(res.body.data.sme).toBe('Bound Co');
+      expect(res.body.data.createdBy).toBe('dynamic-bound');
+    } finally {
+      config.apiKeys.pop();
+    }
+  });
+
+  test('REQUIRE_SME_KEY_BINDING=true rejects unbound sme keys with problem+json', async () => {
+    process.env.REQUIRE_SME_KEY_BINDING = 'true';
+    const res = await request(app).post('/api/invoices').set(bearer(SME_KEY)).send(boundInvoice);
+    expect(res.status).toBe(403);
+    expect(res.headers['content-type']).toMatch(/^application\/problem\+json\b/);
+    expect(res.body.code).toBe('SME_KEY_BINDING_REQUIRED');
   });
 });
 
@@ -335,11 +398,12 @@ describe('unconfigured API keys', () => {
 });
 
 describe('configuration parsing', () => {
-  test('API_KEYS entries are parsed into id/role/hash', () => {
+  test('API_KEYS entries are parsed into id/role/hash and optional smeId', () => {
     expect(config.apiKeys).toEqual([
       { id: 'test-sme', role: 'sme', hash: sha256(SME_KEY) },
       { id: 'test-investor', role: 'investor', hash: sha256(INVESTOR_KEY) },
       { id: 'test-admin', role: 'admin', hash: sha256(ADMIN_KEY) },
+      { id: 'test-bound-sme', role: 'sme', hash: sha256(BOUND_SME_KEY), smeId: BOUND_SME_ID },
     ]);
   });
 

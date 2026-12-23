@@ -1,5 +1,7 @@
 # Invoice-State Operations Runbook
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 Operator runbook for the LiquiFact backend invoice-state subsystem. This document covers configuration, common failure modes, alerts/signals, and recovery procedures for the invoice-state API and the state-transition logic in `src/services/invoiceStateMachine.js`.
 
 ---

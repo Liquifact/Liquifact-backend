@@ -6,8 +6,13 @@ const { StrKey } = require('@stellar/stellar-sdk');
 const app = require('../src/app');
 const store = require('../src/data/store');
 const escrowReader = require('../src/routes/escrow');
-const { exactStroops } = require('../src/routes/invoices');
 const { auditLog } = require('../src/audit/audit-log');
+const contractReader = require('../src/stellar/contract-reader');
+const { exactStroops, clearAllowlistCache } = require('../src/routes/invoices');
+const { auditLog } = require('../src/audit/audit-log');
+
+const INVESTOR_A = StrKey.encodeEd25519PublicKey(Buffer.alloc(32, 11));
+const INVESTOR_B = StrKey.encodeEd25519PublicKey(Buffer.alloc(32, 12));
 
 const CONTRACT_A = StrKey.encodeContract(Buffer.alloc(32, 5));
 const CONTRACT_B = StrKey.encodeContract(Buffer.alloc(32, 6));
@@ -182,5 +187,150 @@ describe('verified invoice escrow linking (#1553)', () => {
     expect(res.body.components.schemas).toHaveProperty('Escrow');
     expect(res.body.components.schemas).toHaveProperty('LinkError');
     expect(res.body.components.schemas.Invoice.properties).toHaveProperty('escrowContractId');
+  });
+});
+
+describe('escrow allowlist gate on off-chain funding', () => {
+  let sim;
+  beforeEach(() => {
+    store.reset();
+    clearAllowlistCache();
+    auditLog.resetForTests();
+    delete process.env.ALLOWLIST_CHECK;
+    sim = jest.spyOn(contractReader, 'simulateRead');
+  });
+  afterEach(() => {
+    sim.mockRestore();
+    delete process.env.ALLOWLIST_CHECK;
+  });
+
+  test('non-allowlisted investor gets 403 INVESTOR_NOT_ALLOWLISTED and is audited', async () => {
+    store.linkEscrow(store.get('INV_0002'), CONTRACT_A);
+    sim.mockImplementation(async (method) => (method === 'is_allowlist_active' ? true : false));
+
+    const res = await request(app)
+      .post('/api/invoices/INV_0002/fund')
+      .set(authHeader('investor'))
+      .send({ amount: '100', investor: INVESTOR_A });
+
+    expect(res.status).toBe(403);
+    expect(res.headers['content-type']).toMatch(/application\/problem\+json/);
+    expect(res.body.code).toBe('INVESTOR_NOT_ALLOWLISTED');
+    expect(sim).toHaveBeenCalledWith('is_allowlist_active', [], expect.objectContaining({ contractId: CONTRACT_A }));
+    expect(sim).toHaveBeenCalledWith('is_investor_allowlisted', expect.any(Array), expect.objectContaining({ contractId: CONTRACT_A }));
+    expect(store.get('INV_0002').fundedAmount).toBe('18000');
+
+    const entries = auditLog.query({ action: 'invoice.fund', resourceId: 'INV_0002' }).data;
+    expect(entries.length).toBeGreaterThan(0);
+    expect(entries[0]).toMatchObject({ outcome: 'rejected', statusCode: 403 });
+  });
+
+  test('allowlisted investor succeeds and is audited', async () => {
+    store.linkEscrow(store.get('INV_0002'), CONTRACT_A);
+    sim.mockImplementation(async () => true);
+
+    const res = await request(app)
+      .post('/api/invoices/INV_0002/fund')
+      .set(authHeader('investor'))
+      .send({ amount: '100', investor: INVESTOR_A });
+
+    expect(res.status).toBe(200);
+    expect(res.body.data.fundedAmount).toBe('18100');
+
+    const entries = auditLog.query({ action: 'invoice.fund', resourceId: 'INV_0002' }).data;
+    expect(entries[0]).toMatchObject({ outcome: 'success', statusCode: 200 });
+    expect(entries[0].metadata).toMatchObject({ allowlistChecked: true, allowlistActive: true, allowlistEligible: true });
+  });
+
+  test('allowlist inactive on-chain allows any investor without calling is_investor_allowlisted', async () => {
+    store.linkEscrow(store.get('INV_0002'), CONTRACT_A);
+    sim.mockResolvedValue(false);
+
+    const res = await request(app)
+      .post('/api/invoices/INV_0002/fund')
+      .set(authHeader('investor'))
+      .send({ amount: '100', investor: INVESTOR_A });
+
+    expect(res.status).toBe(200);
+    expect(sim).toHaveBeenCalledTimes(1);
+    expect(sim).toHaveBeenCalledWith('is_allowlist_active', [], expect.objectContaining({ contractId: CONTRACT_A }));
+  });
+
+  test('RPC failure returns 503 ALLOWLIST_UNAVAILABLE unless ALLOWLIST_CHECK=off', async () => {
+    store.linkEscrow(store.get('INV_0002'), CONTRACT_A);
+    sim.mockRejectedValue(new Error('RPC down'));
+
+    const failRes = await request(app)
+      .post('/api/invoices/INV_0002/fund')
+      .set(authHeader('investor'))
+      .send({ amount: '100', investor: INVESTOR_A });
+
+    expect(failRes.status).toBe(503);
+    expect(failRes.headers['content-type']).toMatch(/application\/problem\+json/);
+    expect(failRes.body.code).toBe('ALLOWLIST_UNAVAILABLE');
+
+    process.env.ALLOWLIST_CHECK = 'off';
+    const bypassRes = await request(app)
+      .post('/api/invoices/INV_0002/fund')
+      .set(authHeader('investor'))
+      .send({ amount: '100', investor: INVESTOR_A });
+
+    expect(bypassRes.status).toBe(200);
+  });
+
+  test('off-chain-only invoices skip the allowlist check', async () => {
+    const res = await request(app)
+      .post('/api/invoices/INV_0002/fund')
+      .set(authHeader('investor'))
+      .send({ amount: '100', investor: INVESTOR_A });
+
+    expect(res.status).toBe(200);
+    expect(sim).not.toHaveBeenCalled();
+  });
+
+  test('results are cached per contract and investor', async () => {
+    const second = store.create({ sme: 'B', debtor: 'C', amount: 1000, yieldBps: 800, dueDate: '2027-06-01', smeAddress: null });
+    store.linkEscrow(store.get('INV_0002'), CONTRACT_A);
+    store.linkEscrow(second, CONTRACT_B);
+    sim.mockImplementation(async () => true);
+
+    await request(app).post('/api/invoices/INV_0002/fund').set(authHeader('investor')).send({ amount: '50', investor: INVESTOR_A });
+    await request(app).post('/api/invoices/INV_0002/fund').set(authHeader('investor')).send({ amount: '50', investor: INVESTOR_A });
+    // Second call for same (CONTRACT_A, INVESTOR_A) hits cache: only 2 RPC calls total
+    expect(sim).toHaveBeenCalledTimes(2);
+
+    // Different investor on same contract triggers a fresh check
+    await request(app).post('/api/invoices/INV_0002/fund').set(authHeader('investor')).send({ amount: '50', investor: INVESTOR_B });
+    expect(sim).toHaveBeenCalledTimes(4);
+
+    // Same investor on different contract triggers a fresh check
+    await request(app).post('/api/invoices/' + second.id + '/fund').set(authHeader('investor')).send({ amount: '50', investor: INVESTOR_A });
+    expect(sim).toHaveBeenCalledTimes(6);
+  });
+
+  test('quote endpoint reports eligibility when investor query param is provided', async () => {
+    store.linkEscrow(store.get('INV_0002'), CONTRACT_A);
+    sim.mockImplementation(async (method) => (method === 'is_allowlist_active' ? true : false));
+
+    const res = await request(app)
+      .get('/api/invoices/INV_0002/quote')
+      .query({ amount: '100', investor: INVESTOR_A });
+
+    expect(res.status).toBe(200);
+    expect(res.body.eligibility).toEqual({
+      checked: true,
+      active: true,
+      allowlisted: false,
+      eligible: false,
+    });
+  });
+
+  test('OpenAPI documents 403 and 503 on fund and eligibility on quote', async () => {
+    const res = await request(app).get('/openapi.json');
+    const fundResponses = res.body.paths['/api/invoices/{id}/fund'].post.responses;
+    expect(fundResponses['403']).toBeDefined();
+    expect(fundResponses['503']).toBeDefined();
+    const quoteParams = res.body.paths['/api/invoices/{id}/quote'].get.parameters;
+    expect(quoteParams.some((p) => p.name === 'investor')).toBe(true);
   });
 });

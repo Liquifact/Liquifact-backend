@@ -456,9 +456,94 @@ describe('Central Invoice State Machine (src/domain/invoice-state.js)', () => {
     });
   });
 
-  describe('docs/invoice-states.md consistency', () => {
+  describe('allowedActions in API responses', () => {
+    beforeEach(() => {
+      store.reset();
+    });
+
+    function createOpenInvoice(overrides = {}) {
+      return store.create({
+        sme: 'Allowed Actions SME',
+        smeAddress: SME_ADDR,
+        debtor: 'Allowed Actions Debtor',
+        amount: 1000,
+        currency: 'USDC',
+        yieldBps: 800,
+        dueDate: '2027-12-31',
+        ...overrides,
+      });
+    }
+
+    test('open invoice lists fund, upload_document and cancel in list and detail responses', async () => {
+      const inv = createOpenInvoice();
+      const expected = ['fund', 'upload_document', 'cancel'];
+
+      const detail = await request(app).get(`/api/invoices/${inv.id}`);
+      expect(detail.status).toBe(200);
+      expect(detail.body.data.allowedActions).toEqual(expected);
+
+      const list = await request(app).get('/api/invoices');
+      expect(list.status).toBe(200);
+      const listed = list.body.data.find((i) => i.id === inv.id);
+      expect(listed.allowedActions).toEqual(expected);
+    });
+
+    test('settled invoice returns an empty allowedActions array', async () => {
+      const inv = createOpenInvoice();
+      store.fund(inv, 1000, INVESTOR_A);
+      store.settle(inv);
+
+      const res = await request(app).get(`/api/invoices/${inv.id}`);
+      expect(res.status).toBe(200);
+      expect(res.body.data.allowedActions).toEqual([]);
+    });
+
+    test('matured open invoice omits fund from allowedActions', async () => {
+      const inv = createOpenInvoice({ dueDate: '2020-01-01' });
+
+      const res = await request(app).get(`/api/invoices/${inv.id}`);
+      expect(res.status).toBe(200);
+      expect(res.body.data.allowedActions).toEqual(['upload_document', 'cancel']);
+    });
+
+    test('fund, settle and cancel responses include allowedActions', async () => {
+      const inv = createOpenInvoice();
+
+      const fundRes = await request(app)
+        .post(`/api/invoices/${inv.id}/fund`)
+        .set(authHeader('investor'))
+        .send({ amount: '400', investor: INVESTOR_A });
+      expect(fundRes.status).toBe(200);
+      expect(fundRes.body.data.allowedActions).toEqual(['fund', 'upload_document', 'cancel']);
+
+      const cancelRes = await request(app)
+        .post(`/api/invoices/${inv.id}/cancel`)
+        .set(authHeader('admin'));
+      expect(cancelRes.status).toBe(200);
+      expect(cancelRes.body.data.allowedActions).toEqual([]);
+
+      const fundedInv = createOpenInvoice();
+      store.fund(fundedInv, 1000, INVESTOR_A);
+      const settleRes = await request(app)
+        .post(`/api/invoices/${fundedInv.id}/settle`)
+        .set(authHeader('admin'));
+      expect(settleRes.status).toBe(200);
+      expect(settleRes.body.data.allowedActions).toEqual([]);
+    });
+
+    test('OpenAPI Invoice schema documents allowedActions', () => {
+      const { buildSpec } = require('../src/openapi');
+      const spec = buildSpec('http://localhost:3000');
+      const schema = spec.components.schemas.Invoice;
+      expect(schema.properties.allowedActions).toBeDefined();
+      expect(schema.properties.allowedActions.type).toBe('array');
+      expect(schema.properties.allowedActions.items.enum).toEqual(ACTIONS);
+    });
+  });
+
+  describe('docs/invoice-state.md consistency', () => {
     test('documents every status, action, transition, and terminal state from the table', () => {
-      const docPath = path.join(__dirname, '..', 'docs', 'invoice-states.md');
+      const docPath = path.join(__dirname, '..', 'docs', 'invoice-state.md');
       const doc = fs.readFileSync(docPath, 'utf8');
 
       expect(doc).toContain('src/domain/invoice-state.js');

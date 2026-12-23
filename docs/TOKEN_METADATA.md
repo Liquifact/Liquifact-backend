@@ -1,5 +1,7 @@
 # Token Metadata Service
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 ## Overview
 
 The token metadata service (`src/services/tokenMeta.js`) fetches and caches Stellar token details (symbol, name, decimals) from Horizon or Soroban RPC. It implements TTL-based caching with invalidation strategies to balance freshness with performance.

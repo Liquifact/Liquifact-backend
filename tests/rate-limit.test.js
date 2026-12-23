@@ -122,31 +122,109 @@ describe('Sliding-window rate limiter', () => {
       expect(r3.body.retryAfter).toBeGreaterThanOrEqual(1);
     });
 
-    test('isolates budgets per API key and never stores raw keys in limiter state', async () => {
-      const limiter = createRateLimiter({ windowMs: 60_000, max: 1, maxClients: 50, namespace: 'iso' });
-      const testApp = buildTestApp(limiter);
+    test('isolates budgets per verified API key and falls back to IP for unverified tokens', async () => {
+      // We need to mock authenticate for this unit test since we're testing rate-limit
+      // in isolation without full auth config
+      const rateLimit = require('../src/middleware/rate-limit');
+      const auth = require('../src/middleware/auth');
+      
+      // Mock authenticate to verify only 'valid' prefixed keys
+      const originalAuthenticate = auth.authenticate;
+      jest.spyOn(auth, 'authenticate').mockImplementation((key) => {
+        if (key.startsWith('valid_')) {
+          return { keyId: key, role: 'admin' };
+        }
+        return null;
+      });
 
-      const secretA = 'ak_live_super_secret_key_alpha';
-      const secretB = 'ak_live_super_secret_key_beta';
+      try {
+        // Clear limiter before test
+        rateLimit.resetAllLimiters();
+        
+        const limiter = rateLimit.createRateLimiter({ windowMs: 60_000, max: 1, maxClients: 50, namespace: 'iso' });
+        const testApp = buildTestApp(limiter);
 
-      const a1 = await request(testApp).post('/test').set('Authorization', `Bearer ${secretA}`);
-      expect(a1.status).toBe(200);
+        const secretA = 'valid_key_alpha';
+        const secretB = 'valid_key_beta';
+        const fakeTokenA = 'fake_token_one';
+        const fakeTokenB = 'fake_token_two';
 
-      // Key A is now exhausted
-      const a2 = await request(testApp).post('/test').set('Authorization', `Bearer ${secretA}`);
-      expect(a2.status).toBe(429);
+        // Valid key A gets its own budget
+        const a1 = await request(testApp).post('/test').set('Authorization', `Bearer ${secretA}`);
+        expect(a1.status).toBe(200);
 
-      // Key B still has its own independent budget
-      const b1 = await request(testApp).post('/test').set('X-API-Key', secretB);
-      expect(b1.status).toBe(200);
+        // Key A is exhausted
+        const a2 = await request(testApp).post('/test').set('Authorization', `Bearer ${secretA}`);
+        expect(a2.status).toBe(429);
 
-      // Raw secrets must never appear in store keys
-      const storedKeys = limiter.store.keys();
-      expect(storedKeys.length).toBe(2);
-      for (const k of storedKeys) {
-        expect(k).not.toContain(secretA);
-        expect(k).not.toContain(secretB);
-        expect(k).toMatch(/^iso:apikey:[0-9a-f]{64}$/);
+        // Valid key B gets its own independent budget
+        const b1 = await request(testApp).post('/test').set('X-API-Key', secretB);
+        expect(b1.status).toBe(200);
+
+        // Key B is exhausted
+        const b2 = await request(testApp).post('/test').set('X-API-Key', secretB);
+        expect(b2.status).toBe(429);
+
+        // Fake token A falls back to IP bucketing and shares budget with fake token B
+        // (both are from the same test client IP). First fake token exhausts the IP budget.
+        const fake1 = await request(testApp).post('/test').set('Authorization', `Bearer ${fakeTokenA}`);
+        expect(fake1.status).toBe(200);
+
+        // Second fake token from the same IP is blocked (shares budget with first fake)
+        const fake2 = await request(testApp).post('/test').set('Authorization', `Bearer ${fakeTokenB}`);
+        expect(fake2.status).toBe(429);
+
+        // Verify that stored keys do not contain fake tokens (they key by IP instead)
+        const storedKeys = limiter.store.keys();
+        expect(storedKeys.length).toBe(3); // 2 apikey + 1 ip
+        const apiKeyCount = storedKeys.filter(k => k.includes(':apikey:')).length;
+        const ipCount = storedKeys.filter(k => k.includes(':ip:')).length;
+        expect(apiKeyCount).toBe(2);
+        expect(ipCount).toBe(1);
+        for (const k of storedKeys) {
+          expect(k).not.toContain(fakeTokenA);
+          expect(k).not.toContain(fakeTokenB);
+        }
+      } finally {
+        auth.authenticate.mockRestore();
+      }
+    });
+
+    test('never stores raw keys in limiter state', async () => {
+      const auth = require('../src/middleware/auth');
+      const rateLimit = require('../src/middleware/rate-limit');
+      
+      // Mock authenticate to verify only 'valid' prefixed keys
+      jest.spyOn(auth, 'authenticate').mockImplementation((key) => {
+        if (key.startsWith('valid_')) {
+          return { keyId: key, role: 'admin' };
+        }
+        return null;
+      });
+
+      try {
+        rateLimit.resetAllLimiters();
+        const limiter = rateLimit.createRateLimiter({ windowMs: 60_000, max: 1, maxClients: 50, namespace: 'iso' });
+        const testApp = buildTestApp(limiter);
+
+        const secretA = 'valid_key_alpha';
+        const secretB = 'valid_key_beta';
+
+        const a1 = await request(testApp).post('/test').set('Authorization', `Bearer ${secretA}`);
+        expect(a1.status).toBe(200);
+
+        const b1 = await request(testApp).post('/test').set('X-API-Key', secretB);
+        expect(b1.status).toBe(200);
+
+        // Raw secrets must never appear in store keys
+        const storedKeys = limiter.store.keys();
+        for (const k of storedKeys) {
+          expect(k).not.toContain(secretA);
+          expect(k).not.toContain(secretB);
+          expect(k).toMatch(/^iso:apikey:[0-9a-f]{64}$|^iso:ip:/);
+        }
+      } finally {
+        auth.authenticate.mockRestore();
       }
     });
 
