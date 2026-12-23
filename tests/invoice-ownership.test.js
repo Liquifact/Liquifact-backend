@@ -2,6 +2,9 @@
 
 const request = require('supertest');
 const crypto = require('crypto');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
 
 const sha256 = (value) => crypto.createHash('sha256').update(value).digest('hex');
 const SME_OWNER = 'lf_owner_key';
@@ -22,6 +25,7 @@ const store = require('../src/data/store');
 const { defaultDocumentStore } = require('../src/data/documentStore');
 const { auditLog } = require('../src/audit/audit-log');
 const smes = require('../src/data/smes');
+const { JsonFileAdapter } = require('../src/data/json-file-adapter');
 
 const bearer = (key) => ({ authorization: `Bearer ${key}` });
 const invoiceBody = {
@@ -116,6 +120,35 @@ describe('SME invoice ownership', () => {
       .post(`/api/invoices/${adminId}/document`)
       .set(bearer(INVESTOR_KEY))
       .attach('file', pdf, 'investor.pdf')).status).toBe(403);
+  });
+
+  test('owner can still cancel after the JSON file adapter reloads createdBy', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'liquifact-ownership-'));
+    const file = path.join(dir, 'data.json');
+    try {
+      const adapter1 = new JsonFileAdapter({ filePath: file });
+      store.setAdapter(adapter1);
+
+      const created = await createOwnedInvoice();
+      expect(created.status).toBe(201);
+      const id = created.body.data.id;
+      expect(store.get(id).createdBy).toBe('owner');
+
+      await adapter1.flush();
+
+      const adapter2 = new JsonFileAdapter({ filePath: file });
+      store.setAdapter(adapter2);
+      expect(store.get(id).createdBy).toBe('owner');
+
+      const cancelled = await request(app).post(`/api/invoices/${id}/cancel`).set(bearer(SME_OWNER)).send();
+      expect(cancelled.status).toBe(200);
+      expect(cancelled.body.data.status).toBe('cancelled');
+    } finally {
+      store.resetAdapter();
+      if (fs.existsSync(dir)) {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }
   });
 
   test('OpenAPI documents NOT_INVOICE_OWNER on cancel and document upload', async () => {
