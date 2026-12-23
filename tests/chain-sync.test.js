@@ -43,18 +43,43 @@ describe('chain-sync.applyEvents', () => {
     const before = contributions.sumForInvoice(inv.id);
 
     const res = chainSync.applyEvents([
-      evt({ id: 'e1', type: 'funded', data: { investor: 'GINVESTOR1', amount: '1000' } }),
+      evt({ id: 'e1', type: 'funded', data: { investor: 'GINVESTOR1', amount: '1000000000' } }),
     ]);
 
     expect(res.applied).toBe(1);
     expect(res.ignored).toBe(0);
     expect(res.byType.funded).toBe(1);
-    expect(contributions.sumForInvoice(inv.id)).toBe(before + 1000n * 10000000n); // amount is whole units; sumForInvoice returns stroops
+    expect(contributions.sumForInvoice(inv.id)).toBe(before + 1000000000n); // 100 units in stroops
+    expect(inv.fundedAmount).toBe('18100'); // seeded 18000 + 100 units
+  });
+
+  test('funded amount above Number.MAX_SAFE_INTEGER is applied without precision loss', () => {
+    const largeStroops = 9007199254740993n; // 2^53 + 1 (Number() would round to 9007199254740992)
+    const inv = store.create({
+      sme: 'Big Co',
+      smeAddress: 'GBBIGCODEMOADDRESSXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX',
+      debtor: 'Mega Corp',
+      amountMinor: largeStroops,
+      currency: 'USDC',
+      yieldBps: 500,
+      dueDate: '2027-01-01',
+    });
+    inv.escrowContractId = CONTRACT;
+
+    const res = chainSync.applyEvents([
+      evt({ id: 'e-big', type: 'funded', data: { investor: 'GINVESTOR_BIG', amount: largeStroops.toString() } }),
+    ]);
+
+    expect(res.applied).toBe(1);
+    expect(res.ignored).toBe(0);
+    expect(contributions.sumForInvoice(inv.id)).toBe(largeStroops);
+    expect(inv.fundedAmountMinor).toBe(largeStroops);
+    expect(inv.status).toBe('funded');
   });
 
   test('duplicate event is ignored (idempotent)', () => {
     linkInvoice('INV_0002');
-    const e = evt({ id: 'dup-1', type: 'funded', data: { investor: 'GINVESTOR1', amount: '500' } });
+    const e = evt({ id: 'dup-1', type: 'funded', data: { investor: 'GINVESTOR1', amount: '5000000000' } });
 
     const first = chainSync.applyEvents([e]);
     const second = chainSync.applyEvents([e]);
@@ -67,7 +92,7 @@ describe('chain-sync.applyEvents', () => {
 
   test('unknown contract is ignored', () => {
     const res = chainSync.applyEvents([
-      evt({ id: 'x1', type: 'funded', contractId: OTHER_CONTRACT, data: { investor: 'G', amount: '10' } }),
+      evt({ id: 'x1', type: 'funded', contractId: OTHER_CONTRACT, data: { investor: 'G', amount: '100000000' } }),
     ]);
     expect(res.applied).toBe(0);
     expect(res.ignoredReasons.unknownContract).toBe(1);
@@ -81,10 +106,24 @@ describe('chain-sync.applyEvents', () => {
     expect(res.ignoredReasons.malformedData).toBe(1);
   });
 
+  test('non-integer funded amounts are ignored as malformedData', () => {
+    linkInvoice('INV_0002');
+    const res = chainSync.applyEvents([
+      evt({ id: 'm-dec', type: 'funded', data: { investor: 'GINVESTOR1', amount: '100.5' } }),
+      evt({ id: 'm-str', type: 'funded', data: { investor: 'GINVESTOR1', amount: 'abc' } }),
+      evt({ id: 'm-neg', type: 'funded', data: { investor: 'GINVESTOR1', amount: '-100' } }),
+      evt({ id: 'm-sci', type: 'funded', data: { investor: 'GINVESTOR1', amount: '1e7' } }),
+      evt({ id: 'm-zero', type: 'funded', data: { investor: 'GINVESTOR1', amount: '0' } }),
+    ]);
+    expect(res.applied).toBe(0);
+    expect(res.ignored).toBe(5);
+    expect(res.ignoredReasons.malformedData).toBe(5);
+  });
+
   test('funded against a settled invoice is ignored (state conflict)', () => {
     const inv = linkInvoice('INV_0004'); // seeded as settled
     const res = chainSync.applyEvents([
-      evt({ id: 'sc1', type: 'funded', data: { investor: 'G', amount: '10' } }),
+      evt({ id: 'sc1', type: 'funded', data: { investor: 'G', amount: '100000000' } }),
     ]);
     expect(res.applied).toBe(0);
     expect(res.ignoredReasons.stateConflict).toBe(1);
@@ -93,9 +132,9 @@ describe('chain-sync.applyEvents', () => {
 
   test('funding_target_reached flips status to funded and emits invoice.funded', () => {
     const inv = linkInvoice('INV_0002'); // seeded: amountMinor 25000, fundedAmountMinor 18000, remaining 7000
-    // Fund the remaining capacity to reach the target.
+    // Fund the remaining capacity (7000 units = 70000000000 stroops) to reach the target.
     chainSync.applyEvents([
-      evt({ id: 'f-full', type: 'funded', data: { investor: 'G', amount: '7000' } }),
+      evt({ id: 'f-full', type: 'funded', data: { investor: 'G', amount: '70000000000' } }),
     ]);
     expect(inv.status).toBe('funded');
 
@@ -147,7 +186,7 @@ describe('chain-sync.applyEvents', () => {
     }
   });
 
-  test('settled twice — second is duplicate', () => {
+  test('settled twice â€” second is duplicate', () => {
     linkInvoice('INV_0003');
     const e = evt({ id: 'st-dup', type: 'settled' });
     chainSync.applyEvents([e]);
@@ -227,12 +266,12 @@ describe('chain-sync.applyEvents', () => {
     expect(inv.status).toBe('cancelled');
   });
 
-  test('out-of-order ledgers: settled at ledger 50 before funded at ledger 10 — settled is applied, funded then ignored as state conflict', () => {
+  test('out-of-order ledgers: settled at ledger 50 before funded at ledger 10 â€” settled is applied, funded then ignored as state conflict', () => {
     const inv = linkInvoice('INV_0001'); // open, empty
     // INV_0001 starts empty; funded applies at ledger 10, settled at ledger 50.
     const res = chainSync.applyEvents([
       evt({ id: 'oo-settled', type: 'settled', ledger: 50 }),
-      evt({ id: 'oo-funded', type: 'funded', ledger: 10, data: { investor: 'G', amount: '100' } }),
+      evt({ id: 'oo-funded', type: 'funded', ledger: 10, data: { investor: 'G', amount: '1000000000' } }),
     ]);
 
     // Sorted by ledger: funded first (10), then settled (50).
@@ -240,18 +279,54 @@ describe('chain-sync.applyEvents', () => {
     expect(res.applied).toBe(2);
   });
 
-  // TODO(ci): re-enable â€” replay throws InvalidStateTransitionError (settle on open invoice) after the central invoice state machine (#1733)
-  test.skip('full replay of the same event list is a no-op', () => {
+  test('full replay of the same event list is a no-op', () => {
     linkInvoice('INV_0002'); // remaining capacity 7000
     const events = [
-      evt({ id: 'r1', type: 'funded', data: { investor: 'G1', amount: '500' } }),
+      evt({ id: 'r1', type: 'funded', data: { investor: 'G1', amount: '5000000000' } }),
       evt({ id: 'r2', type: 'settled' }),
     ];
     const first = chainSync.applyEvents(events);
     const second = chainSync.applyEvents(events);
-    expect(first.applied).toBe(2);
+    expect(first.applied).toBe(1);
+    expect(first.ignored).toBe(1);
+    expect(first.ignoredReasons.invalidTransition).toBe(1);
     expect(second.applied).toBe(0);
     expect(second.ignored).toBe(2);
+  });
+
+  test('disallowed transition is ignored with invalidTransition reason and later events in batch still apply', () => {
+    const inv = linkInvoice('INV_0002'); // open, remaining capacity 7000
+    const res = chainSync.applyEvents([
+      evt({ id: 'mb-1', type: 'settled', ledger: 10 }), // disallowed: open -> settle
+      evt({ id: 'mb-2', type: 'funded', ledger: 20, data: { investor: 'GINV1', amount: '7000' } }), // fills invoice -> funded
+      evt({ id: 'mb-3', type: 'settled', ledger: 30 }), // now allowed: funded -> settled
+    ]);
+
+    expect(res.applied).toBe(2);
+    expect(res.ignored).toBe(1);
+    expect(res.ignoredReasons.invalidTransition).toBe(1);
+    expect(inv.status).toBe('settled');
+
+    const entries = auditLog.auditLog.entries();
+    const rejected = entries.find(
+      (e) => e.action === 'invoice.chain_sync' && e.resourceId === inv.id && e.outcome === 'rejected'
+    );
+    expect(rejected).toBeDefined();
+    expect(rejected.actor).toBe('indexer');
+    expect(rejected.metadata.eventId).toBe('mb-1');
+    expect(rejected.metadata.reason).toBe('invalidTransition');
+  });
+
+  test('unexpected errors from store are not swallowed', () => {
+    linkInvoice('INV_0003'); // funded
+    const boom = new Error('db connection lost');
+    const failingData = {
+      list: () => store.list(),
+      settle: () => { throw boom; },
+    };
+    expect(() =>
+      chainSync.applyEvents([evt({ id: 'err-1', type: 'settled' })], { data: failingData })
+    ).toThrow('db connection lost');
   });
 
   test('unknown event type is ignored with a specific reason', () => {

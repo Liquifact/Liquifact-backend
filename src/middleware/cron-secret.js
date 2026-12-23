@@ -1,5 +1,7 @@
 'use strict';
 
+const { checkAdminAuthLimit, recordAdminAuthFailure } = require('./rate-limit');
+
 /**
  * Shared guard for internal cron/scheduler endpoints.
  *
@@ -43,10 +45,15 @@ function requireCronSecret(req, res, next) {
     return res.status(404).json({ error: 'Not found' });
   }
 
+  if (!checkAdminAuthLimit(req, res)) {
+    return;
+  }
+
   const authHeader = req.headers['authorization'] ?? '';
   const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : '';
 
   if (!safeEqual(token, secret)) {
+    recordAdminAuthFailure(req, res);
     return res.status(401).json({
       type: 'https://liquifact.io/problems/unauthorized',
       title: 'Unauthorized',

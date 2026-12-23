@@ -1,6 +1,8 @@
 'use strict';
 
+const config = require('../config');
 const defaultLogger = require('../logger');
+const { resolveRoutePattern } = require('./metrics');
 
 /**
  * Creates an access logging middleware that emits a structured log entry on response finish.
@@ -12,8 +14,10 @@ const defaultLogger = require('../logger');
  */
 function createAccessLogMiddleware(options = {}) {
   const logger = options.logger || defaultLogger;
-  const isTest = process.env.NODE_ENV === 'test';
-  const accessLogEnv = process.env.ACCESS_LOG === 'true' || process.env.ACCESS_LOG === '1';
+  const isTest = config.nodeEnv === 'test';
+  // Read at middleware construction time so the flag can be flipped at runtime
+  // (validated centrally in src/config.js).
+  const accessLogEnv = config.isAccessLogEnabled();
 
   // Disabled in test environment by default unless explicitly enabled via ACCESS_LOG=true or options.enabled
   const isEnabled = options.enabled !== undefined
@@ -31,10 +35,8 @@ function createAccessLogMiddleware(options = {}) {
       const endHrTime = process.hrtime.bigint();
       const durationMs = Number((endHrTime - startHrTime) / 1000000n);
 
-      // Route pattern only (req.route.path), never raw URL params or query strings
-      const route = (req.route && typeof req.route.path === 'string')
-        ? req.route.path
-        : 'unmatched';
+      // Route pattern only (baseUrl + route path), never raw URL params or query strings
+      const route = resolveRoutePattern(req);
 
       const entry = {
         method: req.method,
@@ -43,9 +45,14 @@ function createAccessLogMiddleware(options = {}) {
         durationMs,
       };
 
-      const requestId = req.id || req.headers['x-request-id'];
-      if (requestId) {
-        entry.requestId = requestId;
+      // req.id is validated by request-id middleware; never trust the raw header here
+      if (req.id) {
+        entry.requestId = req.id;
+      }
+
+      const keyId = req.principal && req.principal.keyId;
+      if (keyId) {
+        entry.keyId = keyId;
       }
 
       logger.info('HTTP request completed', entry);

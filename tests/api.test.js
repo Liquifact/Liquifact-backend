@@ -75,6 +75,8 @@ describe('system', () => {
     expect(fund.requestBody.content['application/json'].schema.properties.allowPartial).toBeDefined();
     const schemas = spec.body.components.schemas;
     expect(schemas.Invoice.properties.remainingCapacity).toBeDefined();
+    expect(schemas.Invoice.properties.overdue).toBeDefined();
+    expect(schemas.Invoice.properties.daysOverdue).toBeDefined();
     expect(schemas.FundingError).toBeDefined();
     expect(schemas.FundRequest).toBeDefined();
     expect(schemas.FundResponse).toBeDefined();
@@ -153,7 +155,17 @@ describe('duplicate invoice guard', () => {
     expect(schema.properties.confirmNotDuplicate.type).toBe('boolean');
     expect(post.responses).toHaveProperty('400');
     expect(post.responses).toHaveProperty('409');
-    expect(post.responses['409'].content['application/json'].schema.properties.code.enum).toEqual(['DUPLICATE_INVOICE', 'POSSIBLE_DUPLICATE']);
+    const problem409 = post.responses['409'].content['application/problem+json'].schema;
+    expect(problem409.properties.code.enum).toEqual(
+      expect.arrayContaining(['DUPLICATE_INVOICE', 'POSSIBLE_DUPLICATE']),
+    );
+    expect(problem409.properties.existingId).toBeDefined();
+    expect(post.responses['400'].content['application/problem+json'].schema.properties.code.enum)
+      .toContain('SME_ID_REQUIRED');
+    expect(post.responses['403'].content['application/problem+json'].schema.properties.code.enum)
+      .toContain('SME_NOT_VERIFIED');
+    expect(post.responses['404'].content['application/problem+json'].schema.properties.code.enum)
+      .toContain('SME_NOT_FOUND');
   });
 
   test('permits multiple invoices without invoice numbers and gives them distinct ids', async () => {
@@ -167,16 +179,30 @@ describe('duplicate invoice guard', () => {
     expect(second.body.data.id).not.toBe(first.body.data.id);
   });
 
-  test('exact and possible duplicates are rejected with 409', async () => {
+  test('exact and possible duplicates are rejected with 409 problem+json', async () => {
     const first = await request(app).post('/api/invoices').set(authHeader()).send(invoice({ invoiceNumber: 'DUP-1' }));
     const exact = await request(app).post('/api/invoices').set(authHeader()).send(invoice({ invoiceNumber: 'DUP-1' }));
     expect(first.status).toBe(201);
     expect(exact.status).toBe(409);
-    expect(exact.body).toEqual({ code: 'DUPLICATE_INVOICE', existingId: first.body.data.id });
+    expect(exact.type).toBe('application/problem+json');
+    expect(exact.body).toMatchObject({
+      code: 'DUPLICATE_INVOICE',
+      status: 409,
+      title: 'Duplicate Invoice',
+      existingId: first.body.data.id,
+      type: 'https://liquifact-backend.vercel.app/errors/DUPLICATE_INVOICE',
+    });
 
     const possible = await request(app).post('/api/invoices').set(authHeader()).send(invoice({ invoiceNumber: 'DUP-2' }));
     expect(possible.status).toBe(409);
-    expect(possible.body).toEqual({ code: 'POSSIBLE_DUPLICATE', existingId: first.body.data.id });
+    expect(possible.type).toBe('application/problem+json');
+    expect(possible.body).toMatchObject({
+      code: 'POSSIBLE_DUPLICATE',
+      status: 409,
+      title: 'Possible Duplicate Invoice',
+      existingId: first.body.data.id,
+      type: 'https://liquifact-backend.vercel.app/errors/POSSIBLE_DUPLICATE',
+    });
   });
 
   test('normalized SME identity cannot bypass the exact duplicate check', async () => {
@@ -616,18 +642,43 @@ describe('invoice document: upload (POST /api/invoices/:id/document)', () => {
     expect(res.body.error).toBe('CONFLICT');
   });
 
-  // TODO(ci): re-enable — route documents and implements re-uploads (replaces the stored PDF); decide whether a second upload must return 409 DOCUMENT_EXISTS and align route + test.
-  test.skip('returns 409 DOCUMENT_EXISTS on second upload', async () => {
+  test('returns 409 DOCUMENT_EXISTS on second upload and leaves stored file unchanged', async () => {
     await request(app)
       .post('/api/invoices/INV_0001/document').set(authHeader())
       .attach('file', FIXTURE_BYTES, { filename: 'sample.pdf', contentType: 'application/pdf' });
 
+    const secondBytes = Buffer.from('%PDF-1.4\nsecond document\n%%EOF');
     const res = await request(app)
       .post('/api/invoices/INV_0001/document').set(authHeader())
-      .attach('file', FIXTURE_BYTES, { filename: 'sample.pdf', contentType: 'application/pdf' });
+      .attach('file', secondBytes, { filename: 'second.pdf', contentType: 'application/pdf' });
 
     expect(res.status).toBe(409);
     expect(res.body.error).toBe('DOCUMENT_EXISTS');
+
+    const metaRes = await request(app).get('/api/invoices/INV_0001/document/meta');
+    expect(metaRes.body.data.sha256Hex).toBe(FIXTURE_SHA256);
+  });
+
+  test('replace=true replaces the document and returns 201 with new metadata', async () => {
+    await request(app)
+      .post('/api/invoices/INV_0001/document').set(authHeader())
+      .attach('file', FIXTURE_BYTES, { filename: 'sample.pdf', contentType: 'application/pdf' });
+
+    const replacementBytes = Buffer.from('%PDF-1.4\nreplacement document\n%%EOF');
+    const replacementSha = crypto.createHash('sha256').update(replacementBytes).digest('hex');
+    const res = await request(app)
+      .post('/api/invoices/INV_0001/document?replace=true').set(authHeader())
+      .attach('file', replacementBytes, { filename: 'replacement.pdf', contentType: 'application/pdf' });
+
+    expect(res.status).toBe(201);
+    expect(res.body.data.sha256Hex).toBe(replacementSha);
+    expect(res.body.data.sha256Hex).not.toBe(FIXTURE_SHA256);
+    expect(res.body.data.sizeBytes).toBe(replacementBytes.length);
+    expect(res.body.data.originalName).toBe('replacement.pdf');
+
+    const metaRes = await request(app).get('/api/invoices/INV_0001/document/meta');
+    expect(metaRes.body.data.sha256Hex).toBe(replacementSha);
+    expect(metaRes.body.data.attestationHash).toBe(replacementSha);
   });
 
   test('returns 400 when no file is provided', async () => {
@@ -676,6 +727,7 @@ describe('invoice document: upload (POST /api/invoices/:id/document)', () => {
       .attach('file', unsafePdf, { filename: 'unsafe.pdf', contentType: 'application/pdf' });
     expect(res.status).toBe(422);
     expect(res.body.error).toBe('UNSAFE_PDF');
+    expect(res.body.detail).toContain('/JavaScript');
   });
 
   test('returns 422 for PDF containing /Launch action', async () => {
@@ -685,6 +737,77 @@ describe('invoice document: upload (POST /api/invoices/:id/document)', () => {
       .attach('file', unsafePdf, { filename: 'unsafe.pdf', contentType: 'application/pdf' });
     expect(res.status).toBe(422);
     expect(res.body.error).toBe('UNSAFE_PDF');
+    expect(res.body.detail).toContain('/Launch');
+  });
+
+  test('returns 422 for PDF with hex-escaped obfuscated /J#61vaScript name', async () => {
+    const obfuscatedPdf = Buffer.from('%PDF-1.4\n1 0 obj << /S /J#61vaScript /#4A#53 (alert(1)) >> endobj\n%%EOF');
+    const res = await request(app)
+      .post('/api/invoices/INV_0001/document').set(authHeader())
+      .attach('file', obfuscatedPdf, { filename: 'obfuscated.pdf', contentType: 'application/pdf' });
+    expect(res.status).toBe(422);
+    expect(res.body.error).toBe('UNSAFE_PDF');
+    expect(res.body.detail).toContain('/JavaScript');
+  });
+
+  test('returns 422 for PDF containing /OpenAction or /AA auto-run actions', async () => {
+    for (const [token, expectedName] of [
+      ['/OpenAction [3 0 R /Fit]', '/OpenAction'],
+      ['/AA << /O 4 0 R >>', '/AA'],
+      ['/EmbeddedFile << /Length 0 >>', '/EmbeddedFile'],
+      ['/RichMedia << >>', '/RichMedia'],
+      ['/SubmitForm << >>', '/SubmitForm'],
+      ['/ImportData << >>', '/ImportData'],
+    ]) {
+      const pdf = Buffer.from(`%PDF-1.4\n1 0 obj << ${token} >> endobj\n%%EOF`);
+      const res = await request(app)
+        .post('/api/invoices/INV_0001/document').set(authHeader())
+        .attach('file', pdf, { filename: 'autorun.pdf', contentType: 'application/pdf' });
+      expect(res.status).toBe(422);
+      expect(res.body.error).toBe('UNSAFE_PDF');
+      expect(res.body.detail).toContain(expectedName);
+    }
+  });
+
+  test('accepts PDF containing benign name /JSFont that shares a prefix with /JS', async () => {
+    const benignPdf = Buffer.from('%PDF-1.4\n1 0 obj << /Type /Font /BaseFont /JSFont >> endobj\n%%EOF');
+    const res = await request(app)
+      .post('/api/invoices/INV_0001/document').set(authHeader())
+      .attach('file', benignPdf, { filename: 'benign-font.pdf', contentType: 'application/pdf' });
+    expect(res.status).toBe(201);
+    expect(res.body.data.originalName).toBe('benign-font.pdf');
+  });
+
+  test('eviction upload returns 201, warns, and clears the evicted invoice document metadata', async () => {
+    const first = await request(app)
+      .post('/api/invoices/INV_0001/document').set(authHeader())
+      .attach('file', FIXTURE_BYTES, { filename: 'first.pdf', contentType: 'application/pdf' });
+    expect(first.status).toBe(201);
+
+    // Fill the default 50-entry store: INV_0001 is the oldest entry.
+    for (let i = 0; i < 49; i += 1) {
+      defaultDocumentStore.save(`EVICT_${i}`, {
+        sha256Hex: `evict-${i}`,
+        sizeBytes: 10,
+        uploadedAt: new Date().toISOString(),
+        originalName: `evict-${i}.pdf`,
+      }, Buffer.from(`evict-${i}`));
+    }
+    expect(defaultDocumentStore.size()).toBe(50);
+
+    const second = await request(app)
+      .post('/api/invoices/INV_0002/document').set(authHeader())
+      .attach('file', FIXTURE_BYTES, { filename: 'second.pdf', contentType: 'application/pdf' });
+    expect(second.status).toBe(201);
+    expect(second.body.data.originalName).toBe('second.pdf');
+    expect(second.body.data.sha256Hex).toBe(FIXTURE_SHA256);
+    expect(second.body.warning).toBe('DOCUMENT_EVICTED');
+    expect(second.body.evictedInvoiceId).toBe('INV_0001');
+
+    const evictedInvoice = await request(app).get('/api/invoices/INV_0001');
+    expect(evictedInvoice.status).toBe(200);
+    expect(evictedInvoice.body.data.document).toBeUndefined();
+    expect((await request(app).get('/api/invoices/INV_0001/document/meta')).status).toBe(404);
   });
 });
 
@@ -698,7 +821,7 @@ describe('invoice document: download (GET /api/invoices/:id/document)', () => {
 
   test('returns identical bytes to what was uploaded', async () => {
     const res = await request(app)
-      .get('/api/invoices/INV_0001/document')
+      .get('/api/invoices/INV_0001/document').set(authHeader())
       .buffer(true)
       .parse((response, callback) => {
         const chunks = [];
@@ -711,32 +834,32 @@ describe('invoice document: download (GET /api/invoices/:id/document)', () => {
   });
 
   test('sets correct Content-Type header (application/pdf)', async () => {
-    const res = await request(app).get('/api/invoices/INV_0001/document');
+    const res = await request(app).get('/api/invoices/INV_0001/document').set(authHeader());
     expect(res.headers['content-type']).toMatch(/application\/pdf/);
   });
 
   test('sets Content-Disposition: attachment header', async () => {
-    const res = await request(app).get('/api/invoices/INV_0001/document');
+    const res = await request(app).get('/api/invoices/INV_0001/document').set(authHeader());
     expect(res.headers['content-disposition']).toMatch(/^attachment/);
   });
 
   test('sets X-Content-Type-Options: nosniff header', async () => {
-    const res = await request(app).get('/api/invoices/INV_0001/document');
+    const res = await request(app).get('/api/invoices/INV_0001/document').set(authHeader());
     expect(res.headers['x-content-type-options']).toBe('nosniff');
   });
 
   test('sets ETag header with the SHA-256 digest', async () => {
-    const res = await request(app).get('/api/invoices/INV_0001/document');
+    const res = await request(app).get('/api/invoices/INV_0001/document').set(authHeader());
     expect(res.headers['etag']).toBe(`"${FIXTURE_SHA256}"`);
   });
 
   test('returns 404 for unknown invoice', async () => {
-    const res = await request(app).get('/api/invoices/UNKNOWN_INV/document');
+    const res = await request(app).get('/api/invoices/UNKNOWN_INV/document').set(authHeader());
     expect(res.status).toBe(404);
   });
 
   test('returns 404 when invoice exists but has no document', async () => {
-    const res = await request(app).get('/api/invoices/INV_0002/document');
+    const res = await request(app).get('/api/invoices/INV_0002/document').set(authHeader());
     expect(res.status).toBe(404);
   });
 });
@@ -749,7 +872,7 @@ describe('invoice document: metadata (GET /api/invoices/:id/document/meta)', () 
   });
 
   test('returns metadata with attestationHash equal to sha256Hex', async () => {
-    const res = await request(app).get('/api/invoices/INV_0001/document/meta');
+    const res = await request(app).get('/api/invoices/INV_0001/document/meta').set(authHeader());
     expect(res.status).toBe(200);
     expect(res.body.data.sha256Hex).toBe(FIXTURE_SHA256);
     expect(res.body.data.attestationHash).toBe(FIXTURE_SHA256);
@@ -759,12 +882,12 @@ describe('invoice document: metadata (GET /api/invoices/:id/document/meta)', () 
   });
 
   test('returns 404 for unknown invoice', async () => {
-    const res = await request(app).get('/api/invoices/UNKNOWN_INV/document/meta');
+    const res = await request(app).get('/api/invoices/UNKNOWN_INV/document/meta').set(authHeader());
     expect(res.status).toBe(404);
   });
 
   test('returns 404 when invoice exists but has no document', async () => {
-    const res = await request(app).get('/api/invoices/INV_0002/document/meta');
+    const res = await request(app).get('/api/invoices/INV_0002/document/meta').set(authHeader());
     expect(res.status).toBe(404);
   });
 });
@@ -795,6 +918,13 @@ describe('openapi.json: document routes are present', () => {
     const postOp = spec.paths['/api/invoices/{id}/document'].post;
     expect(postOp.requestBody.content['multipart/form-data']).toBeDefined();
     expect(postOp.requestBody.content['multipart/form-data'].schema.properties.file).toBeDefined();
+  });
+
+  test('POST document documents replace query parameter', () => {
+    const postOp = spec.paths['/api/invoices/{id}/document'].post;
+    const replaceParam = postOp.parameters.find((p) => p.name === 'replace' && p.in === 'query');
+    expect(replaceParam).toBeDefined();
+    expect(replaceParam.schema.type).toBe('boolean');
   });
 
   test('spec documents 201, 400, 404, 409, 413, 415, 422 on POST document', () => {
@@ -1080,7 +1210,6 @@ describe('root endpoint index completeness (#1629)', () => {
     'GET /healthz',
     'GET /docs',
     'GET /openapi.json',
-    'POST /api/internal/indexer/run',
   ]);
 
   test('lists every documented path and method, with no malformed or undocumented entries', async () => {

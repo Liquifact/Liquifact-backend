@@ -1,5 +1,7 @@
 # Persistence Data Retention
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 ## Overview
 
 This document describes what data the persistence system stores, where it is stored, retention windows, purge behavior, and how PII is handled. The persistence system encompasses SME invoice uploads, job queue persistence, and related infrastructure.
