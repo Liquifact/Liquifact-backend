@@ -222,6 +222,7 @@ function createFileEventStore({ path: filePath, maxEvents = DEFAULT_MAX_EVENTS }
     query: store.query,
     getCursor: store.getCursor,
     setCursor,
+    listCursorKeys: store.listCursorKeys,
     size: store.size,
     clear,
   };
