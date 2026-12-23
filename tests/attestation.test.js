@@ -11,7 +11,7 @@
 
 const request = require('supertest');
 const crypto = require('crypto');
-const { xdr, scValToNative } = require('@stellar/stellar-sdk');
+const { xdr, scValToNative, Keypair, StrKey } = require('@stellar/stellar-sdk');
 
 // Mutating routes require an API key (issue #1534). Configure a single admin
 // key before the app (and its config) is loaded (the app require is below, once
@@ -23,41 +23,19 @@ process.env.API_KEYS = `test-admin:admin:${crypto.createHash('sha256').update(AD
 const authedPost = (url) => request(app).post(url).set('authorization', `Bearer ${ADMIN_KEY}`);
 
 // ---------------------------------------------------------------------------
-// Mock @stellar/stellar-sdk rpc.Server
-//
-// Strategy: mock only the Server constructor so that every instance gets a
-// simulateTransaction spy we can reprogram per-test via setMockResponder().
-// We keep the real codec functions (scValToNative, xdr, etc.) so fixture
-// encoding/decoding works correctly.
-//
-// The factory cannot reference outer-scope variables, so we use a global
-// slot (global.__simResponder) as the shared mutable channel — globals ARE
-// accessible inside jest.mock factories.
+// Shared RPC client fixture. Tests inject one fake client through the same
+// seam used by all production Soroban reads.
 // ---------------------------------------------------------------------------
 
 global.__simResponder = null;
-
-jest.mock('@stellar/stellar-sdk', () => {
-  const real = jest.requireActual('@stellar/stellar-sdk');
-
-  // Build a fake Server class whose simulateTransaction delegates to the
-  // current global.__simResponder so tests can swap it at will.
-  function MockServer(_url) {}
-  MockServer.prototype.simulateTransaction = async function (tx) {
+const server = {
+  simulateTransaction: jest.fn((tx) => {
     if (!global.__simResponder) {
       throw new Error('no mock sim responder configured');
     }
     return global.__simResponder(tx);
-  };
-
-  return {
-    ...real,
-    rpc: {
-      ...real.rpc,
-      Server: MockServer,
-    },
-  };
-});
+  }),
+};
 
 // ---------------------------------------------------------------------------
 // Fixture helpers
@@ -162,10 +140,19 @@ const TWENTY_FIVE_ENTRY_LOG = Array.from({ length: 25 }, (_, i) => ({
 
 const app = require('../src/app');
 const { clearCache } = require('../src/routes/attestation');
+const { setRpcServer, resetRpcServer } = require('../src/stellar/rpc');
+const config = require('../src/config');
 
 beforeEach(() => {
   clearCache();
   global.__simResponder = null;
+  server.simulateTransaction.mockClear();
+  setRpcServer(server);
+});
+
+afterEach(() => {
+  resetRpcServer();
+  jest.useRealTimers();
 });
 
 // ---------------------------------------------------------------------------
@@ -404,6 +391,29 @@ describe('POST /api/escrow/attestations/verify — RPC failure', () => {
 // ===========================================================================
 // OpenAPI document includes new routes
 // ===========================================================================
+
+describe('shared RPC simulation setup', () => {
+  test('uses the configured source account and clears its timeout after success', async () => {
+    const previousSource = config.simulationSourceAccount;
+    const configuredSource = Keypair.fromRawEd25519Seed(Buffer.alloc(32, 9)).publicKey();
+    config.simulationSourceAccount = configuredSource;
+    setMockResponder(PRIMARY_DIGEST, THREE_ENTRY_LOG);
+    jest.useFakeTimers();
+
+    try {
+      const { _simulateCall } = require('../src/routes/attestation');
+      await _simulateCall('get_primary_attestation_hash');
+
+      expect(jest.getTimerCount()).toBe(0);
+      const tx = server.simulateTransaction.mock.calls[0][0];
+      const sourceKey = tx.toEnvelope().v1().tx().sourceAccount().ed25519();
+      expect(StrKey.encodeEd25519PublicKey(sourceKey)).toBe(configuredSource);
+    } finally {
+      config.simulationSourceAccount = previousSource;
+      jest.useRealTimers();
+    }
+  });
+});
 
 describe('OpenAPI document', () => {
   test('GET /openapi.json includes /api/escrow/attestations paths and schemas', async () => {

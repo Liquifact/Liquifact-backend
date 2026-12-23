@@ -1,5 +1,7 @@
 # Invoice funding reconciliation
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 `runInvoiceFundingReconciliation` is a read-only job for finding drift inside invoice funding projections. It complements the existing escrow reconciliation job: escrow reconciliation compares a projection with the chain, while this job checks that the invoice total, funding rows, aggregate funded amount, currency, and lifecycle status agree with each other.
 
 ## Invariants
@@ -26,3 +28,9 @@ Source failures become `SOURCE_UNAVAILABLE`; malformed adapter batches become `I
 ## Operational use
 
 Run the job as a bounded read-only task, persist the report with its run id, alert on `status=drift`, and retain the offending ids for investigation. Repeating the same snapshot produces the same ordering and reason counts. If data changes while scanning, use a source snapshot or a stable version boundary so that a report can be compared meaningfully across runs.
+
+## Investor-level on-chain reconciliation
+
+The escrow reconciliation endpoint also checks each investor's funding position against `get_contribution` on the invoice's linked escrow contract. The expected stroop amount is the exact sum of that investor's off-chain contribution records for the invoice; the actual amount is read from the contract. Mismatches identify the investor and include both expected and actual stroops, so swapped amounts or contributions attributed to the wrong address are visible even when the invoice-level total agrees.
+
+Scheduled reconciliation includes these investor checks automatically. For a single invoice, request `GET /api/reconciliation/{invoiceId}?investors=true` to include them; the checks are opt-in on this endpoint to preserve its existing default behavior. Investor RPC reads use bounded concurrency, and an unavailable read reports the invoice with `status=error` rather than treating it as in sync.
