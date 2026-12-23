@@ -55,6 +55,10 @@ function linkEscrow(invoice, contractId) {
   return getAdapter().linkEscrow(invoice, contractId);
 }
 
+function setOverdueNotifiedAt(invoice, timestamp) {
+  return getAdapter().setOverdueNotifiedAt(invoice, timestamp);
+}
+
 function findExactDuplicate(invoice) {
   return getAdapter().findExactDuplicate(invoice);
 }
@@ -92,6 +96,7 @@ module.exports = {
   settle,
   cancel,
   linkEscrow,
+  setOverdueNotifiedAt,
   reset,
   flush,
   getAdapter,

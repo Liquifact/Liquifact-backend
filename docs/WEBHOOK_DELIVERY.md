@@ -99,7 +99,7 @@ event -> canonical payload -> size guard -> sign -> POST
 
 Normal event delivery loads the invoice and tenant settings, builds the
 canonical payload, enforces the maximum byte size, signs the body, and sends a
-POST with `Content-Type: application/json` and `X-Signature`. The worker records
+POST with the outbound headers listed in "Outbound request headers" below. The worker records
 each retry attempt in the audit stream. A successful response clears any job
 fence and records the final status.
 
@@ -107,6 +107,27 @@ The delivery path treats a successful HTTP response as a response with a 2xx
 status. A non-2xx response becomes an error with its status attached, so the
 retry predicate can distinguish transient server failures from permanent
 client failures.
+
+## Outbound request headers
+
+Every outbound webhook request sent by `src/webhooks/deliver.js` includes the
+following headers, built by `buildDeliveryHeaders()`:
+
+| Header | Value | Notes |
+| --- | --- | --- |
+| `Content-Type` | `application/json` | Event envelope is serialized JSON. |
+| `Content-Length` | UTF-8 byte length of the body | Computed from the exact raw body bytes sent. |
+| `Host` | Target hostname, plus port when non-default | Matches the validated delivery target; omitted only when unavailable. |
+| `LiquiFact-Signature` | `t=<unix-seconds>,v1=<hex digest>` | HMAC-SHA256 over `<timestamp>.<raw-body>`, re-signed on replay. |
+| `LiquiFact-Event-Id` | Event envelope id (`evt_...`) | Stable across retries and replay so receivers can deduplicate. |
+| `LiquiFact-Event-Type` | Event type, e.g. `invoice.created` | Lets receivers route without parsing the body. |
+| `LiquiFact-Delivery-Id` | Delivery id (`dlv_...`) | Identifies this delivery (or replay) attempt sequence; new on each replay. |
+| `LiquiFact-Delivery-Attempt` | 1-based attempt number as a string | `1` for the initial request, `2`–`5` for retries. |
+| `User-Agent` | `LiquiFact-Webhooks/<package version>` | Version comes from `package.json`. |
+
+Receivers can use `LiquiFact-Event-Type` for routing, `LiquiFact-Event-Id` for
+idempotency, and `LiquiFact-Delivery-Id` plus `LiquiFact-Delivery-Attempt` to
+distinguish a retry or replay from the original delivery.
 
 ## Retry rules
 

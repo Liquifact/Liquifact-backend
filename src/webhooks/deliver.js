@@ -26,6 +26,59 @@ const emitter = require('./emitter');
 const webhookQueue = require('./queue');
 const config = require('../config');
 
+function readPackageVersion() {
+  try {
+    const pkg = require('../../package.json');
+    if (pkg && typeof pkg.version === 'string' && pkg.version.trim() !== '') {
+      return pkg.version.trim();
+    }
+  } catch {
+    // Fall back to a safe placeholder if package metadata is unavailable.
+  }
+  return '0.0.0';
+}
+
+const PACKAGE_VERSION = readPackageVersion();
+
+/**
+ * Builds the outbound headers for a webhook delivery attempt.
+ *
+ * @param {object} opts
+ * @param {string} [opts.rawBody]
+ * @param {string} [opts.eventId]
+ * @param {string} [opts.eventType]
+ * @param {string} [opts.deliveryId]
+ * @param {number} [opts.attempt]
+ * @param {string} [opts.signatureHeader]
+ * @param {string} [opts.hostHeader]
+ * @returns {object}
+ */
+function buildDeliveryHeaders({
+  rawBody = '',
+  eventId,
+  eventType,
+  deliveryId,
+  attempt = 1,
+  signatureHeader,
+  hostHeader,
+} = {}) {
+  const body = rawBody == null ? '' : String(rawBody);
+  const headers = {
+    'Content-Type': 'application/json',
+    'Content-Length': Buffer.byteLength(body),
+    'LiquiFact-Signature': signatureHeader,
+    'LiquiFact-Event-Id': eventId,
+    'LiquiFact-Event-Type': eventType,
+    'LiquiFact-Delivery-Id': deliveryId,
+    'LiquiFact-Delivery-Attempt': String(attempt == null ? 1 : attempt),
+    'User-Agent': `LiquiFact-Webhooks/${PACKAGE_VERSION}`,
+  };
+  if (hostHeader != null && hostHeader !== '') {
+    headers.Host = hostHeader;
+  }
+  return headers;
+}
+
 const TIMEOUT_MS = 5000;
 const MAX_ATTEMPTS = 5;
 const RECONCILIATION_DRIFT_EVENT = 'invoice.reconciliation_drift';
@@ -127,9 +180,10 @@ const MAX_RESPONSE_BYTES = 1024 * 1024; // 1 MiB
  * @param {string} rawBody
  * @param {string} eventId
  * @param {string} signatureHeader
+ * @param {{ eventType?: string, deliveryId?: string, attempt?: number }} [meta]
  * @returns {Promise<{ status: number|null, durationMs: number, error?: string }>}
  */
-async function attempt(wh, rawBody, eventId, signatureHeader) {
+async function attempt(wh, rawBody, eventId, signatureHeader, meta = {}) {
   const start = Date.now();
   try {
     const targetUrl = wh.url || wh.pinnedUrl;
@@ -158,13 +212,15 @@ async function attempt(wh, rawBody, eventId, signatureHeader) {
           port,
           path,
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Content-Length': Buffer.byteLength(rawBody),
-            'LiquiFact-Signature': signatureHeader,
-            'LiquiFact-Event-Id': eventId,
-            Host: resolved.hostHeader,
-          },
+          headers: buildDeliveryHeaders({
+            rawBody,
+            eventId,
+            eventType: meta.eventType,
+            deliveryId: meta.deliveryId,
+            attempt: meta.attempt,
+            signatureHeader,
+            hostHeader: resolved.hostHeader,
+          }),
           // TLS: certificate verified against real hostname (not the IP).
           servername: isHttp ? undefined : hostname,
           // Connect to the IP we just validated; do not trust a second DNS lookup.
@@ -229,8 +285,9 @@ async function attempt(wh, rawBody, eventId, signatureHeader) {
  * @returns {Promise<void>}
  */
 function executeDelivery(wh, deliveryRecord, rawBody) {
+function executeDelivery(wh, deliveryRecord, rawBody, signatureHeader, { skipCircuitBreaker = false } = {}) {
   let attemptCount = 0;
-  const isProbe = wh.status === 'half-open';
+  const isProbe = !skipCircuitBreaker && wh.status === 'half-open';
   return webhookQueue.enqueue({
     webhookId: wh.id,
     deliveryRecord,
@@ -238,6 +295,11 @@ function executeDelivery(wh, deliveryRecord, rawBody) {
       attemptCount++;
       const { header: signatureHeader, timestamp: signedAt } = signForAttempt(wh.secret, rawBody);
       const result = await module.exports.attempt(wh, rawBody, deliveryRecord.eventId, signatureHeader);
+      const result = await attempt(wh, rawBody, deliveryRecord.eventId, signatureHeader, {
+        eventType: deliveryRecord.eventType,
+        deliveryId: deliveryRecord.deliveryId,
+        attempt: attemptCount,
+      });
       const { retryAfterMs, ...publicResult } = result;
       const attemptLog = { attempt: attemptCount, signedAt, ...publicResult };
       deliveryRecord.attempts.push(attemptLog);
@@ -272,14 +334,18 @@ function executeDelivery(wh, deliveryRecord, rawBody) {
       if (isProbe) { webhookStore.releaseProbe(wh.id); }
       return;
     }
-    webhookStore.recordDeliveryResult(
-      wh.id,
-      deliveryRecord.status === 'delivered',
-      config.webhookFailureThreshold,
-      isProbe,
-    );
+    if (!skipCircuitBreaker) {
+      webhookStore.recordDeliveryResult(
+        wh.id,
+        deliveryRecord.status === 'delivered',
+        config.webhookFailureThreshold,
+        isProbe,
+      );
+    }
   }, (err) => {
-    webhookStore.recordDeliveryResult(wh.id, false, config.webhookFailureThreshold, isProbe);
+    if (!skipCircuitBreaker) {
+      webhookStore.recordDeliveryResult(wh.id, false, config.webhookFailureThreshold, isProbe);
+    }
     throw err;
   });
 }
@@ -295,6 +361,14 @@ function executeDelivery(wh, deliveryRecord, rawBody) {
  * @returns {{ deliveryRecord: object }}
  */
 function prepareDelivery(wh, { eventId, eventType, rawBody, replayedFrom }) {
+  // Sign with a fresh timestamp using the stored plaintext secret (kept in memory only).
+  // During a rotation grace window the previous secret is included as a second
+  // v1 so receivers that have not yet updated can still verify the delivery.
+  const signatureHeader = sign(wh.secret, rawBody, undefined, {
+    previousSecret: wh.previousSecret,
+    previousSecretExpiresAt: wh.previousSecretExpiresAt,
+  });
+
   const deliveryRecord = {
     deliveryId: `dlv_${crypto.randomBytes(6).toString('hex')}`,
     eventId,
@@ -337,6 +411,35 @@ async function deliverToWebhook(wh, eventType, invoice) {
   });
 
   await executeDelivery(wh, deliveryRecord, rawBody);
+}
+
+/**
+ * Queues a signed test ping. Pings deliberately bypass circuit-breaker
+ * accounting and are allowed for disabled subscriptions.
+ *
+ * @param {object} wh internal webhook record
+ * @returns {{ deliveryId: string, eventId: string, status: string }}
+ */
+function pingDelivery(wh) {
+  const envelope = {
+    id: `evt_${crypto.randomBytes(8).toString('hex')}`,
+    type: 'webhook.ping',
+    createdAt: new Date().toISOString(),
+    data: { webhookId: wh.id },
+  };
+  const rawBody = JSON.stringify(envelope);
+  const { deliveryRecord, signatureHeader } = prepareDelivery(wh, {
+    eventId: envelope.id,
+    eventType: envelope.type,
+    rawBody,
+  });
+  executeDelivery(wh, deliveryRecord, rawBody, signatureHeader, { skipCircuitBreaker: true })
+    .catch((err) => console.error(`[webhook-deliver] unhandled ping error for ${wh.id}:`, err));
+  return {
+    deliveryId: deliveryRecord.deliveryId,
+    eventId: deliveryRecord.eventId,
+    status: deliveryRecord.status,
+  };
 }
 
 /**
@@ -413,6 +516,7 @@ function startListening() {
   emitter.on('invoice.cancelled', (invoice) => dispatch('invoice.cancelled', invoice));
   emitter.on(RECONCILIATION_DRIFT_EVENT, (invoice) =>
     dispatch(RECONCILIATION_DRIFT_EVENT, invoice));
+  emitter.on('invoice.overdue', (invoice) => dispatch('invoice.overdue', invoice));
 }
 
 // Exported for tests
@@ -420,11 +524,13 @@ module.exports = {
   dispatch,
   startListening,
   buildEnvelope,
+  buildDeliveryHeaders,
   attempt,
   executeDelivery,
   prepareDelivery,
   deliverToWebhook,
   replayDelivery,
+  pingDelivery,
   sleep,
   queue: webhookQueue,
   drain: (timeoutMs) => webhookQueue.drain(timeoutMs),

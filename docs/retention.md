@@ -1,5 +1,7 @@
 # Data Retention System Documentation
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 ## Overview
 
 The LiquiFact data retention system provides automated PII (Personally Identifiable Information) purging for invoices while respecting legal holds and compliance requirements. The system is designed to never delete on-chain data, only off-chain PII stored in the database.
