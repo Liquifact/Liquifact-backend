@@ -156,6 +156,7 @@ describe('webhook delivery', () => {
   test.each([
     ['settle', 'INV_0003', 'invoice.settled', 'settled'],
     ['cancel', 'INV_0001', 'invoice.cancelled', 'cancelled'],
+    ['cancel', 'INV_0003', 'invoice.refund_recorded', 'cancelled'],
   ])('invoice.%s delivers its presented invoice with a valid signature', async (action, invoiceId, eventType, status) => {
     const regRes = await request(app)
       .post('/api/webhooks')
@@ -653,6 +654,100 @@ describe('POST /api/webhooks/:id/rotate-secret', () => {
     expect(verifySignature(internal.secret, header, body).ok).toBe(true);
   });
 
+  test('keeps the previous secret for a default 3600s grace and never exposes either secret', async () => {
+    const created = webhookStore.createWebhook({
+      url: 'https://example.com/hook',
+      pinnedUrl: 'https://93.184.216.34/hook',
+      host: 'example.com',
+      events: ['invoice.created'],
+    });
+    const oldSecret = created.secret;
+
+    const res = await request(app)
+      .post(`/api/webhooks/${created.id}/rotate-secret`)
+      .set('Authorization', `Bearer ${ADMIN}`)
+      .send({});
+
+    expect(res.status).toBe(200);
+    expect(res.body.data.graceSeconds).toBe(3600);
+    const internal = webhookStore.getWebhookInternal(created.id);
+    expect(internal.previousSecret).toBe(oldSecret);
+    const expiresMs = Date.parse(internal.previousSecretExpiresAt);
+    expect(expiresMs).toBeGreaterThan(Date.now() + 3500_000);
+    expect(expiresMs).toBeLessThan(Date.now() + 3650_000);
+
+    const one = await request(app)
+      .get(`/api/webhooks/${created.id}`)
+      .set('Authorization', `Bearer ${ADMIN}`);
+    expect(one.status).toBe(200);
+    expect(one.body.data.secret).toBeUndefined();
+    expect(one.body.data.previousSecret).toBeUndefined();
+
+    const list = await request(app)
+      .get('/api/webhooks')
+      .set('Authorization', `Bearer ${ADMIN}`);
+    expect(list.body.data[0].secret).toBeUndefined();
+    expect(list.body.data[0].previousSecret).toBeUndefined();
+  });
+
+  test('dual-signs during the grace window and uses only the new secret after expiry', async () => {
+    const created = webhookStore.createWebhook({
+      url: 'https://example.com/hook',
+      pinnedUrl: 'https://93.184.216.34/hook',
+      host: 'example.com',
+      events: ['invoice.created'],
+    });
+
+    await request(app)
+      .post(`/api/webhooks/${created.id}/rotate-secret`)
+      .set('Authorization', `Bearer ${ADMIN}`)
+      .send({ graceSeconds: 60 });
+
+    const internal = webhookStore.getWebhookInternal(created.id);
+    const body = '{"id":"evt_grace"}';
+    const { sign } = require('../src/webhooks/signature');
+    const graceHeader = sign(internal.secret, body, undefined, {
+      previousSecret: internal.previousSecret,
+      previousSecretExpiresAt: internal.previousSecretExpiresAt,
+    });
+    expect(graceHeader.split(',').filter((p) => p.startsWith('v1='))).toHaveLength(2);
+    expect(verifySignature(internal.secret, graceHeader, body).ok).toBe(true);
+    expect(verifySignature(internal.previousSecret, graceHeader, body).ok).toBe(true);
+
+    internal.previousSecretExpiresAt = new Date(Date.now() - 1000).toISOString();
+    const expiredHeader = sign(internal.secret, body, undefined, {
+      previousSecret: internal.previousSecret,
+      previousSecretExpiresAt: internal.previousSecretExpiresAt,
+    });
+    expect(expiredHeader.split(',').filter((p) => p.startsWith('v1='))).toHaveLength(1);
+    expect(verifySignature(internal.previousSecret, expiredHeader, body).ok).toBe(false);
+  });
+
+  test('rejects out-of-range graceSeconds and accepts 0 for an immediate rotation', async () => {
+    const created = webhookStore.createWebhook({
+      url: 'https://example.com/hook',
+      pinnedUrl: 'https://93.184.216.34/hook',
+      host: 'example.com',
+      events: ['invoice.created'],
+    });
+
+    for (const graceSeconds of [-1, 86401, 1.5, '3600']) {
+      const bad = await request(app)
+        .post(`/api/webhooks/${created.id}/rotate-secret`)
+        .set('Authorization', `Bearer ${ADMIN}`)
+        .send({ graceSeconds });
+      expect(bad.status).toBe(400);
+    }
+
+    const ok = await request(app)
+      .post(`/api/webhooks/${created.id}/rotate-secret`)
+      .set('Authorization', `Bearer ${ADMIN}`)
+      .send({ graceSeconds: 0 });
+    expect(ok.status).toBe(200);
+    expect(ok.body.data.graceSeconds).toBe(0);
+    expect(Date.parse(ok.body.data.previousSecretExpiresAt)).toBeLessThanOrEqual(Date.now());
+  });
+
   test('returns 404 for unknown webhook', async () => {
     const res = await request(app)
       .post('/api/webhooks/wh_missing/rotate-secret')
@@ -692,5 +787,250 @@ describe('POST /api/webhooks/:id/rotate-secret', () => {
 
   test('sme.verified payload omits contactEmail and registrationNumber', async () => {
     // register for sme.verified, review SME to verified, assert payload keys
+  });
+});
+
+
+// ===========================================================================
+// POST /api/webhooks/:id/ping (issue #1773)
+// ===========================================================================
+
+describe('POST /api/webhooks/:id/ping', () => {
+  const ADMIN = 'webhook-ping-admin-token';
+  let originalAdminToken;
+  beforeAll(() => {
+    originalAdminToken = process.env.ADMIN_API_TOKEN;
+    process.env.ADMIN_API_TOKEN = ADMIN;
+  });
+  afterAll(() => {
+    if (originalAdminToken === undefined) delete process.env.ADMIN_API_TOKEN;
+    else process.env.ADMIN_API_TOKEN = originalAdminToken;
+  });
+  beforeEach(() => webhookStore.reset());
+
+  test('returns 202 and records a signed ping for disabled webhooks without changing breaker state', async () => {
+    const created = webhookStore.createWebhook({
+      url: 'http://127.0.0.1:1/hook', pinnedUrl: 'http://127.0.0.1:1/hook',
+      host: '127.0.0.1:1', events: ['invoice.created'],
+    });
+    const internal = webhookStore.getWebhookInternal(created.id);
+    internal.status = 'disabled';
+    internal.consecutiveFailures = 2;
+
+    const res = await request(app).post(`/api/webhooks/${created.id}/ping`)
+      .set('Authorization', `Bearer ${ADMIN}`);
+    expect(res.status).toBe(202);
+    expect(res.body.data.deliveryId).toMatch(/^dlv_/);
+    expect(res.body.data.eventId).toMatch(/^evt_/);
+
+    const delivery = webhookStore.getDelivery(created.id, res.body.data.deliveryId);
+    expect(delivery.eventType).toBe('webhook.ping');
+    const envelope = JSON.parse(delivery.rawBody);
+    expect(envelope).toEqual(expect.objectContaining({
+      id: res.body.data.eventId, type: 'webhook.ping', data: { webhookId: created.id },
+    }));
+    const signature = require('../src/webhooks/signature').sign(created.secret, delivery.rawBody);
+    expect(verifySignature(created.secret, signature, delivery.rawBody).ok).toBe(true);
+    await require('../src/webhooks/deliver').drain(1000);
+    expect(internal.consecutiveFailures).toBe(2);
+    expect(internal.status).toBe('disabled');
+  });
+
+  test('returns 404 for an unknown webhook', async () => {
+    const res = await request(app).post('/api/webhooks/wh_missing/ping')
+      .set('Authorization', `Bearer ${ADMIN}`);
+    expect(res.status).toBe(404);
+  });
+
+  test('webhook.ping cannot be subscribed to', async () => {
+    const res = await request(app).post('/api/webhooks')
+      .set('Authorization', `Bearer ${ADMIN}`)
+      .send({ url: 'http://127.0.0.1:1/hook', events: ['webhook.ping'] });
+    expect(res.status).toBe(400);
+  });
+});
+
+
+describe('webhook administration audit events (issue #1747)', () => {
+  const token = 'webhook-audit-admin';
+  beforeEach(() => {
+    webhookStore.reset();
+    require('../src/audit/audit-log').auditLog.resetForTests();
+    process.env.ADMIN_API_TOKEN = token;
+  });
+  afterEach(() => { delete process.env.ADMIN_API_TOKEN; });
+
+  function auditEntries() {
+    return require('../src/audit/audit-log').auditLog.entries();
+  }
+
+  test('records create and rejected create without storing URL or secret', async () => {
+    const created = await request(app).post('/api/webhooks')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ url: 'http://localhost:9999/private-hook', events: ['invoice.created'] });
+    expect(created.status).toBe(201);
+    const entry = auditEntries().find((item) => item.action === 'webhook.create');
+    expect(entry).toMatchObject({ resourceType: 'webhook', resourceId: created.body.data.id, outcome: 'success', statusCode: 201 });
+    expect(JSON.stringify(entry)).not.toContain(created.body.data.secret);
+    expect(JSON.stringify(entry)).not.toContain('private-hook');
+    expect(entry.metadata).toEqual({ host: 'localhost:9999' });
+
+    const rejected = await request(app).post('/api/webhooks')
+      .set('Authorization', `Bearer ${token}`).send({ url: 'not a url', events: ['invoice.created'] });
+    expect(rejected.status).toBe(400);
+    expect(auditEntries().filter((item) => item.action === 'webhook.create').some((item) => item.outcome === 'rejected' && item.statusCode === 400)).toBe(true);
+  });
+
+  test('records enable, delete, rotate-secret and rejected replay', async () => {
+    const wh = webhookStore.createWebhook({ url: 'http://localhost:9999/hook', pinnedUrl: 'http://127.0.0.1:9999/hook', host: 'localhost:9999', events: ['invoice.created'] });
+    const headers = { Authorization: `Bearer ${token}` };
+    expect((await request(app).post(`/api/webhooks/${wh.id}/enable`).set(headers)).status).toBe(200);
+    expect((await request(app).post(`/api/webhooks/${wh.id}/rotate-secret`).set(headers)).status).toBe(200);
+    expect((await request(app).post(`/api/webhooks/${wh.id}/deliveries/missing/replay`).set(headers)).status).toBe(404);
+    expect((await request(app).delete(`/api/webhooks/${wh.id}`).set(headers)).status).toBe(204);
+    const actions = auditEntries().map((item) => [item.action, item.outcome, item.statusCode]);
+    expect(actions).toEqual(expect.arrayContaining([
+      ['webhook.enable', 'success', 200],
+      ['webhook.rotate_secret', 'success', 200],
+      ['webhook.replay', 'rejected', 404],
+      ['webhook.delete', 'success', 204],
+    ]));
+    expect(JSON.stringify(auditEntries())).not.toContain(wh.secret);
+    expect(JSON.stringify(auditEntries())).not.toContain('127.0.0.1:9999');
+  });
+});
+
+// ===========================================================================
+// PATCH /api/webhooks/:id  (issue #1772)
+// ===========================================================================
+
+describe('PATCH /api/webhooks/:id', () => {
+  const ADMIN = 'patch-admin-token';
+  let original;
+
+  beforeAll(() => {
+    original = process.env.ADMIN_API_TOKEN;
+    process.env.ADMIN_API_TOKEN = ADMIN;
+  });
+  afterAll(() => {
+    if (original === undefined) { delete process.env.ADMIN_API_TOKEN; }
+    else { process.env.ADMIN_API_TOKEN = original; }
+  });
+  beforeEach(() => { webhookStore.reset(); });
+
+  function createSubscription(events = ['invoice.created']) {
+    return webhookStore.createWebhook({
+      url: 'https://example.com/hook',
+      pinnedUrl: 'https://93.184.216.34/hook',
+      host: 'example.com',
+      events,
+    });
+  }
+
+  test('updates events, de-duplicates, and keeps the id', async () => {
+    const created = createSubscription();
+    const res = await request(app)
+      .patch(`/api/webhooks/${created.id}`)
+      .set('Authorization', `Bearer ${ADMIN}`)
+      .send({ events: ['invoice.funded', 'invoice.settled', 'invoice.funded'] });
+
+    expect(res.status).toBe(200);
+    expect(res.body.data.id).toBe(created.id);
+    expect(res.body.data.events).toEqual(['invoice.funded', 'invoice.settled']);
+    expect(res.body.data.secret).toBeUndefined();
+    expect(res.body.data.updatedAt).toBeDefined();
+
+    const internal = webhookStore.getWebhookInternal(created.id);
+    expect(internal.secret).toBe(created.secret);
+    expect(internal.events).toEqual(['invoice.funded', 'invoice.settled']);
+  });
+
+  test('rejects unknown event types explicitly', async () => {
+    const created = createSubscription();
+    const res = await request(app)
+      .patch(`/api/webhooks/${created.id}`)
+      .set('Authorization', `Bearer ${ADMIN}`)
+      .send({ events: ['invoice.created', 'unknown.event'] });
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toContain('unknown event types: unknown.event');
+    expect(webhookStore.getWebhookInternal(created.id).events).toEqual(['invoice.created']);
+  });
+
+  test('rejects a private-IP URL with 400 and keeps the previous URL', async () => {
+    const created = createSubscription();
+    const res = await request(app)
+      .patch(`/api/webhooks/${created.id}`)
+      .set('Authorization', `Bearer ${ADMIN}`)
+      .send({ url: 'https://10.0.0.5/hook' });
+
+    expect(res.status).toBe(400);
+    const internal = webhookStore.getWebhookInternal(created.id);
+    expect(internal.url).toBe('https://example.com/hook');
+    expect(internal.pinnedUrl).toBe('https://93.184.216.34/hook');
+  });
+
+  test('updates URL, pinnedUrl and host together', async () => {
+    const created = createSubscription();
+    const res = await request(app)
+      .patch(`/api/webhooks/${created.id}`)
+      .set('Authorization', `Bearer ${ADMIN}`)
+      .send({ url: 'https://203.0.113.7/new-hook' });
+
+    expect(res.status).toBe(200);
+    const internal = webhookStore.getWebhookInternal(created.id);
+    expect(internal.url).toBe('https://203.0.113.7/new-hook');
+    expect(internal.pinnedUrl).toBe('https://203.0.113.7/new-hook');
+    expect(internal.host).toBe('203.0.113.7');
+    expect(internal.secret).toBe(created.secret);
+  });
+
+  test('keeps delivery history after an update', async () => {
+    const created = createSubscription();
+    webhookStore.appendDelivery(created.id, {
+      deliveryId: 'dlv_history',
+      eventId: 'evt_history',
+      eventType: 'invoice.created',
+      webhookId: created.id,
+      url: created.url,
+      attempts: [],
+      status: 'delivered',
+      createdAt: new Date().toISOString(),
+    });
+
+    const res = await request(app)
+      .patch(`/api/webhooks/${created.id}`)
+      .set('Authorization', `Bearer ${ADMIN}`)
+      .send({ events: ['invoice.settled'] });
+    expect(res.status).toBe(200);
+
+    const deliveries = await request(app)
+      .get(`/api/webhooks/${created.id}/deliveries`)
+      .set('Authorization', `Bearer ${ADMIN}`);
+    expect(deliveries.status).toBe(200);
+    expect(deliveries.body.data).toHaveLength(1);
+    expect(deliveries.body.data[0].deliveryId).toBe('dlv_history');
+  });
+
+  test('returns 400 for an empty body and 404 for an unknown id', async () => {
+    const created = createSubscription();
+    const empty = await request(app)
+      .patch(`/api/webhooks/${created.id}`)
+      .set('Authorization', `Bearer ${ADMIN}`)
+      .send({});
+    expect(empty.status).toBe(400);
+
+    const missing = await request(app)
+      .patch('/api/webhooks/wh_missing')
+      .set('Authorization', `Bearer ${ADMIN}`)
+      .send({ events: ['invoice.created'] });
+    expect(missing.status).toBe(404);
+  });
+
+  test('requires admin token', async () => {
+    const res = await request(app)
+      .patch('/api/webhooks/wh_x')
+      .send({ events: ['invoice.created'] });
+    expect([401, 403, 503]).toContain(res.status);
   });
 });

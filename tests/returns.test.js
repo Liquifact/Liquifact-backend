@@ -3,7 +3,7 @@
 const request = require('supertest');
 const app = require('../src/app');
 const store = require('../src/data/store');
-const { couponMinor, toMinor, fromMinor, annualisedBps } = require('../src/domain/returns');
+const { couponMinor, toMinor, fromMinor, annualisedBps, allocatePayouts, payoutTotals } = require('../src/domain/returns');
 
 beforeEach(() => store.reset());
 
@@ -49,6 +49,72 @@ describe('investment return math', () => {
       }
     }
     expect(combinations).toBeGreaterThanOrEqual(200);
+  });
+});
+
+describe('payout allocations', () => {
+  const sum = (rows, field) => rows.reduce((acc, row) => acc + row[field], 0n);
+
+  test('allocations sum exactly to principal plus coupon minus fee', () => {
+    let seed = 0x2a17;
+    const random = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed; };
+    for (let i = 0; i < 200; i += 1) {
+      const contributions = Array.from({ length: 1 + (random() % 12) }, (_, n) => ({
+        investor: `G${n}`, amountMinor: BigInt(1 + (random() % 1000003)),
+      }));
+      const yieldBps = random() % 10001;
+      const protocolFeeBps = random() % 10001;
+      const rows = allocatePayouts({ contributions, yieldBps, protocolFeeBps });
+
+      const principal = sum(contributions, 'amountMinor');
+      const coupon = couponMinor(principal, yieldBps);
+      const fee = ((principal + coupon) * BigInt(protocolFeeBps)) / 10000n;
+      expect(sum(rows, 'principalMinor')).toBe(principal);
+      expect(sum(rows, 'couponMinor')).toBe(coupon);
+      expect(sum(rows, 'feeMinor')).toBe(fee);
+      expect(sum(rows, 'payoutMinor')).toBe(principal + coupon - fee);
+      for (const row of rows) {
+        expect(row.payoutMinor).toBe(row.principalMinor + row.couponMinor - row.feeMinor);
+        expect(row.payoutMinor >= 0n).toBe(true);
+        // Dust never moves a row more than one minor unit from its floored coupon.
+        const extra = row.couponMinor - couponMinor(row.principalMinor, yieldBps);
+        expect(extra === 0n || extra === 1n).toBe(true);
+      }
+    }
+  });
+
+  test('dust goes to the largest remainder, then to the lowest address', () => {
+    // 10% of 15 + 19 + 16 = 5, but the floors only give 1 + 1 + 1.
+    const byRemainder = allocatePayouts({
+      contributions: [
+        { investor: 'GA', amountMinor: 15n }, { investor: 'GB', amountMinor: 19n }, { investor: 'GC', amountMinor: 16n },
+      ],
+      yieldBps: 1000,
+    });
+    expect(byRemainder.map((row) => row.couponMinor)).toEqual([1n, 2n, 2n]);
+
+    // Equal remainders: floor(15 * 10%) = 1 leaves one unit, which goes to GA.
+    const tied = allocatePayouts({
+      contributions: ['GC', 'GA', 'GB'].map((investor) => ({ investor, amountMinor: 5n })),
+      yieldBps: 1000,
+    });
+    expect(tied.map((row) => [row.investor, row.couponMinor])).toEqual([['GA', 1n], ['GB', 0n], ['GC', 0n]]);
+  });
+
+  test('is independent of contribution order and merges repeat investors into one row', () => {
+    const contributions = [
+      { investor: 'GB', amountMinor: 333n }, { investor: 'GA', amountMinor: 101n },
+      { investor: 'GC', amountMinor: 77n }, { investor: 'GB', amountMinor: 5n },
+    ];
+    const rows = allocatePayouts({ contributions, yieldBps: 777, protocolFeeBps: 33 });
+    expect(rows.map((row) => row.investor)).toEqual(['GA', 'GB', 'GC']);
+    expect(rows[1].principalMinor).toBe(338n);
+    expect(allocatePayouts({ contributions: [...contributions].reverse(), yieldBps: 777, protocolFeeBps: 33 })).toEqual(rows);
+  });
+
+  test('no contributions yields no rows and zero totals', () => {
+    expect(allocatePayouts({ contributions: [], yieldBps: 800 })).toEqual([]);
+    expect(payoutTotals([])).toEqual({ principal: '0', coupon: '0', fee: '0', payout: '0', investors: 0 });
   });
 });
 

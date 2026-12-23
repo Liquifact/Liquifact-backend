@@ -4,8 +4,13 @@ const request = require('supertest');
 const app = require('../src/app');
 const store = require('../src/data/store');
 const { parseInvoiceQuery, queryInvoices, PARAMETERS, SORTS } = require('../src/services/invoice-query');
+const { setTestClock, resetTestClock } = require('../src/utils/clock');
 
-beforeEach(() => store.reset());
+beforeEach(() => {
+  store.reset();
+  setTestClock('2026-12-01');
+});
+afterEach(() => resetTestClock());
 
 test('limits the list and exposes a cursor and filtered total', async () => {
   const res = await request(app).get('/api/invoices?limit=2');
@@ -73,6 +78,8 @@ test.each([
   [{ dueAfter: '2026-12-30' }, ['INV_0001', 'INV_0002']],
   [{ onChain: 'true' }, ['INV_0001']],
   [{ onChain: 'false' }, ['INV_0002', 'INV_0003', 'INV_0004']],
+  [{ overdue: 'true' }, ['INV_0003']],
+  [{ overdue: 'false' }, ['INV_0001', 'INV_0002', 'INV_0004']],
   [{ status: 'open,funded', currency: 'USDC', minAmount: '20000', maxAmount: '50000', minYieldBps: '600', maxYieldBps: '750', dueBefore: '2026-12-31', dueAfter: '2026-11-01', onChain: 'false', sme: 'North' }, ['INV_0002']],
 ])('filters %j and reports the filtered total', async (query, ids) => {
   const res = await request(app).get('/api/invoices').query(query);
@@ -99,7 +106,8 @@ test.each([
   ['maxYieldBps=10001', 'maxYieldBps'], ['minYieldBps=2&maxYieldBps=1', 'maxYieldBps'],
   ['dueBefore=2027-02-30', 'dueBefore'], ['dueAfter=not-a-date', 'dueAfter'],
   ['dueAfter=2027-01-02&dueBefore=2027-01-01', 'dueBefore'],
-  ['onChain=1', 'onChain'], ['currency=BAD!', 'currency'], ['sme=', 'sme'], ['wat=1', 'wat'],
+  ['onChain=1', 'onChain'], ['overdue=1', 'overdue'], ['overdue=TRUE', 'overdue'],
+  ['currency=BAD!', 'currency'], ['sme=', 'sme'], ['wat=1', 'wat'],
 ])('rejects query %s with a parameter-specific validation error', async (query, key) => {
   const res = await request(app).get('/api/invoices?' + query);
   expect(res.status).toBe(400);
@@ -182,4 +190,55 @@ test('accepts leap-day bounds and tiny numeric amounts without rounding comparis
     { ...store.list()[0], id: 'c', dueDate: '2028-02-29', amount: 1e-9 },
   ];
   expect(queryInvoices(rows, query).data.map((row) => row.id)).toEqual(['b', 'a']);
+});
+
+test('parses the overdue filter into a boolean', () => {
+  expect(parseInvoiceQuery({ overdue: 'true' }).overdue).toBe(true);
+  expect(parseInvoiceQuery({ overdue: 'false' }).overdue).toBe(false);
+  expect(parseInvoiceQuery({}).overdue).toBeUndefined();
+});
+
+function seedOverdueFixtures() {
+  const base = store.list()[0];
+  const rows = [
+    { ...base, id: 'PAST', status: 'funded', dueDate: '2026-11-28', amount: '100', fundedAmount: '100', escrowContractId: null },
+    { ...base, id: 'LONG_PAST', status: 'funded', dueDate: '2026-11-15', amount: '100', fundedAmount: '100', escrowContractId: null },
+    { ...base, id: 'TODAY', status: 'funded', dueDate: '2026-12-01', amount: '100', fundedAmount: '100', escrowContractId: null },
+    { ...base, id: 'FUTURE', status: 'funded', dueDate: '2026-12-02', amount: '100', fundedAmount: '100', escrowContractId: null },
+    { ...base, id: 'SETTLED_PAST', status: 'settled', dueDate: '2026-11-01', amount: '100', fundedAmount: '100', escrowContractId: null },
+    { ...base, id: 'CANCELLED_PAST', status: 'cancelled', dueDate: '2026-11-01', amount: '100', fundedAmount: '100', escrowContractId: null },
+  ];
+  store.list().splice(0, store.list().length, ...rows);
+  return rows;
+}
+
+test('derives overdue and daysOverdue from status and due date', async () => {
+  seedOverdueFixtures();
+  const expected = {
+    PAST: { overdue: true, daysOverdue: 3 },
+    LONG_PAST: { overdue: true, daysOverdue: 16 },
+    TODAY: { overdue: false, daysOverdue: 0 },
+    FUTURE: { overdue: false, daysOverdue: 0 },
+    SETTLED_PAST: { overdue: false, daysOverdue: 0 },
+    CANCELLED_PAST: { overdue: false, daysOverdue: 0 },
+  };
+  const res = await request(app).get('/api/invoices?limit=100');
+  expect(res.status).toBe(200);
+  const byId = Object.fromEntries(res.body.data.map((row) => [row.id, row]));
+  for (const [id, derived] of Object.entries(expected)) {
+    expect(byId[id]).toMatchObject(derived);
+  }
+});
+
+test('overdue filter matches only funded invoices past their due date', async () => {
+  seedOverdueFixtures();
+  const overdue = await request(app).get('/api/invoices?overdue=true');
+  expect(overdue.status).toBe(200);
+  expect(overdue.body.data.map((row) => row.id).sort()).toEqual(['LONG_PAST', 'PAST']);
+  expect(overdue.body.total).toBe(2);
+
+  const notOverdue = await request(app).get('/api/invoices?overdue=false');
+  expect(notOverdue.status).toBe(200);
+  expect(notOverdue.body.data.map((row) => row.id).sort()).toEqual(['CANCELLED_PAST', 'FUTURE', 'SETTLED_PAST', 'TODAY']);
+  expect(notOverdue.body.total).toBe(4);
 });
