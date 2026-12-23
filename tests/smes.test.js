@@ -5,6 +5,7 @@ const request = require('supertest');
 const app = require('../src/app');
 const store = require('../src/data/store');
 const { createSme, resetSmes } = require('../src/data/smes');
+const { auditLog } = require('../src/audit/audit-log');
 
 const VALID_ADDRESS = 'GA7TXEBMEPQCLHIYCWDN7RKAO5IMRD2UV7O7TZXMEW6VZUMEXNR4XBB5';
 const OTHER_ADDRESS = 'GBTUJNOF2WAAUPKCJHBB76ID5HGN6KMTUG43F3Z344T7QRTP7B7TVPVC';
@@ -490,6 +491,156 @@ describe('SME onboarding and invoice verification (#1557)', () => {
       expect(openapiRes.status).toBe(200);
       expect(openapiRes.body.paths['/api/smes'].get).toBeDefined();
     });
+  });
+});
+
+describe('SME audit entries (#1748)', () => {
+  const PII_EMAIL = 'kyb-private-contact@acme.test';
+  const PII_REGISTRATION = 'REG-PRIVATE-98765';
+  const NOTE = 'Director background issue: private-note-pii@example.test';
+  const previousAdminToken = process.env.ADMIN_API_TOKEN;
+
+  const createRecord = (overrides = {}) => request(app).post('/api/smes').set(authHeader()).send({ ...validSme, ...overrides });
+  const review = (id, decision, note) =>
+    request(app).post(`/api/smes/${id}/review`).set('Authorization', `Bearer ${TOKEN}`).send({ decision, note });
+
+  beforeEach(() => {
+    resetSmes();
+    store.reset();
+    auditLog.resetForTests();
+    process.env.ADMIN_API_TOKEN = TOKEN;
+  });
+
+  afterAll(() => {
+    if (previousAdminToken === undefined) {
+      delete process.env.ADMIN_API_TOKEN;
+    } else {
+      process.env.ADMIN_API_TOKEN = previousAdminToken;
+    }
+  });
+
+  test('records a successful registration without storing PII', async () => {
+    const res = await createRecord({ contactEmail: PII_EMAIL, registrationNumber: PII_REGISTRATION });
+    expect(res.status).toBe(201);
+
+    const entries = auditLog.entries();
+    expect(entries).toHaveLength(1);
+    const [entry] = entries;
+    expect(entry).toMatchObject({
+      action: 'sme.create',
+      resourceType: 'sme',
+      resourceId: res.body.data.id,
+      actor: 'test-admin',
+      outcome: 'success',
+      statusCode: 201,
+      before: null,
+      after: { status: 'pending' },
+    });
+    expect(entry.after).toEqual({ status: 'pending' });
+    expect(JSON.stringify(entries)).not.toContain(PII_EMAIL);
+    expect(JSON.stringify(entries)).not.toContain(PII_REGISTRATION);
+    expect(auditLog.verify()).toEqual({ valid: true, entries: 1 });
+  });
+
+  test('records a duplicate registration as a rejected sme.create entry', async () => {
+    expect((await createRecord({ contactEmail: PII_EMAIL, registrationNumber: PII_REGISTRATION })).status).toBe(201);
+    const duplicate = await createRecord({
+      country: 'gb',
+      registrationNumber: PII_REGISTRATION.toLowerCase(),
+      stellarAddress: OTHER_ADDRESS,
+      contactEmail: PII_EMAIL,
+    });
+    expect(duplicate.status).toBe(409);
+    expect(duplicate.body.code).toBe('SME_DUPLICATE');
+
+    const entries = auditLog.entries();
+    expect(entries).toHaveLength(2);
+    expect(entries[1]).toMatchObject({
+      action: 'sme.create',
+      resourceType: 'sme',
+      resourceId: null,
+      outcome: 'rejected',
+      statusCode: 409,
+      metadata: { code: 'SME_DUPLICATE' },
+    });
+    expect(JSON.stringify(entries)).not.toContain(PII_EMAIL);
+    expect(JSON.stringify(entries)).not.toContain(PII_REGISTRATION);
+  });
+
+  test('records successful review transitions with before/after status, decision and note length only', async () => {
+    const created = await createRecord().then((res) => res.body.data);
+    const verified = await review(created.id, 'verify', NOTE);
+    expect(verified.status).toBe(200);
+    expect(verified.body.data.status).toBe('verified');
+
+    const entries = auditLog.entries();
+    expect(entries).toHaveLength(2);
+    const entry = entries[1];
+    expect(entry).toMatchObject({
+      action: 'sme.review',
+      resourceType: 'sme',
+      resourceId: created.id,
+      outcome: 'success',
+      statusCode: 200,
+      before: { status: 'pending' },
+      after: { status: 'verified' },
+      metadata: { decision: 'verify', noteLength: NOTE.length },
+    });
+    expect(entry.metadata.note).toBeUndefined();
+    expect(JSON.stringify(entry)).not.toContain(NOTE);
+    expect(JSON.stringify(entry)).not.toContain('private-note-pii@example.test');
+
+    const listed = await request(app)
+      .get('/api/audit?action=sme.review')
+      .set('Authorization', `Bearer ${TOKEN}`);
+    expect(listed.status).toBe(200);
+    expect(listed.body.count).toBe(1);
+    expect(listed.body.data[0]).toMatchObject({
+      action: 'sme.review',
+      resourceId: created.id,
+      before: { status: 'pending' },
+      after: { status: 'verified' },
+      metadata: { decision: 'verify', noteLength: NOTE.length },
+    });
+  });
+
+  test('records invalid review transitions as rejected with the existing status', async () => {
+    const created = await createRecord().then((res) => res.body.data);
+    const rejected = await review(created.id, 'suspend', NOTE);
+    expect(rejected.status).toBe(409);
+    expect(rejected.body.code).toBe('INVALID_TRANSITION');
+
+    const entries = auditLog.entries();
+    expect(entries).toHaveLength(2);
+    expect(entries[1]).toMatchObject({
+      action: 'sme.review',
+      resourceType: 'sme',
+      resourceId: created.id,
+      outcome: 'rejected',
+      statusCode: 409,
+      before: { status: 'pending' },
+      after: null,
+      metadata: { code: 'INVALID_TRANSITION', decision: 'suspend', noteLength: NOTE.length },
+    });
+    expect(JSON.stringify(entries[1])).not.toContain(NOTE);
+  });
+
+  test('records a review of a missing SME as rejected without losing the chain', async () => {
+    const missing = await review('SME_missing', 'verify', NOTE);
+    expect(missing.status).toBe(404);
+
+    const [entry] = auditLog.entries();
+    expect(entry).toMatchObject({
+      action: 'sme.review',
+      resourceType: 'sme',
+      resourceId: 'SME_missing',
+      outcome: 'rejected',
+      statusCode: 404,
+      before: null,
+      metadata: { code: 'SME_NOT_FOUND', decision: 'verify', noteLength: NOTE.length },
+    });
+    expect(JSON.stringify(entry)).not.toContain(NOTE);
+    expect(auditLog.verify()).toEqual({ valid: true, entries: 1 });
   });
 });
 
