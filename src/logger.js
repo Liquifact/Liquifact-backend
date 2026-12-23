@@ -43,9 +43,17 @@ function serializeError(err) {
  * JSON.stringify replacer that redacts credential-like keys, serializes Error
  * instances (at any depth), and replaces circular references with a placeholder
  * instead of throwing.
+ *
+ * `rootAliases` lists objects that stand for the root being serialized even
+ * though they are not the root object itself. `log()` spreads `meta` into a
+ * fresh entry object, so a self reference such as `meta.self = meta` points at
+ * `meta`, which would otherwise never appear in the ancestor stack and be
+ * emitted as a nested copy. Every serialized value is a descendant of the
+ * root, so any non-root occurrence of an alias is a cycle back to the root.
+ * @param {object[]} [rootAliases]
  * @returns {Function}
  */
-function createReplacer() {
+function createReplacer(rootAliases = []) {
   const ancestors = [];
   return function replacer(key, value) {
     if (key && REDACTED_KEY_PATTERN.test(key)) {
@@ -61,7 +69,7 @@ function createReplacer() {
     while (ancestors.length > 0 && ancestors[ancestors.length - 1] !== this) {
       ancestors.pop();
     }
-    if (ancestors.includes(value)) {
+    if (ancestors.includes(value) || (key !== '' && rootAliases.includes(value))) {
       return '[Circular]';
     }
     ancestors.push(value);
@@ -81,7 +89,7 @@ function log(level, message, meta = {}) {
       timestamp: new Date().toISOString(),
       service: 'liquifact-api',
     },
-    createReplacer(),
+    createReplacer(meta !== null && typeof meta === 'object' ? [meta] : []),
   );
   if (level === 'error' || level === 'warn') {
     process.stderr.write(entry + '\n');
