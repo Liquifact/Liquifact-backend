@@ -126,6 +126,7 @@ const ENDPOINTS = [
   { method: 'POST', path: '/api/smes/:id/review', description: 'Review an SME: verify | reject | suspend (admin)' },
   { method: 'POST', path: '/api/webhooks', description: 'Register a webhook subscription (admin)' },
   { method: 'GET', path: '/api/webhooks', description: 'List webhook subscriptions (admin)' },
+  { method: 'POST', path: '/api/webhooks/:id/ping', description: 'Send a signed test delivery to a webhook (admin)' },
   { method: 'GET', path: '/api/webhooks/:id', description: 'Get a webhook subscription (admin)' },
   { method: 'POST', path: '/api/webhooks/:id/enable', description: 'Re-enable a webhook subscription (admin)' },
   { method: 'POST', path: '/api/webhooks/:id/rotate-secret', description: 'Rotate a webhook signing secret (admin)' },

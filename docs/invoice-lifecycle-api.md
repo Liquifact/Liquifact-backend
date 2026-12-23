@@ -300,6 +300,60 @@ Beyond the `pending`/`approved`/`linked_escrow`/`rejected`/`cancelled` lifecycle
 - **Actor resolution**: the acting principal is taken from `req.user.id`/`req.user.sub` (JWT), falling back to the request IP only when no authenticated user is present.
 - **Reason sanitization**: control characters are stripped and the string is trimmed before being persisted to the audit log, mitigating log-injection via the `reason` field.
 
+## Funded Invoice Overdue Signals (current in-memory API)
+
+The marketplace endpoints in `src/routes/invoices.js` derive an overdue signal
+from the invoice status and its UTC due date. The current date comes from
+`todayAsIso()` in `src/utils/clock.js`.
+
+- `overdue` (boolean) is `true` only when `status` is `funded` and `dueDate` is
+  before today UTC. Settled and cancelled invoices are never overdue, and an
+  invoice due today is not overdue.
+- `daysOverdue` (number) is the number of whole UTC days past `dueDate` for an
+  overdue invoice, and `0` otherwise.
+- `GET /api/invoices?overdue=true|false` filters on that derived boolean.
+  Invalid values return `400 VALIDATION_FAILED` with a parameter-specific
+  `details.overdue` error.
+
+Example invoice response fields on 2026-12-01 UTC:
+
+```json
+{
+  "id": "INV_0003",
+  "status": "funded",
+  "dueDate": "2026-11-28",
+  "fundedAmount": "42000",
+  "overdue": true,
+  "daysOverdue": 3
+}
+```
+
+`GET /api/stats` reports `overdue` at the top level and per currency. Each
+currency group also reports `overdueOutstanding`, the funded principal of its
+overdue invoices as a decimal string. Currencies are never combined.
+
+Example `GET /api/stats?currency=USDC` response fields on 2026-12-01 UTC:
+
+```json
+{
+  "invoices": 3,
+  "open": 1,
+  "overdue": 1,
+  "byStatus": { "open": 1, "funded": 1, "settled": 1, "cancelled": 0 },
+  "byCurrency": {
+    "USDC": {
+      "invoices": 3,
+      "faceValue": "79500",
+      "funded": "72500",
+      "outstanding": "42000",
+      "overdue": 1,
+      "overdueOutstanding": "42000",
+      "weightedYieldBps": 726
+    }
+  }
+}
+```
+
 ## Testing
 
 ```bash
