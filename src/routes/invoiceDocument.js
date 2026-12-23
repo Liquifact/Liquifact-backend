@@ -253,6 +253,7 @@ router.get('/', requireRole('sme', 'investor', 'admin'), (req, res) => {
   if (!invoice) {
     return sendProblem(req, res, 'INVOICE_NOT_FOUND');
   }
+  const emitter = require('../webhooks/emitter');
 
   const access = assertCanReadInvoiceDocument(req, res, invoice, { action: 'invoice.document.read' });
   if (access !== true) {
@@ -260,6 +261,13 @@ router.get('/', requireRole('sme', 'investor', 'admin'), (req, res) => {
   }
 
   const meta = defaultDocumentStore.getMeta(id);
+  emitter.emit('invoice.document_uploaded', {
+    invoiceId: id,
+    sha256Hex: meta.sha256Hex,
+    sizeBytes: meta.sizeBytes,
+    uploadedAt: meta.uploadedAt,
+    // metadata only — never PDF bytes
+  });
   const buf = defaultDocumentStore.getBuffer(id);
 
   if (!buf || !meta) {

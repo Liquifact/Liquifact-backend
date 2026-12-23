@@ -15,6 +15,13 @@ The `/api/webhooks` subscription API supports these invoice events:
   (one event per investor; the refund is in `data.invoice.refund`).
 - `invoice.reconciliation_drift` — reconciliation detected an invoice drift.
 - `invoice.overdue` — a funded invoice passed its due date unsettled (sent once per invoice, see [ops-reconcile.md](./ops-reconcile.md#maturity-sweep)).
+- - `invoice.escrow_linked` — invoice successfully linked to an on-chain escrow contract.
+- `invoice.document_uploaded` — invoice PDF uploaded (metadata only: hash, size, timestamps; no file bytes).
+- `sme.verified` — SME passed review.
+- `sme.rejected` — SME rejected in review.
+- `sme.suspended` — verified SME suspended.
+
+SME payloads never include `contactEmail` or `registrationNumber`.
 
 Settlement and cancellation events are emitted only after the invoice state
 transition succeeds. Rejected transitions do not emit an event. Deliveries use

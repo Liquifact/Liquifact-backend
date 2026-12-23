@@ -528,6 +528,11 @@ const WebhookSubscription = {
       type: 'array',
       items: {
         type: 'string',
+        'invoice.escrow_linked',
+'invoice.document_uploaded',
+'sme.verified',
+'sme.rejected',
+'sme.suspended',
         enum: ['invoice.created', 'invoice.funding_received', 'invoice.funded', 'invoice.settled', 'invoice.cancelled', 'invoice.refund_recorded', 'invoice.reconciliation_drift'],
         enum: ['invoice.created', 'invoice.funding_received', 'invoice.funded', 'invoice.settled', 'invoice.cancelled', 'invoice.reconciliation_drift', 'invoice.overdue'],
       },

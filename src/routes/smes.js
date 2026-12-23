@@ -147,8 +147,19 @@ router.post('/:id/review', requireAdminToken, mutatingLimiter, validate({ body: 
       code: 'INVALID_TRANSITION',
     });
   }
+  const emitter = require('../webhooks/emitter');
   const updated = updateSmeReview(req.params.id, nextStatus, {
     decision,
+    const eventByStatus = {
+    verified: 'sme.verified',
+    rejected: 'sme.rejected',
+    suspended: 'sme.suspended',
+  };
+  const eventType = eventByStatus[updated.status];
+  if (eventType) {
+    // No contactEmail / registrationNumber in webhook payloads
+    emitter.emit(eventType, publicSme(updated, false));
+  }
     note: note || '',
     reviewedAt: new Date().toISOString(),
   });

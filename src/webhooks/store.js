@@ -28,6 +28,11 @@ const VALID_EVENTS = [
   'invoice.refund_recorded',
   'invoice.reconciliation_drift',
   'invoice.overdue',
+  'invoice.escrow_linked',
+  'invoice.document_uploaded',
+  'sme.verified',
+  'sme.rejected',
+  'sme.suspended',
 ];
 const MAX_DELIVERIES_PER_WEBHOOK = 50;
 const MAX_RAW_BODY_BYTES = 64 * 1024;
