@@ -702,6 +702,7 @@ describe('invoice document: upload (POST /api/invoices/:id/document)', () => {
       .attach('file', unsafePdf, { filename: 'unsafe.pdf', contentType: 'application/pdf' });
     expect(res.status).toBe(422);
     expect(res.body.error).toBe('UNSAFE_PDF');
+    expect(res.body.detail).toContain('/JavaScript');
   });
 
   test('returns 422 for PDF containing /Launch action', async () => {
@@ -711,6 +712,45 @@ describe('invoice document: upload (POST /api/invoices/:id/document)', () => {
       .attach('file', unsafePdf, { filename: 'unsafe.pdf', contentType: 'application/pdf' });
     expect(res.status).toBe(422);
     expect(res.body.error).toBe('UNSAFE_PDF');
+    expect(res.body.detail).toContain('/Launch');
+  });
+
+  test('returns 422 for PDF with hex-escaped obfuscated /J#61vaScript name', async () => {
+    const obfuscatedPdf = Buffer.from('%PDF-1.4\n1 0 obj << /S /J#61vaScript /#4A#53 (alert(1)) >> endobj\n%%EOF');
+    const res = await request(app)
+      .post('/api/invoices/INV_0001/document').set(authHeader())
+      .attach('file', obfuscatedPdf, { filename: 'obfuscated.pdf', contentType: 'application/pdf' });
+    expect(res.status).toBe(422);
+    expect(res.body.error).toBe('UNSAFE_PDF');
+    expect(res.body.detail).toContain('/JavaScript');
+  });
+
+  test('returns 422 for PDF containing /OpenAction or /AA auto-run actions', async () => {
+    for (const [token, expectedName] of [
+      ['/OpenAction [3 0 R /Fit]', '/OpenAction'],
+      ['/AA << /O 4 0 R >>', '/AA'],
+      ['/EmbeddedFile << /Length 0 >>', '/EmbeddedFile'],
+      ['/RichMedia << >>', '/RichMedia'],
+      ['/SubmitForm << >>', '/SubmitForm'],
+      ['/ImportData << >>', '/ImportData'],
+    ]) {
+      const pdf = Buffer.from(`%PDF-1.4\n1 0 obj << ${token} >> endobj\n%%EOF`);
+      const res = await request(app)
+        .post('/api/invoices/INV_0001/document').set(authHeader())
+        .attach('file', pdf, { filename: 'autorun.pdf', contentType: 'application/pdf' });
+      expect(res.status).toBe(422);
+      expect(res.body.error).toBe('UNSAFE_PDF');
+      expect(res.body.detail).toContain(expectedName);
+    }
+  });
+
+  test('accepts PDF containing benign name /JSFont that shares a prefix with /JS', async () => {
+    const benignPdf = Buffer.from('%PDF-1.4\n1 0 obj << /Type /Font /BaseFont /JSFont >> endobj\n%%EOF');
+    const res = await request(app)
+      .post('/api/invoices/INV_0001/document').set(authHeader())
+      .attach('file', benignPdf, { filename: 'benign-font.pdf', contentType: 'application/pdf' });
+    expect(res.status).toBe(201);
+    expect(res.body.data.originalName).toBe('benign-font.pdf');
   });
 
   test('eviction upload returns 201, warns, and clears the evicted invoice document metadata', async () => {
