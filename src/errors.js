@@ -220,6 +220,36 @@ const ERROR_CATALOG = {
     status: 502,
     description: 'The Soroban RPC read operation failed.',
   },
+  INVALID_CONTRACT_ID: {
+    title: 'Invalid Contract ID',
+    status: 400,
+    description: 'The supplied contract ID is not a valid Stellar contract address.',
+  },
+  ALREADY_LINKED: {
+    title: 'Invoice Already Linked',
+    status: 409,
+    description: 'The invoice is already linked to a different escrow contract.',
+  },
+  CONTRACT_IN_USE: {
+    title: 'Contract Already In Use',
+    status: 409,
+    description: 'The escrow contract is already linked to another invoice.',
+  },
+  ESCROW_NOT_FOUND: {
+    title: 'Escrow Not Found',
+    status: 422,
+    description: 'The contract could not be read as a valid escrow.',
+  },
+  ESCROW_TERMS_MISMATCH: {
+    title: 'Escrow Terms Mismatch',
+    status: 422,
+    description: 'The on-chain escrow terms do not match the invoice.',
+  },
+  NOT_LINKED: {
+    title: 'Escrow Not Linked',
+    status: 404,
+    description: 'The invoice does not have a linked escrow contract.',
+  },
   FUNDING_EXCEEDS_CAPACITY: {
     title: 'Funding Exceeds Capacity',
     status: 422,
