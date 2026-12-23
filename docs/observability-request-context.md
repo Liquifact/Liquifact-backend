@@ -158,6 +158,20 @@ async function runReconcileJob(jobId) {
 - Values must be non-empty strings; `null`, numbers, objects, and empty strings are ignored.
 - This prevents passwords, tokens, or any other PII from inadvertently entering every log line via the ambient store.
 
+### Metadata redaction
+
+`src/logger.js` automatically redacts values for credential-like metadata keys at any nesting depth before serializing log entries to stdout/stderr. Any key matching the following patterns (case-insensitive) is replaced with `[REDACTED]`:
+
+- `authorization`
+- `x-api-key`
+- `secret`
+- `token`
+- `password`
+- `apiKey`
+- `cookie`
+
+Non-secret identifiers such as `requestId` and `keyId` are preserved.
+
 ---
 
 ## Middleware mount order
