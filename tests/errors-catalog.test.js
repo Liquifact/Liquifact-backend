@@ -30,6 +30,20 @@ describe('error catalog', () => {
     expect(cursorRes.body.description.toLowerCase()).toContain('opaque');
   });
 
+  test.each([
+    ['INVALID_CONTRACT_ID', 400],
+    ['ALREADY_LINKED', 409],
+    ['CONTRACT_IN_USE', 409],
+    ['ESCROW_NOT_FOUND', 422],
+    ['ESCROW_TERMS_MISMATCH', 422],
+    ['NOT_LINKED', 404],
+  ])('GET /errors/%s returns the escrow error catalog entry', async (code, status) => {
+    const res = await request(app).get('/errors/' + code);
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ code, status });
+    expect(res.body.description).toBe(ERROR_CATALOG[code].description);
+  });
+
   test('every error code passed to badRequest/notFound/conflict/unprocessable in src/routes/*.js has a catalog entry', () => {
     const routesDir = path.join(__dirname, '..', 'src', 'routes');
     const routeFiles = fs.readdirSync(routesDir).filter((file) => file.endsWith('.js'));
@@ -89,6 +103,23 @@ describe('error catalog', () => {
       status: 409,
       description: expect.any(String),
     });
+  });
+
+  test('invoice creation rejection codes resolve via GET /errors/:code', async () => {
+    const expected = {
+      DUPLICATE_INVOICE: 409,
+      POSSIBLE_DUPLICATE: 409,
+      SME_ID_REQUIRED: 400,
+      SME_NOT_FOUND: 404,
+      SME_NOT_VERIFIED: 403,
+    };
+    for (const [code, status] of Object.entries(expected)) {
+      const res = await request(app).get(`/errors/${code}`);
+      expect(res.status).toBe(200);
+      expect(res.body.code).toBe(code);
+      expect(res.body.status).toBe(status);
+      expect(res.body.type).toBe(`https://liquifact-backend.vercel.app/errors/${code}`);
+    }
   });
 
   test('error helper functions throw if an unknown code is missing from the catalog', () => {

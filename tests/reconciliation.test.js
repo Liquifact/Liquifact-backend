@@ -2,10 +2,13 @@
 
 const { authHeader } = require('./helpers/auth');
 const request = require('supertest');
+const { Address, Keypair, rpc, StrKey, xdr } = require('@stellar/stellar-sdk');
 const app = require('../src/app');
 const store = require('../src/data/store');
-const { reconcileInvoice, toStroops } = require('../src/services/reconciliation');
+const contributions = require('../src/data/contributions');
+const { reconcileInvoice, reconcileInvestors, toStroops } = require('../src/services/reconciliation');
 const { DEPLOY_SNAPSHOT } = require('../src/routes/escrow');
+const contractReader = require('../src/stellar/contract-reader');
 const config = require('../src/config');
 const logger = require('../src/logger');
 const reconciliationRoute = require('../src/routes/reconciliation');
@@ -134,6 +137,46 @@ describe('reconcileInvoice — pure function', () => {
 
 });
 
+describe('reconcileInvestors — per-investor comparison', () => {
+  test('detects swapped investor amounts when the invoice total still matches', async () => {
+    const invoice = { ...syncedInvoice(), escrowContractId: 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC' };
+    const investorA = 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF';
+    const investorB = 'GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBWHF';
+    const rows = [
+      { invoiceId: invoice.id, investor: investorA, amountMinor: 6000000n },
+      { invoiceId: invoice.id, investor: investorA, amountMinor: 4000000n },
+      { invoiceId: invoice.id, investor: investorB, amountMinor: 20000000n },
+    ];
+    const actualByInvestor = new Map([
+      [investorA, '20000000'],
+      [investorB, '10000000'],
+    ]);
+    const readContribution = jest.fn(async (_contractId, investor) => actualByInvestor.get(investor));
+
+    const mismatches = await reconcileInvestors(invoice, rows, readContribution);
+
+    expect(readContribution).toHaveBeenCalledTimes(2);
+    expect(readContribution).toHaveBeenCalledWith(invoice.escrowContractId, investorA);
+    expect(readContribution).toHaveBeenCalledWith(invoice.escrowContractId, investorB);
+    expect(mismatches).toEqual([
+      {
+        field: 'investorContribution',
+        investor: investorA,
+        expected: '10000000',
+        actual: '20000000',
+        severity: 'critical',
+      },
+      {
+        field: 'investorContribution',
+        investor: investorB,
+        expected: '20000000',
+        actual: '10000000',
+        severity: 'critical',
+      },
+    ]);
+  });
+});
+
 // ---------------------------------------------------------------------------
 // HTTP integration tests (RPC mocked via jest.mock)
 // ---------------------------------------------------------------------------
@@ -155,15 +198,18 @@ jest.mock('../src/routes/escrow', () => {
 const escrowRoute = require('../src/routes/escrow');
 
 describe('GET /api/reconciliation', () => {
+  let investorRead;
 
   beforeEach(() => {
     store.reset();
     // Default: return the deploy snapshot (in-sync).
     escrowRoute.readEscrowOnChain.mockResolvedValue({ native: { ...DEPLOY_SNAPSHOT }, latestLedger: 123456 });
+    investorRead = jest.spyOn(contractReader, 'simulateRead').mockResolvedValue('0');
   });
 
   afterEach(() => {
     jest.clearAllMocks();
+    investorRead.mockRestore();
   });
 
   test('fund INV_0001 off-chain then GET /api/reconciliation/INV_0001 reports fundedAmount drift', async () => {
@@ -288,6 +334,57 @@ describe('GET /api/reconciliation', () => {
     expect(res.body.status).toBe('in_sync');
     expect(res.body.mismatches).toHaveLength(0);
     expect(escrowRoute.readEscrowOnChain).toHaveBeenCalledWith(store.get('INV_0001').escrowContractId);
+    expect(investorRead).not.toHaveBeenCalled();
+  });
+
+  test('investors=true reports expected and actual stroops against the invoice contract', async () => {
+    const investor = Keypair.fromRawEd25519Seed(Buffer.alloc(32, 11)).publicKey();
+    contributions.record({ invoiceId: 'INV_0001', investor, amountMinor: 10000000n });
+    investorRead.mockResolvedValue('9000000');
+
+    const res = await request(app).get('/api/reconciliation/INV_0001?investors=true');
+
+    expect(res.status).toBe(200);
+    expect(res.body.status).toBe('drift');
+    expect(res.body.mismatches).toContainEqual({
+      field: 'investorContribution',
+      investor,
+      expected: '10000000',
+      actual: '9000000',
+      severity: 'critical',
+    });
+    expect(investorRead).toHaveBeenCalledWith(
+      'get_contribution',
+      [expect.anything()],
+      { contractId: store.get('INV_0001').escrowContractId, timeoutMs: 5000 },
+    );
+    expect(Address.fromScVal(investorRead.mock.calls[0][1][0]).toString()).toBe(investor);
+  });
+
+  test('scheduled reconciliation bounds concurrent investor reads to four', async () => {
+    for (let i = 1; i <= 8; i++) {
+      const investor = Keypair.fromRawEd25519Seed(Buffer.alloc(32, i + 20)).publicKey();
+      contributions.record({ invoiceId: 'INV_0001', investor, amountMinor: 1n });
+    }
+
+    let activeReads = 0;
+    let maxActiveReads = 0;
+    investorRead.mockImplementation(async () => {
+      activeReads++;
+      maxActiveReads = Math.max(maxActiveReads, activeReads);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      activeReads--;
+      return '0';
+    });
+
+    const res = await request(app).get('/api/reconciliation');
+
+    expect(res.status).toBe(200);
+    expect(investorRead).toHaveBeenCalledTimes(8);
+    expect(maxActiveReads).toBeGreaterThan(1);
+    expect(maxActiveReads).toBeLessThanOrEqual(4);
+    expect(res.body.results[0].status).toBe('drift');
+    expect(res.body.results[0].mismatches).toHaveLength(8);
   });
 
   test('passes each invoice contract id and calls once for invoices sharing a contract', async () => {
@@ -406,6 +503,23 @@ describe('GET /openapi.json — reconciliation paths and schemas', () => {
     const paths = Object.keys(res.body.paths);
     expect(paths).toContain('/api/reconciliation');
     expect(paths).toContain('/api/reconciliation/{invoiceId}');
+  });
+
+  describe('contract reader contract selection', () => {
+    test('simulateRead uses the supplied contractId', async () => {
+      const contractId = StrKey.encodeContract(Buffer.alloc(32, 99));
+      const simulate = jest.spyOn(rpc.Server.prototype, 'simulateTransaction').mockImplementation(async (transaction) => {
+        const contractAddress = transaction.operations[0].func._value.contractAddress().value();
+        expect(StrKey.encodeContract(contractAddress)).toBe(contractId);
+        return { result: { retval: xdr.ScVal.scvVoid() } };
+      });
+
+      try {
+        await expect(contractReader.simulateRead('get_contribution', [], { contractId })).resolves.toBeNull();
+      } finally {
+        simulate.mockRestore();
+      }
+    });
   });
 
   test('/api/reconciliation has 200 response with ReconciliationReport schema', async () => {

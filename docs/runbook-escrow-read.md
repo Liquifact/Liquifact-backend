@@ -1,5 +1,7 @@
 # Escrow Read Operations Runbook
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 Operator runbook for the LiquiFact backend escrow-read subsystem. This document covers configuration, common failure modes, alert signals, and recovery actions for the read path implemented in [src/services/escrowRead.js](../src/services/escrowRead.js), the HTTP route in [src/routes/v1/index.js](../src/routes/v1/index.js), and the Redis-backed summary cache in [src/cache/redis.js](../src/cache/redis.js).
 
 ---

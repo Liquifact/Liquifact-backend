@@ -1,5 +1,7 @@
 # Configuration Subsystem Operations Runbook
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 Operator runbook for the LiquiFact backend configuration subsystem: the
 centralized environment-driven config validator and the admin runtime-config
 surface used to accept validated configuration updates.

@@ -12,6 +12,8 @@
  */
 
 const { DeliveryQueue } = require('../src/webhooks/queue');
+const { buildDeliveryHeaders } = require('../src/webhooks/deliver');
+const pkg = require('../package.json');
 
 describe('Webhook Delivery Queue', () => {
   beforeEach(() => {
@@ -249,5 +251,73 @@ describe('Webhook Delivery Queue', () => {
       'wh-1:job-2:start',
       'wh-1:job-2:end',
     ]);
+  });
+});
+
+describe('buildDeliveryHeaders', () => {
+  test('builds all outbound delivery headers', () => {
+    const rawBody = JSON.stringify({ id: 'evt_123', type: 'invoice.created' });
+    const headers = buildDeliveryHeaders({
+      rawBody,
+      eventId: 'evt_123',
+      eventType: 'invoice.created',
+      deliveryId: 'dlv_abc123',
+      attempt: 2,
+      signatureHeader: 't=1700000000,v1=deadbeef',
+      hostHeader: 'example.com:8443',
+    });
+
+    expect(headers).toEqual({
+      'Content-Type': 'application/json',
+      'Content-Length': Buffer.byteLength(rawBody),
+      'LiquiFact-Signature': 't=1700000000,v1=deadbeef',
+      'LiquiFact-Event-Id': 'evt_123',
+      'LiquiFact-Event-Type': 'invoice.created',
+      'LiquiFact-Delivery-Id': 'dlv_abc123',
+      'LiquiFact-Delivery-Attempt': '2',
+      'User-Agent': `LiquiFact-Webhooks/${pkg.version}`,
+      Host: 'example.com:8443',
+    });
+  });
+
+  test('uses the package version in User-Agent', () => {
+    const headers = buildDeliveryHeaders({
+      rawBody: '{}',
+      eventId: 'evt_1',
+      eventType: 'invoice.funded',
+      deliveryId: 'dlv_1',
+      attempt: 1,
+      signatureHeader: 't=1,v1=00',
+      hostHeader: 'example.com',
+    });
+
+    expect(headers['User-Agent']).toBe(`LiquiFact-Webhooks/${pkg.version}`);
+  });
+
+  test('applies safe defaults for missing optional inputs', () => {
+    const headers = buildDeliveryHeaders();
+
+    expect(headers['Content-Type']).toBe('application/json');
+    expect(headers['Content-Length']).toBe(0);
+    expect(headers['LiquiFact-Delivery-Attempt']).toBe('1');
+    expect(headers['User-Agent']).toBe(`LiquiFact-Webhooks/${pkg.version}`);
+    expect(Object.prototype.hasOwnProperty.call(headers, 'Host')).toBe(false);
+  });
+
+  test('computes Content-Length in UTF-8 bytes', () => {
+    const rawBody = JSON.stringify({ note: 'café' });
+    const headers = buildDeliveryHeaders({
+      rawBody,
+      eventId: 'evt_2',
+      eventType: 'invoice.created',
+      deliveryId: 'dlv_2',
+      attempt: 5,
+      signatureHeader: 't=2,v1=ff',
+      hostHeader: 'example.com',
+    });
+
+    expect(headers['Content-Length']).toBe(Buffer.byteLength(rawBody, 'utf8'));
+    expect(headers['Content-Length']).toBeGreaterThan(rawBody.length);
+    expect(headers['LiquiFact-Delivery-Attempt']).toBe('5');
   });
 });

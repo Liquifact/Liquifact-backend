@@ -41,18 +41,46 @@ function fund(invoice, amount, investor) {
   return getAdapter().fundInvoice(invoice, amount, investor);
 }
 
-function settle(invoice) {
+function settle(invoice, options) {
   assertTransition(invoice?.status, ACTION.SETTLE);
-  return getAdapter().settleInvoice(invoice);
+  return getAdapter().settleInvoice(invoice, options);
 }
 
-function cancel(invoice) {
+function listPayouts(invoiceId) {
+  return getAdapter().listPayoutsByInvoice(invoiceId);
+}
+
+function getPayout(invoiceId, investor) {
+  return getAdapter().getPayout(invoiceId, investor);
+}
+
+function markPayoutClaimed(allocation, details) {
+  return getAdapter().markPayoutClaimed(allocation, details);
+}
+
+function cancel(invoice, options) {
   assertTransition(invoice?.status, ACTION.CANCEL);
-  return getAdapter().cancelInvoice(invoice);
+  return getAdapter().cancelInvoice(invoice, options);
+}
+
+function listRefundsByInvoice(invoiceId) {
+  return getAdapter().listRefundsByInvoice(invoiceId);
+}
+
+function getRefund(invoiceId, refundId) {
+  return getAdapter().getRefund(invoiceId, refundId);
+}
+
+function completeRefund(invoiceId, refundId) {
+  return getAdapter().completeRefund(invoiceId, refundId);
 }
 
 function linkEscrow(invoice, contractId) {
   return getAdapter().linkEscrow(invoice, contractId);
+}
+
+function setOverdueNotifiedAt(invoice, timestamp) {
+  return getAdapter().setOverdueNotifiedAt(invoice, timestamp);
 }
 
 function findExactDuplicate(invoice) {
@@ -90,8 +118,15 @@ module.exports = {
   remaining,
   minorOf,
   settle,
+  listPayouts,
+  getPayout,
+  markPayoutClaimed,
   cancel,
+  listRefundsByInvoice,
+  getRefund,
+  completeRefund,
   linkEscrow,
+  setOverdueNotifiedAt,
   reset,
   flush,
   getAdapter,

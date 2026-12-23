@@ -2,9 +2,10 @@
 
 const { STATUSES } = require('../data/store');
 const { parseDecimal, compareDecimals, decimalToString } = require('../utils/decimal');
+const { daysOverdue } = require('../domain/invoice-overdue');
 
 const SORTS = ['createdAt', '-createdAt', 'dueDate', '-dueDate', 'yieldBps', '-yieldBps', 'amount', '-amount'];
-const PARAMETERS = ['limit', 'cursor', 'status', 'currency', 'sme', 'minAmount', 'maxAmount', 'minYieldBps', 'maxYieldBps', 'dueBefore', 'dueAfter', 'onChain', 'sort'];
+const PARAMETERS = ['limit', 'cursor', 'status', 'currency', 'sme', 'minAmount', 'maxAmount', 'minYieldBps', 'maxYieldBps', 'dueBefore', 'dueAfter', 'onChain', 'overdue', 'sort'];
 
 class InvoiceQueryError extends Error {
   constructor(code, details, options) {
@@ -128,6 +129,13 @@ function parseInvoiceQuery(raw) {
       query.onChain = raw.onChain === 'true';
     }
   }
+  if (raw.overdue !== undefined) {
+    if (!['true', 'false'].includes(raw.overdue)) {
+      errors.overdue = 'Must be true or false';
+    } else {
+      query.overdue = raw.overdue === 'true';
+    }
+  }
   if (Object.keys(errors).length) {
     throw new InvoiceQueryError('VALIDATION_FAILED', errors);
   }
@@ -156,17 +164,20 @@ function rowComparator(sort) {
 
 /** Pure read of the snapshot: total precedes pagination; never sort the store. */
 function queryInvoices(invoices, query) {
-  const filtered = invoices.filter((row) =>
-    (query.status === undefined || query.status.includes(row.status)) &&
-    (query.currency === undefined || row.currency === query.currency) &&
-    (query.sme === undefined || row.sme.toLowerCase().includes(query.sme.toLowerCase())) &&
-    (query.minAmount === undefined || compareDecimals(row.amount, query.minAmount) >= 0) &&
-    (query.maxAmount === undefined || compareDecimals(row.amount, query.maxAmount) <= 0) &&
-    (query.minYieldBps === undefined || row.yieldBps >= query.minYieldBps) &&
-    (query.maxYieldBps === undefined || row.yieldBps <= query.maxYieldBps) &&
-    (query.dueBefore === undefined || row.dueDate <= query.dueBefore) &&
-    (query.dueAfter === undefined || row.dueDate >= query.dueAfter) &&
-    (query.onChain === undefined || row.onChain === query.onChain));
+  const filtered = invoices.filter((row) => {
+    const overdue = daysOverdue(row) > 0;
+    return (query.status === undefined || query.status.includes(row.status)) &&
+      (query.currency === undefined || row.currency === query.currency) &&
+      (query.sme === undefined || row.sme.toLowerCase().includes(query.sme.toLowerCase())) &&
+      (query.minAmount === undefined || compareDecimals(row.amount, query.minAmount) >= 0) &&
+      (query.maxAmount === undefined || compareDecimals(row.amount, query.maxAmount) <= 0) &&
+      (query.minYieldBps === undefined || row.yieldBps >= query.minYieldBps) &&
+      (query.maxYieldBps === undefined || row.yieldBps <= query.maxYieldBps) &&
+      (query.dueBefore === undefined || row.dueDate <= query.dueBefore) &&
+      (query.dueAfter === undefined || row.dueDate >= query.dueAfter) &&
+      (query.onChain === undefined || row.onChain === query.onChain) &&
+      (query.overdue === undefined || overdue === query.overdue);
+  });
   const comparator = rowComparator(query.sort);
   filtered.sort(comparator);
   const field = query.sort.replace(/^-/, '');
