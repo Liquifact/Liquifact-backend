@@ -334,4 +334,71 @@ describe('Storage Adapters', () => {
       store.resetAdapter();
     });
   });
+
+  describe('Demo Seed Data (SEED_DEMO_DATA)', () => {
+    test('MemoryAdapter starts empty and reset() stays empty when seeding is disabled', () => {
+      const adapter = new MemoryAdapter({ seedDemoData: false });
+      expect(adapter.listInvoices()).toHaveLength(0);
+      expect(adapter.listContributions()).toHaveLength(0);
+
+      adapter.reset();
+      expect(adapter.listInvoices()).toHaveLength(0);
+      expect(adapter.listContributions()).toHaveLength(0);
+    });
+
+    test('MemoryAdapter reset() restores demo seed data when seeding is enabled', () => {
+      const adapter = new MemoryAdapter({ seedDemoData: true });
+      expect(adapter.listInvoices()).toHaveLength(4);
+      expect(adapter.listContributions()).toHaveLength(3);
+
+      adapter.createInvoice({
+        sme: 'Reset SME',
+        smeAddress: 'GA7TXEBMEPQCLHIYCWDN7RKAO5IMRD2UV7O7TZXMEW6VZUMEXNR4XBB5',
+        debtor: 'Reset Debtor',
+        amount: 100,
+        currency: 'USDC',
+        yieldBps: 500,
+        dueDate: '2027-06-30',
+      });
+      adapter.reset();
+
+      expect(adapter.listInvoices()).toHaveLength(4);
+      expect(adapter.getInvoice('INV_0001')).toBeDefined();
+      expect(adapter.listContributions()).toHaveLength(3);
+    });
+
+    test('JsonFileAdapter writes empty data to a new DATA_FILE when seeding is disabled', () => {
+      const adapter = new JsonFileAdapter({ filePath: tmpFile, seedDemoData: false });
+      expect(adapter.listInvoices()).toHaveLength(0);
+      expect(adapter.listContributions()).toHaveLength(0);
+
+      const persisted = JSON.parse(fs.readFileSync(tmpFile, 'utf8'));
+      expect(persisted.invoices).toEqual([]);
+      expect(persisted.contributions).toEqual([]);
+    });
+
+    test('JsonFileAdapter writes demo data to a new DATA_FILE when seeding is enabled', () => {
+      const adapter = new JsonFileAdapter({ filePath: tmpFile, seedDemoData: true });
+      expect(adapter.listInvoices()).toHaveLength(4);
+      expect(adapter.listContributions()).toHaveLength(3);
+
+      const persisted = JSON.parse(fs.readFileSync(tmpFile, 'utf8'));
+      expect(persisted.invoices).toHaveLength(4);
+      expect(persisted.contributions).toHaveLength(3);
+    });
+
+    test('adapters default to config.seedDemoData when no option is passed', () => {
+      jest.isolateModules(() => {
+        jest.doMock('../src/config', () => ({
+          contractId: 'CDQCKR2YU6IVQ4GYPBMXBPZ4FGFQB5H25AI7ZSETHS2CZ5ZRCWQDSO6P',
+          seedDemoData: false,
+        }));
+        const { MemoryAdapter: ConfiguredMemoryAdapter } = require('../src/data/memory-adapter');
+        const adapter = new ConfiguredMemoryAdapter();
+        expect(adapter.listInvoices()).toHaveLength(0);
+        expect(adapter.listContributions()).toHaveLength(0);
+        jest.dontMock('../src/config');
+      });
+    });
+  });
 });

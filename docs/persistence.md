@@ -144,7 +144,7 @@ There is currently no dedicated test file for `src/workers/jobPersistence.js`. C
 
 Liquifact supports modular storage backends for invoices and investor contributions via a repository adapter pattern (`src/data/store.js` facade):
 
-- **MemoryAdapter (`src/data/memory-adapter.js`)**: Default in-memory store initialized with seed records.
+- **MemoryAdapter (`src/data/memory-adapter.js`)**: Default in-memory store. Starts with demo invoices/contributions only when demo seeding is enabled; otherwise starts empty.
 - **JsonFileAdapter (`src/data/json-file-adapter.js`)**: Enabled when `DATA_FILE` is set to a file path. Persists data as a JSON snapshot with:
   - `schemaVersion` (currently `1`) at the top level; legacy files without `schemaVersion` are still accepted and loaded
   - Every enumerable invoice field (`createdBy`, `smeId`, `version`, `document`, `invoiceNumber`, status, contract link, timestamps, etc.), excluding the derived getters `amount`, `fundedAmount` and `onChain` which are recomputed on load
@@ -152,3 +152,14 @@ Liquifact supports modular storage backends for invoices and investor contributi
   - Atomic POSIX file replacement via temporary write and rename
   - Debounced writes to prevent file I/O contention during bursts
   - Fast index reconstruction (exact and fuzzy duplicate indexes) on cold starts and reloads
+  - New or unreadable files are initialized from `reset()`, which follows the demo seeding flag
+
+### Demo seed data (`SEED_DEMO_DATA`)
+
+Demo invoices and contributions (fake SME addresses and the demo investor) are opt-in and controlled by `SEED_DEMO_DATA`, parsed in `src/config.js`:
+
+- **Unset/empty**: defaults to `true` in development and test (`NODE_ENV !== 'production'`), and `false` in production (`NODE_ENV=production`).
+- **`true` / `1`**: `reset()` loads the four demo invoices and three demo contributions. This applies to `MemoryAdapter`, tests calling `reset()`, and a newly created `DATA_FILE` initialized by `JsonFileAdapter`.
+- **Anything else / `false`**: stores start empty and a new `DATA_FILE` is written with empty `invoices` and `contributions` arrays.
+
+Production therefore starts with zero invoices and no demo contributions unless `SEED_DEMO_DATA=true` is explicitly set.

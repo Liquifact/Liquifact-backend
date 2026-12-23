@@ -524,6 +524,9 @@ function loadConfig(env = process.env) {
   // Express trust proxy setting (default: 1 hop on Vercel, false otherwise).
   const trustProxy = parseTrustProxy(env.TRUST_PROXY, env, errors);
 
+  // Load demo invoices/contributions on store startup (default: true in development/test, false in production).
+  const seedDemoData = envBool(env.SEED_DEMO_DATA, !isProduction);
+
   // Secret strength validation in production
   if (isProduction) {
     validateProductionSecret('ADMIN_API_TOKEN', env.ADMIN_API_TOKEN, errors);
@@ -556,6 +559,7 @@ function loadConfig(env = process.env) {
     protocolFeeBps,
     indexerStateFile: env.INDEXER_STATE_FILE?.trim() || null,
     documentStoreDir: env.DOCUMENT_STORE_DIR?.trim() || null,
+    seedDemoData,
     shutdownTimeoutMs,
     logLevel,
     auditMaxEntries,
