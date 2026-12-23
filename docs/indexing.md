@@ -1,5 +1,7 @@
 # Investor Commitment Indexing
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 ## Overview
 
 The investor commitment surface exposes per-funder lock data (`claimNotBefore`, `investorEffectiveYieldBps`) from durable tenant-scoped database rows. Fresh database reads return `stale: false`; rows without a refresh timestamp are surfaced as stale.

@@ -1,5 +1,7 @@
 # Indexer Request Lifecycle
 
+> **Status: planned** — the admin read path and database persistence described here are planned; the current indexer uses `src/indexer/escrow-indexer.js` and `src/services/chain-sync.js`.
+
 > **Scope:** `Liquifact/Liquifact-backend`
 > **Last updated:** 2026-07-25
 > **Cross-reference:** `src/jobs/escrowIndexer.js` · `src/routes/adminIndexer.js` · `src/services/indexerService.js` · `src/schemas/indexerEvent.js` · `src/middleware/stacks.js` · `src/utils/cursorPagination.js`
