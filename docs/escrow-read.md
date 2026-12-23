@@ -563,6 +563,20 @@ Schema: `migrations/20260725000000_add_soft_delete_to_escrow_event_projection.sq
 
 ---
 
+## Off-Chain Funding Allowlist Gate
+
+When an invoice has a linked `escrowContractId`, `POST /api/invoices/:id/fund` verifies investor eligibility against the linked Soroban escrow contract via `src/stellar/contract-reader.js` (`is_allowlist_active` and `is_investor_allowlisted`, passing `{ contractId: invoice.escrowContractId }`) before recording the contribution.
+
+- **Off-chain-only invoices** (`escrowContractId` unset) skip the allowlist check.
+- **Allowlist inactive on-chain** (`is_allowlist_active` returns `false`): any valid investor is allowed.
+- **Ineligible investor** (`is_allowlist_active` is `true` and `is_investor_allowlisted` is `false`): rejected with `403` `application/problem+json` (`code: "INVESTOR_NOT_ALLOWLISTED"`).
+- **RPC failure**: fails closed with `503` `application/problem+json` (`code: "ALLOWLIST_UNAVAILABLE"`) unless `ALLOWLIST_CHECK=off` is configured in `src/config.js`.
+- **Caching**: results are cached per `(contractId, investor)` for `ALLOWLIST_CACHE_TTL_MS` (default `15000` ms); RPC failures are never cached.
+- **Audit**: both allowed and rejected allowlist outcomes are recorded on the `invoice.fund` audit entry.
+- **Quote eligibility**: `GET /api/invoices/:id/quote?amount=...&investor=<G...>` includes an `eligibility` object (`{ checked, active, allowlisted, eligible }`, or `{ checked: false, eligible: null, reason: "ALLOWLIST_UNAVAILABLE" }` on RPC error) when `investor` is provided.
+
+---
+
 ## Changelog
 
 See [changelog-escrow-read.md](./changelog-escrow-read.md) for a detailed, dated changelog of all consumer-facing escrow-read API changes.
