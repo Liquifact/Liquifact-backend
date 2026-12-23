@@ -9,9 +9,11 @@
  *   is reached (FIFO eviction). This prevents unbounded memory growth in a
  *   serverless / single-process environment.
  * - Cursor persistence: Soroban RPC pagination tokens are stored per cursor
- *   key. The default key holds the cursor for the single configured contract;
- *   multi-contract indexing stores one cursor per contract chunk (see
- *   `src/indexer/escrow-indexer.js`).
+ *   key. The escrow indexer keeps one cursor per contract id under
+ *   `contract:<contractId>` (see `contractCursorKey`). Two legacy key shapes are
+ *   still read once, during migration: the default key (the old
+ *   single-contract cursor) and `chunk:<id>,<id>,…` (the old per-chunk cursors).
+ *   See `src/indexer/escrow-indexer.js` and `docs/escrow-indexing-strategy.md`.
  *
  * Cap and eviction
  * ────────────────
@@ -25,8 +27,33 @@
 
 const DEFAULT_MAX_EVENTS = 10_000;
 
-/** Cursor key used when the caller does not scope the cursor to a chunk. */
+/** Cursor key used when the caller does not scope the cursor (legacy single-contract cursor). */
 const DEFAULT_CURSOR_KEY = '__default__';
+
+/** Prefix of the per-contract cursor keys: `contract:<contractId>`. */
+const CONTRACT_CURSOR_PREFIX = 'contract:';
+
+/** Prefix of the legacy per-chunk cursor keys: `chunk:<id>,<id>,…`. */
+const LEGACY_CHUNK_CURSOR_PREFIX = 'chunk:';
+
+/**
+ * Marker key recording that legacy cursors were migrated to per-contract keys.
+ * Stored alongside the cursors so it survives restarts with a FileEventStore.
+ */
+const CURSOR_MODEL_KEY = 'meta:cursor-model';
+
+/** Value written under `CURSOR_MODEL_KEY` once migration has run. */
+const CURSOR_MODEL_PER_CONTRACT = 'per-contract-v1';
+
+/**
+ * Cursor key for one escrow contract.
+ *
+ * @param {string} contractId
+ * @returns {string}
+ */
+function contractCursorKey(contractId) {
+  return `${CONTRACT_CURSOR_PREFIX}${contractId}`;
+}
 
 /**
  * @typedef {object} EventStore
@@ -34,6 +61,7 @@ const DEFAULT_CURSOR_KEY = '__default__';
  * @property {(params?: object) => { data: object[], nextCursor: string | null }} query
  * @property {(key?: string) => string | null} getCursor
  * @property {(cursor: string, key?: string) => void} setCursor
+ * @property {() => string[]} [listCursorKeys]
  * @property {() => number} size
  * @property {() => void} clear
  */
@@ -118,6 +146,15 @@ function createEventStore({ maxEvents = DEFAULT_MAX_EVENTS, onAppend } = {}) {
   }
 
   /**
+   * List every cursor key currently held (used to find legacy keys to migrate).
+   *
+   * @returns {string[]}
+   */
+  function listCursorKeys() {
+    return [...cursors.keys()];
+  }
+
+  /**
    * Query stored events with optional filters and pagination.
    *
    * @param {object} [params]
@@ -184,10 +221,20 @@ function createEventStore({ maxEvents = DEFAULT_MAX_EVENTS, onAppend } = {}) {
     cursors.clear();
   }
 
-  return { append, getCursor, setCursor, query, size, clear };
+  return { append, getCursor, setCursor, listCursorKeys, query, size, clear };
 }
 
 /** Singleton store shared across the process lifetime. */
 const defaultStore = createEventStore();
 
-module.exports = { createEventStore, defaultStore, DEFAULT_MAX_EVENTS, DEFAULT_CURSOR_KEY };
+module.exports = {
+  createEventStore,
+  defaultStore,
+  DEFAULT_MAX_EVENTS,
+  DEFAULT_CURSOR_KEY,
+  CONTRACT_CURSOR_PREFIX,
+  LEGACY_CHUNK_CURSOR_PREFIX,
+  CURSOR_MODEL_KEY,
+  CURSOR_MODEL_PER_CONTRACT,
+  contractCursorKey,
+};
