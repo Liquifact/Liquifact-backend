@@ -1,5 +1,7 @@
 # Invoice-State Request Lifecycle
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 > **Audience:** New contributors who need an end-to-end view of how an
 > invoice-state request flows through the application, from HTTP request to
 > database persistence and back.

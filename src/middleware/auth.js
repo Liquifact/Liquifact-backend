@@ -4,9 +4,10 @@
  * API-key authentication and role-based authorization for mutating routes.
  *
  * Keys are configured through the `API_KEYS` environment variable as
- * `id:role:sha256hex` entries (comma separated). Only SHA-256 hashes are held
- * in configuration; raw keys exist only in the request header and are never
- * logged, stored or returned.
+ * `id:role:sha256hex` entries (comma separated). SME keys may add a fourth
+ * segment (`id:sme:sha256hex:SME_...`) to bind the key to one SME. Only SHA-256
+ * hashes are held in configuration; raw keys exist only in the request header
+ * and are never logged, stored or returned.
  *
  * `Authorization: Bearer <key>` and `X-API-Key: <key>` are both accepted.
  * Outcomes:
@@ -15,8 +16,8 @@
  *   - valid key, wrong role   -> 403 FORBIDDEN
  *   - production with no keys -> 503 AUTH_NOT_CONFIGURED (fail closed)
  *
- * On success `req.principal = { keyId, role }` is attached for handlers
- * (e.g. to record `createdBy` on new invoices).
+ * On success `req.principal = { keyId, role, smeId? }` is attached for handlers
+ * (e.g. to record `createdBy` on new invoices and enforce SME binding).
  */
 
 const crypto = require('crypto');
@@ -82,7 +83,7 @@ function extractKey(req) {
  * the timing nor the result reveals which key (or role) matched first.
  *
  * @param {string} key raw presented key
- * @returns {{ keyId: string, role: string } | null} the principal
+ * @returns {{ keyId: string, role: string, smeId?: string } | null} the principal
  */
 function authenticate(key) {
   if (config.apiKeys.length === 0) {
@@ -97,7 +98,11 @@ function authenticate(key) {
   let matched = null;
   for (const entry of config.apiKeys) {
     if (constantTimeEqual(presented, entry.hash) && matched === null) {
-      matched = { keyId: entry.id, role: entry.role };
+      matched = {
+        keyId: entry.id,
+        role: entry.role,
+        ...(entry.smeId ? { smeId: entry.smeId } : {}),
+      };
     }
   }
   return matched;
@@ -218,10 +223,11 @@ function requireRole(...roles) {
 /**
  * Enforces invoice ownership for SME mutations.
  *
- * Admin principals bypass ownership. SME principals may mutate only invoices
- * whose `createdBy` exactly matches the authenticated API key id. Records
- * without `createdBy`, including seeded demo invoices, are not claimable and
- * remain available only to admins.
+ * Admin principals bypass ownership. SME principals may mutate invoices whose
+ * `createdBy` exactly matches the authenticated API key id, or whose `smeId`
+ * matches the SME id bound to the authenticated key. Records without
+ * `createdBy` or a matching `smeId`, including seeded demo invoices, are not
+ * claimable and remain available only to admins.
  *
  * @param {import('express').Request} req request
  * @param {import('express').Response} res response
@@ -234,11 +240,13 @@ function assertOwnerOrAdmin(req, res, invoice, { action = 'invoice.mutation', be
   if (principal?.role === 'admin') {
     return true;
   }
-  if (
-    principal?.role === 'sme' &&
-    typeof invoice?.createdBy === 'string' &&
-    invoice.createdBy === principal.keyId
-  ) {
+  const ownsByKeyId =
+    typeof invoice?.createdBy === 'string' && invoice.createdBy === principal?.keyId;
+  const ownsBySmeBinding =
+    typeof principal?.smeId === 'string' &&
+    typeof invoice?.smeId === 'string' &&
+    invoice.smeId === principal.smeId;
+  if (principal?.role === 'sme' && (ownsByKeyId || ownsBySmeBinding)) {
     return true;
   }
 

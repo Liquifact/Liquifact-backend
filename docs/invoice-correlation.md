@@ -1,5 +1,7 @@
 # Invoice Correlation Strategy
 
+> **Status: planned** — the Soroban `invoiceId` correlation described here is the intended model; the database registry and Stellar Classic memo mapping are planned and not present in `src/`.
+
 This document describes how LiquiFact correlates internal API `invoiceId` identifiers with on-chain Stellar and Soroban data.
 
 ## Overview

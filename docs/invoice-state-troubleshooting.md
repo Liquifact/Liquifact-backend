@@ -1,5 +1,7 @@
 # Invoice-State Troubleshooting Guide
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 Symptom-oriented companion to [`docs/invoice-state.md`](invoice-state.md)
 (the API/error-code reference) and
 [`docs/runbook-invoice-state.md`](runbook-invoice-state.md) (the operator
@@ -63,7 +65,7 @@ from the invoice's *current* state. The valid transitions are:
 `pending → approved | rejected | cancelled` and
 `approved → linked_escrow | rejected | cancelled`; `linked_escrow`,
 `rejected`, and `cancelled` are terminal (see
-[`docs/invoice-states.md`](invoice-states.md) for the full diagram).
+[`docs/invoice-state.md` §8](invoice-state.md#8-implemented-invoice-state-machine) for the full diagram).
 
 **Fix:** call `GET /api/invoices/:id/state` first — the response's
 `allowedTransitions` array is the authoritative list of what you can do
@@ -176,7 +178,7 @@ schema.
 
 - [`docs/invoice-state.md`](invoice-state.md) — full API reference,
   including the complete error-code table this guide links into.
-- [`docs/invoice-states.md`](invoice-states.md) — the state machine's
+- [`docs/invoice-state.md` §8](invoice-state.md#8-implemented-invoice-state-machine) — the state machine's
   diagram, transition matrix, and guards.
 - [`docs/runbook-invoice-state.md`](runbook-invoice-state.md) — operator
   runbook for infra-level failures (auth, tenant resolution, rate

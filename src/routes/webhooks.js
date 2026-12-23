@@ -19,7 +19,7 @@ const express = require('express');
 const config = require('../config');
 const { validateWebhookUrl } = require('../webhooks/ssrf');
 const webhookStore = require('../webhooks/store');
-const { replayDelivery } = require('../webhooks/deliver');
+const { replayDelivery, pingDelivery } = require('../webhooks/deliver');
 const { requireAdminToken } = require('../middleware/require-admin-token');
 const { mutatingLimiter } = require('../middleware/rate-limit');
 const { auditContext } = require('../audit/middleware');
@@ -130,6 +130,20 @@ router.post('/:id/enable', requireAdminToken, mutatingLimiter, (req, res) => {
   }
   auditWebhook(req, 'webhook.enable', req.params.id, 'success', 200);
   return res.json({ data: webhookStore.getWebhook(req.params.id) });
+});
+
+// ---------------------------------------------------------------------------
+// POST /api/webhooks/:id/ping
+// Send a signed test delivery without requiring an enabled subscription.
+// ---------------------------------------------------------------------------
+
+router.post('/:id/ping', requireAdminToken, mutatingLimiter, (req, res) => {
+  const wh = webhookStore.getWebhookInternal(req.params.id);
+  if (!wh) {
+    return res.status(404).json({ error: 'Webhook not found' });
+  }
+  const delivery = pingDelivery(wh);
+  return res.status(202).json({ data: delivery });
 });
 
 // ---------------------------------------------------------------------------

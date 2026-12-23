@@ -1,5 +1,7 @@
 # KYC Webhooks — Copy-Paste Request Examples
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 Ready-to-run `curl` and HTTP examples for every KYC webhook endpoint.
 
 ## Setup

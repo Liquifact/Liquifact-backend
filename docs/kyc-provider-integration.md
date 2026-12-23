@@ -1,5 +1,7 @@
 # External KYC provider integration
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 The KYC service stub should be replaced with an HTTP client that:
 
 1. Submits applicant payloads to the configured provider base URL

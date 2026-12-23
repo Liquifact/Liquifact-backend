@@ -1,5 +1,7 @@
 # Metrics API — Request/Response Examples
 
+> **Status: planned** — `GET /metrics` is implemented; the SME metrics, metrics-audit, and health-listing examples below describe planned endpoints.
+
 Runnable `curl` examples for every metrics-related endpoint. Each example includes the exact headers, request body (if any), and a representative response. Copy-paste directly into a terminal with `BASE_URL` set.
 
 > **Base URL**
