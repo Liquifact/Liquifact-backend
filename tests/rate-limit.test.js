@@ -308,22 +308,52 @@ describe('Sliding-window rate limiter', () => {
       expect(blocked.body.code).toBe('RATE_LIMIT_EXCEEDED');
     });
 
-    // TODO(ci): re-enable — failed cron auth attempts are not counted in the stricter admin/cron bucket (returns 401, expected 429)
-    test.skip('rate-limits repeated failed cron trigger attempts with 429', async () => {
+    test.each(['/api/internal/indexer/run', '/api/internal/reconciliation/run'])(
+      'rate-limits repeated failed cron trigger attempts with 429: %s', async (route) => {
       for (let i = 0; i < 10; i += 1) {
         const res = await request(app)
-          .post('/api/internal/indexer/run')
+          .post(route)
           .set('Authorization', `Bearer bad-cron-${i}`);
         expect(res.status).toBe(401);
       }
 
       const blocked = await request(app)
-        .post('/api/internal/indexer/run')
+        .post(route)
         .set('Authorization', 'Bearer bad-cron-11');
 
       expect(blocked.status).toBe(429);
       expect(blocked.headers['content-type']).toMatch(/application\/problem\+json/);
       expect(Number(blocked.headers['retry-after'])).toBeGreaterThanOrEqual(1);
+    });
+    test('shares failures across cron routes, ignores successful auth, and isolates IPs', async () => {
+      const { requireCronSecret } = require('../src/middleware/cron-secret');
+      const testApp = express();
+      // Only this test app trusts the synthetic forwarded IPs.
+      testApp.set('trust proxy', true);
+      testApp.post(['/indexer', '/reconciliation'], requireCronSecret, (_req, res) => res.sendStatus(204));
+      const call = (route, ip, token) => request(testApp).post(route)
+        .set('X-Forwarded-For', ip).set('Authorization', `Bearer ${token}`);
+      for (let i = 0; i < 12; i += 1) {
+        expect((await call('/indexer', '203.0.113.1', 'test-cron-secret')).status).toBe(204);
+      }
+      for (let i = 0; i < 10; i += 1) {
+        const failed = await call(i % 2 ? '/indexer' : '/reconciliation', '203.0.113.1', `wrong-${i}`);
+        expect(failed.status).toBe(401);
+        expect(failed.headers['ratelimit-remaining']).toBe(String(9 - i));
+      }
+      const blocked = await call('/reconciliation', '203.0.113.1', 'test-cron-secret');
+      expect(blocked.status).toBe(429);
+      expect(Number(blocked.headers['retry-after'])).toBeGreaterThanOrEqual(1);
+      expect((await call('/indexer', '203.0.113.2', 'test-cron-secret')).status).toBe(204);
+    });
+
+    test.each([undefined, 'Basic wrong', 'Bearer '])('counts missing or malformed cron credentials: %s', async (header) => {
+      for (let i = 0; i < 10; i += 1) {
+        const pending = request(app).post('/api/internal/indexer/run');
+        if (header !== undefined) { pending.set('Authorization', header); }
+        expect((await pending).status).toBe(401);
+      }
+      expect((await request(app).post('/api/internal/reconciliation/run')).status).toBe(429);
     });
   });
 });
