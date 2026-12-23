@@ -3,8 +3,9 @@
 /**
  * @fileoverview GET /api/escrow/events — query decoded escrow contract events.
  *
- * Supports filtering by type, investor address, originating contract id, and
- * fromLedger; cursor-based pagination via `limit` and `after` parameters.
+ * Supports filtering by type, investor address, originating contract id,
+ * invoiceId, and fromLedger; cursor-based pagination via `limit` and `after`
+ * parameters.
  *
  * @module routes/escrowEvents
  */
@@ -20,6 +21,7 @@ const { badRequest, notFound } = require('../errors');
 
 const router = Router();
 const STRICT_UINT = /^\d+$/;
+const INVOICE_ID_RE = /^[A-Za-z0-9_]{1,32}$/;
 
 /**
  * Parses a single query parameter as a strict non-negative safe integer.
@@ -44,8 +46,8 @@ function parseStrictNonNegativeInt(raw) {
  *     summary: List decoded escrow contract events
  *     description: >
  *       Returns decoded Soroban escrow contract events stored by the indexer.
- *       Supports filtering by type, investor address, contractId, and
- *       fromLedger. Uses cursor-based pagination.
+ *       Supports filtering by type, investor address, contractId, invoiceId,
+ *       and fromLedger. Uses cursor-based pagination.
  *     tags:
  *       - Escrow
  *     parameters:
@@ -64,6 +66,12 @@ function parseStrictNonNegativeInt(raw) {
  *         schema:
  *           type: string
  *         description: Filter events by originating escrow contract id (C...).
+ *       - in: query
+ *         name: invoiceId
+ *         schema:
+ *           type: string
+ *           pattern: '^[A-Za-z0-9_]{1,32}$'
+ *         description: Filter events by invoice id (1–32 alphanumeric/underscore characters).
  *       - in: query
  *         name: fromLedger
  *         schema:
@@ -114,6 +122,10 @@ router.get('/', (req, res) => {
       ? req.query.contractId.trim()
       : undefined;
 
+  if (contractId !== undefined && !StrKey.isValidContract(contractId)) {
+    throw badRequest('VALIDATION_FAILED', '`contractId` must be a valid Stellar contract address (C...).');
+  }
+
   if (after !== undefined && typeof after !== 'string') {
     throw badRequest('VALIDATION_FAILED', '`after` must be a single string.');
   }
@@ -126,18 +138,25 @@ router.get('/', (req, res) => {
     throw badRequest('INVALID_INVESTOR_ADDRESS');
   }
 
+  // Validate invoiceId
+  if (req.query.invoiceId !== undefined && typeof req.query.invoiceId !== 'string') {
+    throw badRequest('VALIDATION_FAILED', '`invoiceId` must be a single string.');
+  }
+  const invoiceId =
+    typeof req.query.invoiceId === 'string' && req.query.invoiceId.trim()
+      ? req.query.invoiceId.trim()
+      : undefined;
+  if (invoiceId !== undefined && !INVOICE_ID_RE.test(invoiceId)) {
+    throw badRequest('VALIDATION_FAILED', '`invoiceId` must match ^[A-Za-z0-9_]{1,32}$.');
+  }
+
   // Validate limit (strict integer 1-200)
   const rawLimit = req.query.limit;
   let limit = 50;
   if (rawLimit !== undefined) {
     const parsed = parseStrictNonNegativeInt(rawLimit);
     if (parsed === null || parsed < 1 || parsed > 200) {
-      return res.status(400).json({
-        type: 'https://liquifact.io/problems/validation-error',
-        title: 'Validation Error',
-        status: 400,
-        detail: '`limit` must be an integer between 1 and 200.',
-      });
+      throw badRequest('INVALID_LIMIT', '`limit` must be an integer between 1 and 200.');
     }
     limit = parsed;
   }
@@ -147,12 +166,7 @@ router.get('/', (req, res) => {
   if (req.query.fromLedger !== undefined) {
     const parsed = parseStrictNonNegativeInt(req.query.fromLedger);
     if (parsed === null) {
-      return res.status(400).json({
-        type: 'https://liquifact.io/problems/validation-error',
-        title: 'Validation Error',
-        status: 400,
-        detail: '`fromLedger` must be a non-negative integer.',
-      });
+      throw badRequest('VALIDATION_FAILED', '`fromLedger` must be a non-negative integer.');
     }
     fromLedger = parsed;
   }
@@ -162,30 +176,21 @@ router.get('/', (req, res) => {
   if (req.query.toLedger !== undefined) {
     const parsed = parseStrictNonNegativeInt(req.query.toLedger);
     if (parsed === null) {
-      return res.status(400).json({
-        type: 'https://liquifact.io/problems/validation-error',
-        title: 'Validation Error',
-        status: 400,
-        detail: '`toLedger` must be a non-negative integer.',
-      });
+      throw badRequest('VALIDATION_FAILED', '`toLedger` must be a non-negative integer.');
     }
     toLedger = parsed;
   }
 
   // Reject inverted range (toLedger < fromLedger)
   if (fromLedger !== undefined && toLedger !== undefined && toLedger < fromLedger) {
-    return res.status(400).json({
-      type: 'https://liquifact.io/problems/validation-error',
-      title: 'Validation Error',
-      status: 400,
-      detail: '`toLedger` must be greater than or equal to `fromLedger`.',
-    });
+    throw badRequest('VALIDATION_FAILED', '`toLedger` must be greater than or equal to `fromLedger`.');
   }
 
   const result = defaultStore.query({
     type,
     investor,
     contractId,
+    invoiceId,
     fromLedger,
     toLedger,
     limit,
@@ -193,13 +198,7 @@ router.get('/', (req, res) => {
   });
 
   if (result.error) {
-    return res.status(400).json({
-      type: 'https://liquifact.io/problems/invalid-cursor',
-      title: 'Invalid Cursor',
-      status: 400,
-      code: 'INVALID_CURSOR',
-      detail: result.error,
-    });
+    throw badRequest('INVALID_CURSOR', result.error);
   }
 
   return res.json(result);
