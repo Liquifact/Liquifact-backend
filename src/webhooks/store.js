@@ -17,6 +17,8 @@
 
 const crypto = require('crypto');
 
+const INTERNAL_EVENTS = ['webhook.ping'];
+
 const VALID_EVENTS = [
   'invoice.created',
   'invoice.funding_received',
@@ -24,6 +26,7 @@ const VALID_EVENTS = [
   'invoice.settled',
   'invoice.cancelled',
   'invoice.reconciliation_drift',
+  'invoice.overdue',
 ];
 const MAX_DELIVERIES_PER_WEBHOOK = 50;
 const MAX_RAW_BODY_BYTES = 64 * 1024;
@@ -273,6 +276,7 @@ function reset() {
 
 module.exports = {
   VALID_EVENTS,
+  INTERNAL_EVENTS,
   MAX_RAW_BODY_BYTES,
   createWebhook,
   countWebhooks,

@@ -6,6 +6,7 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 const logger = require('../../src/logger');
 const { createFileEventStore } = require('../../src/indexer/FileEventStore');
+const { DEFAULT_CURSOR_KEY } = require('../../src/indexer/EventStore');
 
 describe('FileEventStore', () => {
   let directory;
@@ -71,7 +72,9 @@ describe('FileEventStore', () => {
   test('atomically writes cursor updates and clears persisted state', () => {
     const store = createFileEventStore({ path: filePath });
     store.setCursor('cursor-1');
-    expect(fs.readFileSync(`${filePath}.cursor`, 'utf8')).toBe('"cursor-1"');
+    expect(fs.readFileSync(`${filePath}.cursor`, 'utf8')).toBe(
+      JSON.stringify({ [DEFAULT_CURSOR_KEY]: 'cursor-1' }),
+    );
     expect(fs.readdirSync(directory).filter((name) => name.endsWith('.tmp'))).toEqual([]);
 
     store.append([{ id: 'evt-1' }]);
@@ -80,6 +83,38 @@ describe('FileEventStore', () => {
     expect(store.size()).toBe(0);
     expect(fs.existsSync(`${filePath}.cursor`)).toBe(false);
     expect(fs.readFileSync(filePath, 'utf8')).toBe('');
+  });
+
+  test('persists multiple keyed cursors and restores them after reload', () => {
+    const first = createFileEventStore({ path: filePath });
+    first.setCursor('cursor-a1', 'chunk:a');
+    first.setCursor('cursor-b1', 'chunk:b');
+
+    const restarted = createFileEventStore({ path: filePath });
+    expect(restarted.getCursor('chunk:a')).toBe('cursor-a1');
+    expect(restarted.getCursor('chunk:b')).toBe('cursor-b1');
+    expect(restarted.getCursor()).toBeNull();
+
+    restarted.setCursor('cursor-a2', 'chunk:a');
+    const third = createFileEventStore({ path: filePath });
+    expect(third.getCursor('chunk:a')).toBe('cursor-a2');
+    expect(third.getCursor('chunk:b')).toBe('cursor-b1');
+  });
+
+  test('loads a legacy single-string cursor file as the default key and migrates on write', () => {
+    fs.writeFileSync(`${filePath}.cursor`, JSON.stringify('legacy-cursor'), 'utf8');
+    const store = createFileEventStore({ path: filePath });
+    expect(store.getCursor()).toBe('legacy-cursor');
+
+    store.setCursor('next-cursor', 'chunk:a');
+    expect(JSON.parse(fs.readFileSync(`${filePath}.cursor`, 'utf8'))).toEqual({
+      [DEFAULT_CURSOR_KEY]: 'legacy-cursor',
+      'chunk:a': 'next-cursor',
+    });
+
+    const restarted = createFileEventStore({ path: filePath });
+    expect(restarted.getCursor()).toBe('legacy-cursor');
+    expect(restarted.getCursor('chunk:a')).toBe('next-cursor');
   });
 
   describe('compaction', () => {

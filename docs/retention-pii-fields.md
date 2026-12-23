@@ -1,5 +1,7 @@
 # Retention PII field configuration
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 The retention purge job scrubs sensitive columns before hard-deleting aged rows.
 Configure the field list via environment so new PII columns are not missed:
 

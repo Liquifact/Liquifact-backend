@@ -1,5 +1,7 @@
 # Indexer API Contract
 
+> **Status: planned** — the admin `/api/admin/indexer/events` API and database-backed event store described here are planned; the current indexer runs through `/api/internal/indexer/run` and stores events via `src/indexer/escrow-indexer.js` and `EventStore`.
+
 > **Scope:** `Liquifact/Liquifact-backend`
 > **Last updated:** 2026-07-25
 > **Cross-reference:** `src/routes/adminIndexer.js` · `src/services/indexerService.js` · `src/utils/cursorPagination.js` · `src/middleware/stacks.js` · `src/app.js` · `src/indexer/escrow-indexer.js` · `src/indexer/EventStore.js` · `src/routes/escrowEvents.js`

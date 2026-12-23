@@ -1,5 +1,7 @@
 # Escrow Transaction Signing Modes
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 This document defines the server-orchestrated signing interface and behaviors for Soroban escrow funding using the LiquifactEscrow contract. The system supports three execution/signing modes: **Delegated**, **Custodial**, and **Stubbed**, which are controlled via the `ESCROW_SIGNING_MODE` environment variable.
 
 ---
