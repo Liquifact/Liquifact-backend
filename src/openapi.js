@@ -1153,7 +1153,7 @@ function createSpec(baseUrl) {
         post: {
           tags: ['Invoices'],
           summary: 'Mark a fully funded invoice as settled',
-          description: 'Every attempt, accepted or rejected, is recorded in the audit log as `invoice.settle`.',
+          description: 'Every attempt, accepted or rejected, is recorded in the audit log as `invoice.settle`. Settling also records one payout allocation per investor; see `/api/invoices/{id}/payouts`.',
           parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
           responses: {
             200: { description: 'Invoice settled', ...json({ type: 'object', properties: { data: Invoice } }) },
@@ -1218,10 +1218,68 @@ function createSpec(baseUrl) {
           },
         },
       },
+      '/api/invoices/{id}/payouts': {
+        get: {
+          tags: ['Invoices'],
+          summary: 'List per-investor payout allocations for a settled invoice',
+          description:
+            'Allocations are recorded once, when the invoice settles. Per row and in total, payout = principal + coupon - fee, ' +
+            'where fee is PROTOCOL_FEE_BPS of principal plus coupon. Rounding dust is assigned deterministically, so rows sum ' +
+            'exactly to the totals. `data` is empty until the invoice settles. A row becomes claimed when the indexer sees the ' +
+            'investor\u2019s `investor_payout_claimed` event.',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: {
+            200: {
+              description: 'One row per investor, ordered by address; monetary values are decimal strings',
+              ...json({
+                type: 'object',
+                required: ['invoiceId', 'status', 'currency', 'data', 'totals', 'decimals'],
+                properties: {
+                  invoiceId: { type: 'string' },
+                  status: { type: 'string', enum: ['open', 'funded', 'settled', 'cancelled'] },
+                  currency: { type: 'string' },
+                  data: {
+                    type: 'array',
+                    items: {
+                      type: 'object',
+                      required: ['investor', 'principal', 'coupon', 'fee', 'payout', 'createdAt', 'claimed', 'claimedAt', 'claimTxHash'],
+                      properties: {
+                        investor: { type: 'string' },
+                        principal: { type: 'string' },
+                        coupon: { type: 'string' },
+                        fee: { type: 'string' },
+                        payout: { type: 'string' },
+                        createdAt: { type: 'string', format: 'date-time' },
+                        claimed: { type: 'boolean' },
+                        claimedAt: { type: 'string', format: 'date-time', nullable: true },
+                        claimTxHash: { type: 'string', nullable: true },
+                      },
+                    },
+                  },
+                  totals: {
+                    type: 'object',
+                    required: ['principal', 'coupon', 'fee', 'payout', 'investors'],
+                    properties: {
+                      principal: { type: 'string' },
+                      coupon: { type: 'string' },
+                      fee: { type: 'string' },
+                      payout: { type: 'string' },
+                      investors: { type: 'integer' },
+                    },
+                  },
+                  decimals: { type: 'integer' },
+                },
+              }),
+            },
+            400: { description: 'Invalid id (VALIDATION_FAILED)', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
+            404: { description: 'Not found', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
+          },
+        },
+      },
       '/api/investors/{address}/portfolio': {
         get: {
           tags: ['Investors'],
-          summary: 'Investor portfolio summary and expected returns',
+          summary: 'Investor portfolio summary, expected and realised returns',
           parameters: [
             { name: 'address', in: 'path', required: true, schema: { type: 'string' } },
             { name: 'status', in: 'query', schema: { type: 'string', pattern: '^(open|funded|settled|cancelled)(,(open|funded|settled|cancelled))*$' }, description: 'Comma-separated invoice statuses' },
@@ -1249,6 +1307,7 @@ function createSpec(baseUrl) {
                         dueDate: { type: 'string', format: 'date' },
                         expectedCoupon: { oneOf: [{ type: 'number' }, { type: 'string' }] },
                         expectedPayout: { type: 'number' },
+                        realisedPayout: { type: 'string', description: 'Net payout from the recorded allocation; present only on settled invoices' },
                       },
                     },
                   },

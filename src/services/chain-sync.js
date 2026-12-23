@@ -11,6 +11,7 @@
  *   funded                  — one investor contribution; records it via store.fund()
  *   funding_target_reached  — invoice has reached its funding target (status already
  *                             flipped by store.fund() when the last contribution arrived)
+ *   investor_payout_claimed - investor claimed on-chain; marks their payout allocation claimed
  *   settled                 — invoice settled; flip to settled, emit invoice.settled
  *   refunded                — refund issued; flip to cancelled, emit invoice.cancelled
  *   funding_cancelled       — funding cancelled; flip to cancelled, emit invoice.cancelled
@@ -22,6 +23,7 @@ const defaultAuditLog = require('../audit/audit-log');
 const defaultEmitter = require('../webhooks/emitter');
 const defaultData = require('../data/store');
 const { InvalidStateTransitionError } = require('../domain/invoice-state');
+const { payoutTotals } = require('../domain/returns');
 
 /** Process-lifetime set of event ids already applied. */
 const appliedEventIds = new Set();
@@ -103,6 +105,7 @@ function applyEvents(events, opts = {}) {
 
     const terminal = invoice.status === 'settled' || invoice.status === 'cancelled';
     let mutated = false;
+    let auditDetails = {};
 
     try {
       switch (evt.type) {
@@ -155,6 +158,22 @@ function applyEvents(events, opts = {}) {
         default: {
           summary.ignored += 1; bumpIgnore('unknownType:' + evt.type); continue;
         }
+        auditDetails = { payouts: payoutTotals(data.listPayouts(invoice.id)) };
+      case 'investor_payout_claimed': {
+        if (invoice.status !== 'settled') { summary.ignored += 1; bumpIgnore('stateConflict'); continue; }
+        const investor = pickField(evt.data, ['investor', 'investor_address', 'from', 'sender']);
+        if (!investor) { summary.ignored += 1; bumpIgnore('malformedData'); continue; }
+        const allocation = data.getPayout(invoice.id, String(investor));
+        if (!allocation) { summary.ignored += 1; bumpIgnore('unknownAllocation'); continue; }
+        if (allocation.claimed) { summary.ignored += 1; bumpIgnore('duplicate'); continue; }
+        data.markPayoutClaimed(allocation, {
+          claimedAt: evt.ledgerClosedAt || undefined,
+          txHash: evt.txHash || undefined,
+        });
+        auditDetails = { investor: allocation.investor, payoutMinor: allocation.payoutMinor.toString() };
+        mutated = true;
+        break;
+      }
       }
     } catch (err) {
       if (err instanceof InvalidStateTransitionError) {
@@ -198,7 +217,7 @@ function applyEvents(events, opts = {}) {
             actor: 'indexer',
             outcome: 'success',
             statusCode: 200,
-            metadata: { eventId: evt.id, eventType: evt.type, ledger: evt.ledger, txHash: evt.txHash },
+            metadata: { eventId: evt.id, eventType: evt.type, ledger: evt.ledger, txHash: evt.txHash, ...auditDetails },
           });
         }
       } catch {

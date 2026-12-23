@@ -6,7 +6,7 @@ const { Address, StrKey } = require('@stellar/stellar-sdk');
 const store = require('../data/store');
 const { auditContext } = require('../audit/middleware');
 const contributions = require('../data/contributions');
-const { toMinor, fromMinor, couponMinor, daysBetween, daysToMaturity, annualisedBps } = require('../domain/returns');
+const { toMinor, fromMinor, couponMinor, daysBetween, daysToMaturity, annualisedBps, payoutTotals } = require('../domain/returns');
 const { daysOverdue } = require('../domain/invoice-overdue');
 const { todayAsIso } = require('../utils/clock');
 const { STATUS, ACTION, canTransition, allowedActions } = require('../domain/invoice-state');
@@ -667,6 +667,32 @@ router.get('/:id/contributions', idParam(), (req, res) => {
   return res.json(response);
 });
 
+router.get('/:id/payouts', idParam(), (req, res) => {
+  const invoice = store.get(req.params.id);
+  if (!invoice) {
+    throw notFound('INVOICE_NOT_FOUND');
+  }
+  const allocations = store.listPayouts(invoice.id);
+  return res.json({
+    invoiceId: invoice.id,
+    status: invoice.status,
+    currency: invoice.currency,
+    data: allocations.map((a) => ({
+      investor: a.investor,
+      principal: formatAmount(a.principalMinor),
+      coupon: formatAmount(a.couponMinor),
+      fee: formatAmount(a.feeMinor),
+      payout: formatAmount(a.payoutMinor),
+      createdAt: a.createdAt,
+      claimed: a.claimed,
+      claimedAt: a.claimedAt,
+      claimTxHash: a.claimTxHash,
+    })),
+    totals: payoutTotals(allocations),
+    decimals: 7,
+  });
+});
+
 /**
  * Builds an audit-recording helper for a status transition route.
  *
@@ -682,8 +708,14 @@ function transitionAudit(req, res, action) {
       record({ outcome: 'rejected', statusCode, before, metadata: { error } });
       return sendProblem(req, res, statusCode === 404 ? 'INVOICE_NOT_FOUND' : 'INVALID_STATE_TRANSITION', { detail: error });
     },
-    success(before, updated) {
-      record({ outcome: 'success', statusCode: 200, before, after: { fundedAmount: updated.fundedAmount, status: updated.status } });
+    success(before, updated, metadata) {
+      record({
+        outcome: 'success',
+        statusCode: 200,
+        before,
+        after: { fundedAmount: updated.fundedAmount, status: updated.status },
+        ...(metadata ? { metadata } : {}),
+      });
       return res.json({ data: present(updated) });
     },
   };
@@ -705,7 +737,7 @@ router.post('/:id/settle', mutatingLimiter, requireRole('admin'), idParam('invoi
   }
   const updated = store.settle(invoice);
   emitter.emit('invoice.settled', present(updated));
-  return audit.success(before, updated);
+  return audit.success(before, updated, { payouts: payoutTotals(store.listPayouts(updated.id)) });
 });
 
 router.post('/:id/cancel', mutatingLimiter, requireRole('sme', 'admin'), idParam('invoice.cancel'), (req, res) => {

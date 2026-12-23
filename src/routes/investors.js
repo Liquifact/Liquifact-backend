@@ -82,6 +82,8 @@ router.get('/:address/portfolio', (req, res) => {
     const expectedCoupon = formatAmount(couponMinor);
     const expectedPayout = formatAmount(payoutMinor);
 
+    const allocation = invoice.status === STATUS.SETTLED ? store.getPayout(invoice.id, address) : undefined;
+
     positions.push({
       invoiceId: invoice.id,
       status: invoice.status,
@@ -91,6 +93,7 @@ router.get('/:address/portfolio', (req, res) => {
       dueDate: invoice.dueDate,
       expectedCoupon,
       expectedPayout,
+      ...(allocation ? { realisedPayout: formatAmount(allocation.payoutMinor) } : {}),
     });
 
     // Totals intentionally cover the full status-filtered set, not just this page.
