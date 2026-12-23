@@ -156,6 +156,7 @@ describe('webhook delivery', () => {
   test.each([
     ['settle', 'INV_0003', 'invoice.settled', 'settled'],
     ['cancel', 'INV_0001', 'invoice.cancelled', 'cancelled'],
+    ['cancel', 'INV_0003', 'invoice.refund_recorded', 'cancelled'],
   ])('invoice.%s delivers its presented invoice with a valid signature', async (action, invoiceId, eventType, status) => {
     const regRes = await request(app)
       .post('/api/webhooks')

@@ -312,6 +312,43 @@ describe('Storage Adapters', () => {
       expect(adapter3.listPayoutsByInvoice('INV_0003')).toEqual([]);
     });
 
+    test('refunds and their completion survive restarts', async () => {
+      const adapter1 = new JsonFileAdapter({ filePath: tmpFile });
+      const inv = adapter1.getInvoice('INV_0002');
+      adapter1.fundInvoice(inv, '0.0000001', 'GA7TXEBMEPQCLHIYCWDN7RKAO5IMRD2UV7O7TZXMEW6VZUMEXNR4XBB5');
+      adapter1.cancelInvoice(inv, { source: 'chain' });
+      const [first, second] = adapter1.listRefundsByInvoice(inv.id);
+      adapter1.completeRefund(inv.id, first.id);
+      await adapter1.flush();
+
+      const adapter2 = new JsonFileAdapter({ filePath: tmpFile });
+      const reloaded = adapter2.listRefundsByInvoice(inv.id);
+      expect(reloaded.map((r) => ({ ...r }))).toEqual([{ ...first }, { ...second }]);
+      expect(reloaded.map((r) => [r.amountMinor, r.amount, r.status, r.source])).toEqual([
+        [180000000000n, '18000', 'completed', 'chain'],
+        [1n, '0.0000001', 'pending', 'chain'],
+      ]);
+
+      // Records loaded from disk stay mutable, and new ids do not collide.
+      expect(adapter2.completeRefund(inv.id, second.id).status).toBe('completed');
+      adapter2.cancelInvoice(adapter2.getInvoice('INV_0003'));
+      expect(adapter2.listRefundsByInvoice('INV_0003')[0].id).toBe('RFD_0003');
+      await adapter2.flush();
+    });
+
+    test('loads data files written before refunds existed', async () => {
+      const adapter1 = new JsonFileAdapter({ filePath: tmpFile });
+      await adapter1.flush();
+      const { refunds, ...legacy } = JSON.parse(fs.readFileSync(tmpFile, 'utf8'));
+      expect(refunds).toEqual([]);
+      legacy.invoices[0].sme = 'Legacy SME';
+      fs.writeFileSync(tmpFile, JSON.stringify(legacy));
+
+      const adapter2 = new JsonFileAdapter({ filePath: tmpFile });
+      expect(adapter2.getInvoice('INV_0001').sme).toBe('Legacy SME');
+      expect(adapter2.listRefundsByInvoice('INV_0001')).toEqual([]);
+    });
+
     test('duplicate-invoice detection works after file reload', async () => {
       const adapter1 = new JsonFileAdapter({ filePath: tmpFile });
 

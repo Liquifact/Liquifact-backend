@@ -25,6 +25,7 @@ const VALID_EVENTS = [
   'invoice.funded',
   'invoice.settled',
   'invoice.cancelled',
+  'invoice.refund_recorded',
   'invoice.reconciliation_drift',
   'invoice.overdue',
 ];

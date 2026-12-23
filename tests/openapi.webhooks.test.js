@@ -79,6 +79,7 @@ describe('OpenAPI spec includes webhook routes', () => {
     for (const eventTypes of [requestEventTypes, responseEventTypes]) {
       expect(eventTypes).toContain('invoice.settled');
       expect(eventTypes).toContain('invoice.cancelled');
+      expect(eventTypes).toContain('invoice.refund_recorded');
     }
   });
 

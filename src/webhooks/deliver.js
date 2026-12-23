@@ -515,6 +515,7 @@ function startListening() {
   emitter.on('invoice.funded', (invoice) => dispatch('invoice.funded', invoice));
   emitter.on('invoice.settled', (invoice) => dispatch('invoice.settled', invoice));
   emitter.on('invoice.cancelled', (invoice) => dispatch('invoice.cancelled', invoice));
+  emitter.on('invoice.refund_recorded', (invoice) => dispatch('invoice.refund_recorded', invoice));
   emitter.on(RECONCILIATION_DRIFT_EVENT, (invoice) =>
     dispatch(RECONCILIATION_DRIFT_EVENT, invoice));
   emitter.on('invoice.overdue', (invoice) => dispatch('invoice.overdue', invoice));

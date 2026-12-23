@@ -16,6 +16,10 @@
  *   refunded                — refund issued; flip to cancelled, emit invoice.cancelled
  *   funding_cancelled       — funding cancelled; flip to cancelled, emit invoice.cancelled
  *
+ * Both cancellation events record one pending refund per investor (source "chain")
+ * and emit invoice.refund_recorded for each. An invoice that is already cancelled
+ * keeps its existing refunds, so repeated events never create duplicates.
+ *
  * @module services/chain-sync
  */
 
@@ -24,6 +28,7 @@ const defaultEmitter = require('../webhooks/emitter');
 const defaultData = require('../data/store');
 const { InvalidStateTransitionError } = require('../domain/invoice-state');
 const { payoutTotals } = require('../domain/returns');
+const { REFUND_SOURCE, announceRefunds } = require('../domain/refunds');
 
 /** Process-lifetime set of event ids already applied. */
 const appliedEventIds = new Set();
@@ -174,6 +179,21 @@ function applyEvents(events, opts = {}) {
         mutated = true;
         break;
       }
+        data.cancel(invoice, { source: REFUND_SOURCE.CHAIN });
+        announceRefunds(invoice, data.listRefundsByInvoice(invoice.id), {
+          emitter: em,
+          audit: (details) => {
+            try {
+              auditLog.append({
+                ...details,
+                actor: 'indexer',
+                metadata: { eventId: evt.id, eventType: evt.type, ledger: evt.ledger, txHash: evt.txHash },
+              });
+            } catch {
+              // Audit failures must not break sync
+            }
+          },
+        });
       }
     } catch (err) {
       if (err instanceof InvalidStateTransitionError) {

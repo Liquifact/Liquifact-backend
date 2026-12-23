@@ -58,9 +58,21 @@ function markPayoutClaimed(allocation, details) {
   return getAdapter().markPayoutClaimed(allocation, details);
 }
 
-function cancel(invoice) {
+function cancel(invoice, options) {
   assertTransition(invoice?.status, ACTION.CANCEL);
-  return getAdapter().cancelInvoice(invoice);
+  return getAdapter().cancelInvoice(invoice, options);
+}
+
+function listRefundsByInvoice(invoiceId) {
+  return getAdapter().listRefundsByInvoice(invoiceId);
+}
+
+function getRefund(invoiceId, refundId) {
+  return getAdapter().getRefund(invoiceId, refundId);
+}
+
+function completeRefund(invoiceId, refundId) {
+  return getAdapter().completeRefund(invoiceId, refundId);
 }
 
 function linkEscrow(invoice, contractId) {
@@ -110,6 +122,9 @@ module.exports = {
   getPayout,
   markPayoutClaimed,
   cancel,
+  listRefundsByInvoice,
+  getRefund,
+  completeRefund,
   linkEscrow,
   setOverdueNotifiedAt,
   reset,

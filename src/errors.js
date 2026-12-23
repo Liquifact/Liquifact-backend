@@ -260,6 +260,16 @@ const ERROR_CATALOG = {
     status: 409,
     description: 'The requested transition is not allowed from the current invoice state.',
   },
+  REFUND_NOT_FOUND: {
+    title: 'Refund Not Found',
+    status: 404,
+    description: 'The invoice has no refund with the given identifier.',
+  },
+  REFUND_ALREADY_COMPLETED: {
+    title: 'Refund Already Completed',
+    status: 409,
+    description: 'The refund was already marked as completed.',
+  },
   UNAUTHENTICATED: {
     title: 'Unauthenticated',
     status: 401,
