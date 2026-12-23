@@ -1,6 +1,7 @@
 'use strict';
 
 const defaultLogger = require('../logger');
+const { resolveRoutePattern } = require('./metrics');
 
 /**
  * Creates an access logging middleware that emits a structured log entry on response finish.
@@ -31,10 +32,8 @@ function createAccessLogMiddleware(options = {}) {
       const endHrTime = process.hrtime.bigint();
       const durationMs = Number((endHrTime - startHrTime) / 1000000n);
 
-      // Route pattern only (req.route.path), never raw URL params or query strings
-      const route = (req.route && typeof req.route.path === 'string')
-        ? req.route.path
-        : 'unmatched';
+      // Route pattern only (baseUrl + route path), never raw URL params or query strings
+      const route = resolveRoutePattern(req);
 
       const entry = {
         method: req.method,
@@ -43,9 +42,14 @@ function createAccessLogMiddleware(options = {}) {
         durationMs,
       };
 
-      const requestId = req.id || req.headers['x-request-id'];
-      if (requestId) {
-        entry.requestId = requestId;
+      // req.id is validated by request-id middleware; never trust the raw header here
+      if (req.id) {
+        entry.requestId = req.id;
+      }
+
+      const keyId = req.principal && req.principal.keyId;
+      if (keyId) {
+        entry.keyId = keyId;
       }
 
       logger.info('HTTP request completed', entry);
