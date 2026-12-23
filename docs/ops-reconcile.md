@@ -66,6 +66,8 @@ If the invoice remains `drift` or `error`, or moves between `drift` and `error`,
 
 The mismatch list from the current result is included in the event payload.
 
+Each on-chain invoice is read from its own `escrowContractId` (falling back to the configured contract only when unset), and the reader result is normalised so both the `{ native, latestLedger }` wrapper returned by `readEscrowOnChain` and a bare escrow struct are compared correctly. Amounts are compared in stroops.
+
 ## Webhook event
 
 `invoice.reconciliation_drift` is a valid event for `POST /api/webhooks` and can be subscribed to like other invoice events. The signed envelope follows the existing format:

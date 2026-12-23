@@ -24,7 +24,8 @@ const STATUS_MAP = {
  */
 function toStroops(amount) {
   // Exact decimal -> minor-unit conversion (no floating point; see lib/money.js).
-  return toMinorUnits(typeof amount === 'number' ? amount : String(amount));
+  // BigInt values are already minor units and pass through unchanged.
+  return toMinorUnits(amount);
 }
 
 /**
@@ -34,7 +35,68 @@ function toStroops(amount) {
  * @returns {bigint}
  */
 function parseOnChainStroops(value) {
+  if (typeof value === 'bigint') {
+    return value;
+  }
+  if (typeof value === 'string') {
+    return BigInt(value.trim());
+  }
   return BigInt(value);
+}
+
+/**
+ * Maps a decoded human-readable on-chain status name to its contract code.
+ *
+ * @type {Record<string, number>}
+ */
+const STATUS_NAME_TO_CODE = {
+  open: 0,
+  funded: 1,
+  settled: 2,
+  withdrawn: 3,
+  cancelled: 4,
+};
+
+/**
+ * Reads a field from either the raw snake_case contract struct (or deploy
+ * snapshot) or the decoded camelCase `EscrowState` returned by decodeEscrow.
+ *
+ * @param {object} escrow escrow payload
+ * @param {string[]} keys candidate keys, in preference order
+ * @returns {*} the first present value, or undefined
+ */
+function pickEscrowField(escrow, keys) {
+  for (const key of keys) {
+    if (escrow[key] !== undefined && escrow[key] !== null) {
+      return escrow[key];
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Normalises the numeric contract status code from raw or decoded escrow data.
+ *
+ * @param {object} escrow escrow payload
+ * @returns {number|undefined} numeric contract status code
+ */
+function onChainStatusValue(escrow) {
+  const statusCode = pickEscrowField(escrow, ['statusCode', 'status_code']);
+  if (statusCode !== undefined) {
+    return Number(statusCode);
+  }
+  const status = escrow.status;
+  if (status === undefined || status === null) {
+    return undefined;
+  }
+  if (typeof status === 'string' && /^-?\d+$/.test(status.trim())) {
+    return Number(status);
+  }
+  if (typeof status === 'string') {
+    const mapped = STATUS_NAME_TO_CODE[status.trim().toLowerCase()];
+    return mapped === undefined ? status : mapped;
+  }
+  return Number(status);
 }
 
 /**
@@ -73,12 +135,18 @@ function reconcileInvoice(invoice, escrow) {
 
   const mismatches = [];
 
+  const onChainInvoiceId = pickEscrowField(escrow, ['invoice_id', 'invoiceId']);
+  const onChainFundedAmount = pickEscrowField(escrow, ['funded_amount', 'fundedAmount']);
+  const onChainYieldBps = pickEscrowField(escrow, ['yield_bps', 'yieldBps']);
+  const onChainSmeAddress = pickEscrowField(escrow, ['sme_address', 'smeAddress']);
+  const onChainStatus = onChainStatusValue(escrow);
+
   // ── 1. invoice_id (critical) ──────────────────────────────────────────────
-  if (escrow.invoice_id !== invoice.id) {
+  if (onChainInvoiceId !== undefined && onChainInvoiceId !== invoice.id) {
     mismatches.push({
       field: 'invoice_id',
       offChain: invoice.id,
-      onChain: escrow.invoice_id,
+      onChain: onChainInvoiceId,
       severity: 'critical',
     });
   }
@@ -98,9 +166,9 @@ function reconcileInvoice(invoice, escrow) {
   }
 
   // ── 3. fundedAmount in stroops (critical) ─────────────────────────────────
-  if (escrow.funded_amount !== undefined) {
+  if (onChainFundedAmount !== undefined) {
     const offChainFundedStroops = toStroops(invoice.fundedAmount);
-    const onChainFundedStroops = parseOnChainStroops(escrow.funded_amount);
+    const onChainFundedStroops = parseOnChainStroops(onChainFundedAmount);
     if (offChainFundedStroops !== onChainFundedStroops) {
       mismatches.push({
         field: 'fundedAmount',
@@ -112,9 +180,8 @@ function reconcileInvoice(invoice, escrow) {
   }
 
   // ── 4. status (critical) ──────────────────────────────────────────────────
-  if (escrow.status !== undefined) {
+  if (onChainStatus !== undefined) {
     const expectedOnChainValues = STATUS_MAP[invoice.status];
-    const onChainStatus = Number(escrow.status);
     if (!expectedOnChainValues || !expectedOnChainValues.includes(onChainStatus)) {
       mismatches.push({
         field: 'status',
@@ -126,8 +193,8 @@ function reconcileInvoice(invoice, escrow) {
   }
 
   // ── 5. yieldBps (critical) ────────────────────────────────────────────────
-  if (escrow.yield_bps !== undefined) {
-    const onChainYield = Number(escrow.yield_bps);
+  if (onChainYieldBps !== undefined) {
+    const onChainYield = Number(onChainYieldBps);
     if (invoice.yieldBps !== onChainYield) {
       mismatches.push({
         field: 'yieldBps',
@@ -139,12 +206,12 @@ function reconcileInvoice(invoice, escrow) {
   }
 
   // ── 6. smeAddress (critical) ──────────────────────────────────────────────
-  if (escrow.sme_address !== undefined) {
-    if (invoice.smeAddress !== escrow.sme_address) {
+  if (onChainSmeAddress !== undefined) {
+    if (invoice.smeAddress !== onChainSmeAddress) {
       mismatches.push({
         field: 'smeAddress',
         offChain: invoice.smeAddress,
-        onChain: escrow.sme_address,
+        onChain: onChainSmeAddress,
         severity: 'critical',
       });
     }
