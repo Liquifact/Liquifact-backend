@@ -219,11 +219,46 @@ router.get('/:id/quote', idParam(), (req, res) => {
  * the flag, an smeId is optional; when given, it must exist and fills in any
  * identity fields the client left out.
  *
+ * An SME API key bound to an SME id may only create invoices for that SME.
+ * When the body omits smeId, the bound SME id is used. Unbound SME keys keep
+ * the legacy behaviour unless REQUIRE_SME_KEY_BINDING=true is set.
+ *
  * @param {object} value validated invoice fields (mutated)
- * @returns {{ status: number, error: string, code: string }|null} rejection, or null when accepted
+ * @param {{ role?: string, smeId?: string }|null} [principal] authenticated principal
+ * @returns {{ status: number, error: string, code: string, problem?: boolean }|null} rejection, or null when accepted
  */
-function applySmeIdentity(value) {
+function applySmeIdentity(value, principal = null) {
   const enforce = process.env.REQUIRE_SME_VERIFICATION === 'true';
+  const envBinding =
+    process.env.REQUIRE_SME_KEY_BINDING !== undefined
+      ? process.env.REQUIRE_SME_KEY_BINDING === 'true'
+      : config.requireSmeKeyBinding === true;
+  const boundSmeId =
+    principal?.role === 'sme' && typeof principal.smeId === 'string' && principal.smeId
+      ? principal.smeId
+      : null;
+
+  if (principal?.role === 'sme' && !boundSmeId && envBinding) {
+    return {
+      status: 403,
+      error: 'SME API keys must be bound to an SME when REQUIRE_SME_KEY_BINDING=true',
+      code: 'SME_KEY_BINDING_REQUIRED',
+      problem: true,
+    };
+  }
+  if (boundSmeId) {
+    if (value.smeId === undefined || value.smeId === null || value.smeId === '') {
+      value.smeId = boundSmeId;
+    } else if (value.smeId !== boundSmeId) {
+      return {
+        status: 403,
+        error: 'API key is bound to a different SME',
+        code: 'SME_KEY_MISMATCH',
+        problem: true,
+      };
+    }
+  }
+
   if (enforce && !value.smeId) {
     return { status: 400, error: 'smeId is required when SME verification is enabled', code: 'SME_ID_REQUIRED' };
   }
@@ -251,10 +286,38 @@ function applySmeIdentity(value) {
   return null;
 }
 
-router.post('/', mutatingLimiter, requireRole('sme', 'admin'), idempotency, validate({ body: CreateInvoiceBody, audit: 'invoice.create', fieldCodes: { amount: 'INVALID_AMOUNT' } }), (req, res) => {
+/**
+ * Fills the bound SME id into a create-invoice body that omits smeId, before
+ * schema validation requires an SME (name or id). Mismatched ids are left in
+ * place so applySmeIdentity() can reject them with SME_KEY_MISMATCH.
+ *
+ * @param {import('express').Request} req request
+ * @param {import('express').Response} _res response
+ * @param {import('express').NextFunction} next next middleware
+ * @returns {void}
+ */
+function defaultBoundSmeId(req, _res, next) {
+  const principal = req.principal;
+  if (
+    principal?.role === 'sme' &&
+    typeof principal.smeId === 'string' &&
+    principal.smeId &&
+    req.body &&
+    typeof req.body === 'object' &&
+    !Array.isArray(req.body)
+  ) {
+    const hasSmeId = req.body.smeId !== undefined && req.body.smeId !== null && req.body.smeId !== '';
+    if (!hasSmeId) {
+      req.body = { ...req.body, smeId: principal.smeId };
+    }
+  }
+  next();
+}
+
+router.post('/', mutatingLimiter, requireRole('sme', 'admin'), idempotency, defaultBoundSmeId, validate({ body: CreateInvoiceBody, audit: 'invoice.create', fieldCodes: { amount: 'INVALID_AMOUNT' } }), (req, res) => {
   // Record the opaque API key id that created the invoice (safe to return publicly).
   const value = { ...toInvoiceValue(req.validatedBody), createdBy: req.principal.keyId };
-  const smeRejection = applySmeIdentity(value);
+  const smeRejection = applySmeIdentity(value, req.principal);
   if (smeRejection) {
     req.audit({
       action: 'invoice.create',
@@ -263,6 +326,13 @@ router.post('/', mutatingLimiter, requireRole('sme', 'admin'), idempotency, vali
       statusCode: smeRejection.status,
       metadata: { code: smeRejection.code, smeId: value.smeId || null },
     });
+    if (smeRejection.problem) {
+      return sendProblem(req, res, smeRejection.code, {
+        status: smeRejection.status,
+        detail: smeRejection.error,
+        extra: { error: smeRejection.error },
+      });
+    }
     return sendProblem(req, res, smeRejection.code, {
       status: smeRejection.status,
       detail: smeRejection.error,
