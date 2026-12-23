@@ -1,5 +1,7 @@
 # Invoice-State Endpoints — Runnable curl/HTTP Examples
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 Ready-to-run request and response examples for every endpoint in the
 invoice-state API. All paths are relative to the base URL. Copy, paste, and
 adjust the placeholder values to match your environment.

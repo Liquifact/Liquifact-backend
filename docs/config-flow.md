@@ -1,5 +1,7 @@
 # Config Request Lifecycle
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 > **Scope:** `Liquifact/Liquifact-backend`
 > **Last updated:** 2026-07-25
 > **Cross-reference:** `src/routes/adminConfig.js` · `src/schemas/config.js` · `src/middleware/stacks.js` · `src/middleware/rateLimit.js` · `src/middleware/idempotency.js`

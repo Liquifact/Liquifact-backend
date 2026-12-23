@@ -1,5 +1,7 @@
 # Observability: Request Context Logging
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 ## Overview
 
 Every log line emitted inside the lifecycle of an HTTP request is automatically enriched with four correlation identifiers — `requestId`, `correlationId`, `tenantId`, and `userId` — without any call site needing to pass them explicitly.
