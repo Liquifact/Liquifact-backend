@@ -7,6 +7,7 @@ const { conflict } = require('../errors');
 const { getRpcServer } = require('../stellar/rpc');
 const contractReader = require('../stellar/contract-reader');
 const { Address, StrKey } = require('@stellar/stellar-sdk');
+const { mountRouter } = require('../utils/mountRouter');
 
 const router = express.Router();
 
@@ -208,7 +209,7 @@ router.get('/investors/:address', async (req, res) => {
 });
 
 // Mount attestation sub-router at /attestations
-router.use('/attestations', require('./attestation'));
+mountRouter(router, '/attestations', require('./attestation'));
 
 module.exports = router;
 module.exports.clearPositionCache = () => positionCache.clear();

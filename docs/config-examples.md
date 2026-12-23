@@ -1,5 +1,7 @@
 # Config API Examples
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 This document provides runnable `curl` and raw HTTP request/response examples for
 every admin config endpoint. All examples assume a local development server.
 
