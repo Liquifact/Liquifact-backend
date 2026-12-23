@@ -3,5 +3,8 @@
   "rewrites": [{ "source": "/(.*)", "destination": "/api" }],
   "functions": {
     "api/index.js": { "includeFiles": "node_modules/swagger-ui-dist/swagger-ui{.css,-bundle.js}" }
-  }
+  },
+  "crons": [
+    { "path": "/api/internal/maturity/run", "schedule": "0 6 * * *" }
+  ]
 }

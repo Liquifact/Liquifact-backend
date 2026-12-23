@@ -104,6 +104,9 @@ function isValidRpcUrl(urlStr) {
 // Roles an API key can carry. `admin` is accepted wherever a role is required.
 const ROLES = ['sme', 'investor', 'admin'];
 
+// Format of an SME identifier accepted in a bound API key entry.
+const SME_ID_PATTERN = /^SME_[A-Za-z0-9-]{1,64}$/;
+
 // Accepted LOG_LEVEL values, lowest to highest severity.
 const LOG_LEVELS = ['debug', 'info', 'warn', 'error'];
 
@@ -132,13 +135,14 @@ function validateProductionSecret(name, value, errors) {
 }
 
 /**
- * Parses `API_KEYS` (`id:role:sha256hex`, comma separated). Only SHA-256
- * hashes are kept; raw keys are never stored. Problems are pushed to `errors`
- * so a malformed entry fails startup with a clear message.
+ * Parses `API_KEYS` (`id:role:sha256hex`, comma separated). SME keys may add a
+ * fourth segment (`id:sme:sha256hex:SME_...`) to bind the key to one SME.
+ * Only SHA-256 hashes are kept; raw keys are never stored. Problems are pushed
+ * to `errors` so a malformed entry fails startup with a clear message.
  *
  * @param {string|undefined} raw raw `API_KEYS` value
  * @param {string[]} errors accumulated configuration errors
- * @returns {{ id: string, role: string, hash: string }[]} parsed entries
+ * @returns {{ id: string, role: string, hash: string, smeId?: string }[]} parsed entries
  */
 function parseApiKeys(raw, errors) {
   if (!raw || !raw.trim()) {
@@ -152,19 +156,23 @@ function parseApiKeys(raw, errors) {
     .forEach((entry, index) => {
       const parts = entry.split(':');
       const label = `API_KEYS entry #${index + 1}`;
-      if (parts.length !== 3) {
-        errors.push(`${label} must have the form id:role:sha256hex`);
+      if (parts.length !== 3 && parts.length !== 4) {
+        errors.push(`${label} must have the form id:role:sha256hex (optionally id:sme:sha256hex:SME_...)`);
         return;
       }
-      const [id, role, hash] = parts;
+      const [id, role, hash, smeId] = parts;
       if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) {
         errors.push(`${label} has an invalid id (expected 1-64 letters, digits, "_" or "-")`);
       } else if (!ROLES.includes(role)) {
         errors.push(`${label} ("${id}") has unknown role "${role}" (expected ${ROLES.join('|')})`);
       } else if (!/^[0-9a-f]{64}$/i.test(hash)) {
         errors.push(`${label} ("${id}") must store a 64-character hex SHA-256 hash`);
+      } else if (parts.length === 4 && role !== 'sme') {
+        errors.push(`${label} ("${id}") has an smeId fourth segment, which is only allowed for role "sme"`);
+      } else if (parts.length === 4 && !SME_ID_PATTERN.test(smeId)) {
+        errors.push(`${label} ("${id}") has an invalid smeId (expected "SME_" followed by 1-64 letters, digits or "-")`);
       } else {
-        keys.push({ id, role, hash: hash.toLowerCase() });
+        keys.push({ id, role, hash: hash.toLowerCase(), ...(smeId ? { smeId } : {}) });
       }
     });
   return keys;
@@ -282,6 +290,36 @@ function envBool(raw, fallback = false) {
     return fallback;
   }
   return raw.trim().toLowerCase() === 'true' || raw.trim() === '1';
+}
+
+/**
+ * Reads a live boolean flag from `process.env` for values that tests and
+ * operators toggle at runtime. Centralised here so no other module reads
+ * `process.env` directly.
+ *
+ * @param {string} name environment variable name
+ * @returns {boolean}
+ */
+function liveFlag(name) {
+  const raw = process.env[name];
+  return raw === 'true' || raw === '1';
+}
+
+/**
+ * Reads a live non-negative integer from `process.env`, falling back silently
+ * for invalid values (boot-time validation happens in loadConfig).
+ *
+ * @param {string} name environment variable name
+ * @param {number} fallback value used when unset or invalid
+ * @returns {number}
+ */
+function liveInt(name, fallback) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') {
+    return fallback;
+  }
+  const value = Number(raw);
+  return Number.isInteger(value) && value >= 0 ? value : fallback;
 }
 
 /**
@@ -412,12 +450,40 @@ function loadConfig(env = process.env) {
     );
   }
 
-  // Transaction wait (ms) for `?wait=true`, capped to stay within Vercel's function limits.
-  const txWaitMs = Math.min(Number(env.TX_WAIT_MS) || 20000, 25000);
+  const rateLimitValue = (name, fallback, max) => {
+    const raw = env[name];
+    if (raw === undefined || raw === '') { return fallback; }
+    const value = Number(raw);
+    if (!Number.isInteger(value) || value < 1 || value > max) {
+      errors.push(`${name} must be an integer between 1 and ${max} (got "${raw}")`);
+      return fallback;
+    }
+    return value;
+  };
 
-  // Protocol fee in basis points (non-negative integer, default 0).
-  const rawFee = Number(env.PROTOCOL_FEE_BPS);
-  const protocolFeeBps = Number.isInteger(rawFee) && rawFee >= 0 ? rawFee : 0;
+  // Strict integer parser for operator-facing numeric settings: a set-but-
+  // invalid value fails startup instead of silently falling back to a
+  // default (e.g. PROTOCOL_FEE_BPS=25bps quoting a 0 fee).
+  const strictInt = (name, fallback, min, max = Number.POSITIVE_INFINITY) => {
+    const raw = env[name];
+    if (raw === undefined || raw === '') {
+      return fallback;
+    }
+    const value = Number(raw);
+    const rangeText = Number.isFinite(max) ? `between ${min} and ${max}` : `of at least ${min}`;
+    if (!Number.isInteger(value) || value < min || value > max) {
+      errors.push(`${name} must be an integer ${rangeText} (got "${raw}")`);
+      return fallback;
+    }
+    return value;
+  };
+
+  // Transaction wait (ms) for `?wait=true`, bounded by Vercel's function
+  // limits (1-25000). Values above the cap are rejected rather than clamped.
+  const txWaitMs = strictInt('TX_WAIT_MS', 20000, 1, 25000);
+
+  // Protocol fee in basis points (0-10000, default 0).
+  const protocolFeeBps = strictInt('PROTOCOL_FEE_BPS', 0, 0, 10000);
 
   // Graceful shutdown timeout (ms, positive integer, default 10000).
   let shutdownTimeoutMs = 10000;
@@ -455,15 +521,38 @@ function loadConfig(env = process.env) {
     }
   }
 
-  const rateLimitValue = (name, fallback, max) => {
+
+  // Strict integer parser: invalid or out-of-range values fail startup instead
+  // of being silently coerced to a default.
+  const strictInt = (name, fallback, min, max = Number.POSITIVE_INFINITY) => {
     const raw = env[name];
-    if (raw === undefined || raw === '') { return fallback; }
+    if (raw === undefined || raw === '') {
+      return fallback;
+    }
     const value = Number(raw);
-    if (!Number.isInteger(value) || value < 1 || value > max) {
-      errors.push(`${name} must be an integer between 1 and ${max} (got "${raw}")`);
+    const rangeText = Number.isFinite(max) ? `between ${min} and ${max}` : `of at least ${min}`;
+    if (!Number.isInteger(value) || value < min || value > max) {
+      errors.push(`${name} must be an integer ${rangeText} (got "${raw}")`);
       return fallback;
     }
     return value;
+  };
+
+  // Strict boolean parser: only true/false/1/0 accepted, anything else fails startup.
+  const strictBool = (name, fallback) => {
+    const raw = env[name];
+    if (raw === undefined || raw === '') {
+      return fallback;
+    }
+    const normalized = raw.trim().toLowerCase();
+    if (normalized === 'true' || normalized === '1') {
+      return true;
+    }
+    if (normalized === 'false' || normalized === '0') {
+      return false;
+    }
+    errors.push(`${name} must be "true" or "false" (got "${raw}")`);
+    return fallback;
   };
   const rateLimit = {
     windowMs: rateLimitValue('RATE_LIMIT_WINDOW_MS', 60000, 86400000),
@@ -473,11 +562,91 @@ function loadConfig(env = process.env) {
     adminAuthMax: rateLimitValue('ADMIN_AUTH_RATE_LIMIT_MAX', 10, 1000000),
   };
 
-  const webhookFailureThreshold = envInt(env.WEBHOOK_FAILURE_THRESHOLD, 10, 1);
-  const webhookCooldownMs = envInt(env.WEBHOOK_COOLDOWN_MS, 300000, 0);
+  const webhookFailureThreshold = strictInt('WEBHOOK_FAILURE_THRESHOLD', 10, 1);
+  const webhookCooldownMs = strictInt('WEBHOOK_COOLDOWN_MS', 300000, 0);
+
+  // Readiness probe: per-check timeout, maximum accepted ledger age and how
+  // long a probe result may be reused before the RPC is called again.
+  const readyCheckTimeoutMs = strictInt('READY_CHECK_TIMEOUT_MS', 2000, 1);
+  const readyMaxLedgerAgeSeconds = strictInt('READY_MAX_LEDGER_AGE_SECONDS', 60, 1);
+  const readyCacheSeconds = strictInt('READY_CACHE_SECONDS', 10, 0);
+
+  const positiveIntValue = (name, fallback) => {
+    const raw = env[name];
+    if (raw === undefined || raw === '') { return fallback; }
+    const value = Number(raw);
+    if (!Number.isInteger(value) || value < 1) {
+      errors.push(`${name} must be a positive integer (got "${raw}")`);
+      return fallback;
+    }
+    return value;
+  };
+  const auditMaxEntries = positiveIntValue('AUDIT_MAX_ENTRIES', 10000);
+  const auditRotateBytes = positiveIntValue('AUDIT_ROTATE_BYTES', 0);
+
+  let auditLogFile = null;
+  if (env.AUDIT_LOG_FILE !== undefined && env.AUDIT_LOG_FILE !== '') {
+    const candidate = env.AUDIT_LOG_FILE.trim();
+    if (!candidate) {
+      errors.push('AUDIT_LOG_FILE must be a non-empty file path');
+    } else if (candidate.includes('\0')) {
+      errors.push('AUDIT_LOG_FILE must not contain NUL bytes');
+    } else {
+      auditLogFile = candidate;
+    }
+  }
+
+  // Allowlist check mode for off-chain funding of escrow-linked invoices (on | off, default on).
+  let allowlistCheck = 'on';
+  if (env.ALLOWLIST_CHECK !== undefined && env.ALLOWLIST_CHECK.trim() !== '') {
+    const normalizedAllowlist = env.ALLOWLIST_CHECK.trim().toLowerCase();
+    if (normalizedAllowlist !== 'on' && normalizedAllowlist !== 'off') {
+      errors.push(`ALLOWLIST_CHECK must be "on" or "off" (got "${env.ALLOWLIST_CHECK}")`);
+    } else {
+      allowlistCheck = normalizedAllowlist;
+    }
+  }
+  const allowlistCacheTtlMs = envInt(env.ALLOWLIST_CACHE_TTL_MS, 15000, 0);
+
+  // Invoice document upload limit (positive integer, default 5 MiB).
+  const maxDocumentBytes = strictInt('MAX_DOCUMENT_BYTES', 5 * 1024 * 1024, 1);
+
+  // Idempotency store bounds (positive integers).
+  const idempotencyMaxEntries = strictInt('IDEMPOTENCY_MAX_ENTRIES', 10000, 1);
+  const idempotencyTtlSeconds = strictInt('IDEMPOTENCY_TTL_SECONDS', 86400, 1);
+
+  // Webhook delivery queue bounds (positive integers).
+  const webhookConcurrency = strictInt('WEBHOOK_CONCURRENCY', 8, 1);
+  const webhookQueueMax = strictInt('WEBHOOK_QUEUE_MAX', 1000, 1);
+
+  // First ledger the escrow indexer queries from (non-negative integer).
+  const indexerStartLedger = strictInt('INDEXER_START_LEDGER', 0, 0);
+
+  // Optional JSON persistence file for invoices/contributions (see src/data).
+  const dataFile = env.DATA_FILE?.trim() || null;
+
+  // Optional bearer token guarding GET /metrics (falls back to ADMIN_API_TOKEN).
+  const metricsToken = env.METRICS_TOKEN || null;
+
+  // Access logging toggle; disabled by default in tests unless enabled.
+  const accessLog = strictBool('ACCESS_LOG', false);
+
+  // Runtime-toggleable flags; validated at boot and re-read per request via
+  // the getters below so tests and operators can flip them without a restart.
+  const idempotencyRequired = strictBool('IDEMPOTENCY_REQUIRED', false);
+  const requireSmeVerification = strictBool('REQUIRE_SME_VERIFICATION', false);
+
+  // Explicit indexer contract id (alternative to ESCROW_CONTRACT_ID).
+  const sorobanContractId = env.SOROBAN_CONTRACT_ID?.trim() || null;
+  if (sorobanContractId && !StrKey.isValidContract(sorobanContractId)) {
+    errors.push(`SOROBAN_CONTRACT_ID must be a valid Stellar contract address starting with 'C' (got "${sorobanContractId}")`);
+  }
 
   // Express trust proxy setting (default: 1 hop on Vercel, false otherwise).
   const trustProxy = parseTrustProxy(env.TRUST_PROXY, env, errors);
+
+  // Load demo invoices/contributions on store startup (default: true in development/test, false in production).
+  const seedDemoData = envBool(env.SEED_DEMO_DATA, !isProduction);
 
   // Secret strength validation in production
   if (isProduction) {
@@ -509,22 +678,33 @@ function loadConfig(env = process.env) {
     corsOrigins,
     txWaitMs,
     protocolFeeBps,
+    // Days after an invoice's due date before the maturity sweep reports it as overdue.
+    graceDays: envInt(env.MATURITY_GRACE_DAYS, 0, 0),
     indexerStateFile: env.INDEXER_STATE_FILE?.trim() || null,
+    documentStoreDir: env.DOCUMENT_STORE_DIR?.trim() || null,
+    seedDemoData,
     shutdownTimeoutMs,
     logLevel,
-    auditMaxEntries: envInt(env.AUDIT_MAX_ENTRIES, 10000, 1),
+    auditMaxEntries,
+    auditLogFile,
+    auditRotateBytes,
     webhooksMax,
     webhookFailureThreshold,
     webhookCooldownMs,
     // Optimistic concurrency: when true, fund/settle/cancel/escrow-link
     // mutations must send an If-Match header (428 Precondition Required otherwise).
     requireIfMatch: envBool(env.REQUIRE_IF_MATCH, false),
+    // When true, POST /api/invoices rejects unbound SME API keys so every SME
+    // key must be bound to an SME id (id:sme:sha256hex:SME_...).
+    requireSmeKeyBinding: envBool(env.REQUIRE_SME_KEY_BINDING, false),
+    allowlistCheck,
+    allowlistCacheTtlMs,
     trustProxy,
     // Readiness probe: per-check timeout, maximum accepted ledger age and how
     // long a probe result may be reused before the RPC is called again.
-    readyCheckTimeoutMs: envInt(env.READY_CHECK_TIMEOUT_MS, 2000, 1),
-    readyMaxLedgerAgeSeconds: envInt(env.READY_MAX_LEDGER_AGE_SECONDS, 60, 1),
-    readyCacheSeconds: envInt(env.READY_CACHE_SECONDS, 10, 0),
+    readyCheckTimeoutMs,
+    readyMaxLedgerAgeSeconds,
+    readyCacheSeconds,
     nodeEnv: env.NODE_ENV || 'development',
     ROLES,
     apiKeys,
@@ -533,6 +713,27 @@ function loadConfig(env = process.env) {
     cronSecret: env.CRON_SECRET || null,
     rateLimit,
     version,
+    maxDocumentBytes,
+    idempotencyMaxEntries,
+    idempotencyTtlSeconds,
+    idempotencyRequired,
+    requireSmeVerification,
+    webhookConcurrency,
+    webhookQueueMax,
+    indexerStartLedger,
+    dataFile,
+    metricsToken,
+    accessLog,
+    sorobanContractId,
+    // Per-request getters for values that must remain readable after boot
+    // (tests and operators toggle them at runtime). All live `process.env`
+    // reads stay inside this module.
+    isIdempotencyRequired: () => liveFlag('IDEMPOTENCY_REQUIRED'),
+    isSmeVerificationRequired: () => liveFlag('REQUIRE_SME_VERIFICATION'),
+    isAccessLogEnabled: () => liveFlag('ACCESS_LOG'),
+    getMetricsToken: () => process.env.METRICS_TOKEN || process.env.ADMIN_API_TOKEN || null,
+    getIndexerStartLedger: () => liveInt('INDEXER_START_LEDGER', 0),
+    getIndexerContractId: () => String(process.env.SOROBAN_CONTRACT_ID ?? contractId ?? '').trim(),
   };
 }
 

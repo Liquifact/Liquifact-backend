@@ -1,6 +1,7 @@
 'use strict';
 
 const { auditLog } = require('./audit-log');
+const logger = require('../logger');
 
 /**
  * Attaches `req.audit(details)` to the request. It appends an audit entry that
@@ -26,7 +27,7 @@ function auditContext(log = auditLog) {
           requestId: req.id,
         });
       } catch (err) {
-        console.error('[audit] failed to record entry:', err.message);
+        logger.error('[audit] failed to record entry', { requestId: req.id, err });
         return null;
       }
     };

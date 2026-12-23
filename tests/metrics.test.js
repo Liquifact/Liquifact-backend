@@ -322,45 +322,41 @@ describe('Idempotency replay metrics', () => {
     idempotency.resetStore();
   });
 
-  // TODO(ci): re-enable — hand-rolled mock res lacks once()/on() which the idempotency middleware now uses
-  it.skip('increments idempotency_replays_total on cached response replay', () => {
-    const req = {
-      method: 'POST',
-      baseUrl: '/api/invoices',
-      path: '/',
-      ip: '127.0.0.1',
-      body: { amount: 100 },
-      get: (header) => (header.toLowerCase() === 'idempotency-key' ? 'idem-key-12345678' : undefined),
-    };
+  it('increments idempotency_replays_total on cached response replay', async () => {
+    const express = require('express');
+    const request = require('supertest');
 
-    const headers1 = {};
-    const res1 = {
-      statusCode: 201,
-      set: (k, v) => { headers1[k] = v; },
-      status(code) { this.statusCode = code; return this; },
-      json(body) { return body; },
-    };
+    const testApp = express();
+    testApp.use(express.json());
+    testApp.use(idempotency);
 
-    idempotency(req, res1, () => {
-      res1.status(201).json({ ok: true });
+    let calls = 0;
+    testApp.post('/test', (_req, res) => {
+      calls += 1;
+      res.status(201).json({ ok: true, calls });
     });
+
+    const key = 'idem-key-12345678';
+    const payload = { amount: 100 };
+
+    const first = await request(testApp)
+      .post('/test')
+      .set('Idempotency-Key', key)
+      .send(payload);
+
+    expect(first.status).toBe(201);
+    expect(first.headers['idempotent-replayed']).toBeUndefined();
     expect(idempotencyReplaysTotal.get()).toBe(0);
 
-    const headers2 = {};
-    let replayedBody = null;
-    const res2 = {
-      statusCode: 200,
-      set: (k, v) => { headers2[k] = v; },
-      status(code) { this.statusCode = code; return this; },
-      json(body) { replayedBody = body; return body; },
-    };
+    const second = await request(testApp)
+      .post('/test')
+      .set('Idempotency-Key', key)
+      .send(payload);
 
-    idempotency(req, res2, () => {
-      throw new Error('next() should not be called on replay');
-    });
-
-    expect(headers2['Idempotent-Replayed']).toBe('true');
-    expect(replayedBody).toEqual({ ok: true });
+    expect(second.status).toBe(201);
+    expect(second.headers['idempotent-replayed']).toBe('true');
+    expect(second.body).toEqual(first.body);
+    expect(calls).toBe(1);
     expect(idempotencyReplaysTotal.get()).toBe(1);
   });
 });

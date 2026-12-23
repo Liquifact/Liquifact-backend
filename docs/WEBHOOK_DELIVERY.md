@@ -14,6 +14,7 @@ replay a failed delivery without reconstructing the original payload.
 | Header | `X-Signature: t=<timestamp>,v1=<hex digest>` |
 | Body bytes | The receiver verifies the exact bytes it received |
 | Freshness | Five-minute timestamp tolerance by default |
+| Signing time | A fresh `t=` is generated for every delivery attempt (including retries/replays) |
 | Payload order | Object keys are recursively canonicalized before serialization |
 | Payload bound | 128 KiB default for normal webhook payloads |
 | Retryable delivery | 5xx responses and transient network/timeout errors |
@@ -98,7 +99,7 @@ event -> canonical payload -> size guard -> sign -> POST
 
 Normal event delivery loads the invoice and tenant settings, builds the
 canonical payload, enforces the maximum byte size, signs the body, and sends a
-POST with `Content-Type: application/json` and `X-Signature`. The worker records
+POST with the outbound headers listed in "Outbound request headers" below. The worker records
 each retry attempt in the audit stream. A successful response clears any job
 fence and records the final status.
 
@@ -106,6 +107,27 @@ The delivery path treats a successful HTTP response as a response with a 2xx
 status. A non-2xx response becomes an error with its status attached, so the
 retry predicate can distinguish transient server failures from permanent
 client failures.
+
+## Outbound request headers
+
+Every outbound webhook request sent by `src/webhooks/deliver.js` includes the
+following headers, built by `buildDeliveryHeaders()`:
+
+| Header | Value | Notes |
+| --- | --- | --- |
+| `Content-Type` | `application/json` | Event envelope is serialized JSON. |
+| `Content-Length` | UTF-8 byte length of the body | Computed from the exact raw body bytes sent. |
+| `Host` | Target hostname, plus port when non-default | Matches the validated delivery target; omitted only when unavailable. |
+| `LiquiFact-Signature` | `t=<unix-seconds>,v1=<hex digest>` | HMAC-SHA256 over `<timestamp>.<raw-body>`, re-signed on replay. |
+| `LiquiFact-Event-Id` | Event envelope id (`evt_...`) | Stable across retries and replay so receivers can deduplicate. |
+| `LiquiFact-Event-Type` | Event type, e.g. `invoice.created` | Lets receivers route without parsing the body. |
+| `LiquiFact-Delivery-Id` | Delivery id (`dlv_...`) | Identifies this delivery (or replay) attempt sequence; new on each replay. |
+| `LiquiFact-Delivery-Attempt` | 1-based attempt number as a string | `1` for the initial request, `2`–`5` for retries. |
+| `User-Agent` | `LiquiFact-Webhooks/<package version>` | Version comes from `package.json`. |
+
+Receivers can use `LiquiFact-Event-Type` for routing, `LiquiFact-Event-Id` for
+idempotency, and `LiquiFact-Delivery-Id` plus `LiquiFact-Delivery-Attempt` to
+distinguish a retry or replay from the original delivery.
 
 ## Retry rules
 
@@ -164,9 +186,15 @@ and the last error before replaying.
 
 Replay reads an unresolved row, rejects rows at the replay cap, and atomically
 claims the row before sending. The claim prevents two administrators or jobs
-from concurrently replaying the same row. Replay signs the stored body with
-the current tenant secret, posts it to the stored endpoint, and resolves the
-row only after a successful response.
+from concurrently replaying the same row. Replay keeps the original event id
+and stored raw body, but signs that body with a fresh timestamp using the
+current tenant secret before posting it to the stored endpoint. The row is
+resolved only after a successful response.
+
+Each retry attempt is also signed immediately before send and records its
+`attempts[].signedAt` timestamp in the delivery log. This means a delayed retry
+or replay is validated against its own send time, not the time of the first
+failed attempt.
 
 If replay fails, the claim is released and the last error is updated. An
 operator can retry later after fixing the receiver. If the tenant secret has
@@ -281,7 +309,10 @@ them green when changing the delivery or replay implementation.
 ## Retry policy
 
 Deliveries are retried up to **5 attempts** with exponential backoff + jitter
-(~1s, 4s, 16s, 64s, 256s).
+(~1s, 4s, 16s, 64s, 256s). Each attempt computes a fresh `LiquiFact-Signature`
+timestamp and records it as `signedAt` (unix seconds) in the delivery attempt
+log. The event id and raw body remain identical across attempts so receivers can
+deduplicate safely.
 
 - **2xx** → `delivered`, no retry.
 - **4xx other than 408 / 425 / 429** → permanent failure. Exactly one attempt;
