@@ -8,12 +8,12 @@
  * so downstream subscriptions see on-chain-driven state changes identically.
  *
  * Event mapping (see src/indexer/decode.js EVENT_TYPE_MAP):
- *   funded                  — one investor contribution; records it via store.fund()
- *   funding_target_reached  — invoice has reached its funding target (status already
+ *   funded                  â€” one investor contribution; records it via store.fund()
+ *   funding_target_reached  â€” invoice has reached its funding target (status already
  *                             flipped by store.fund() when the last contribution arrived)
- *   settled                 — invoice settled; flip to settled, emit invoice.settled
- *   refunded                — refund issued; flip to cancelled, emit invoice.cancelled
- *   funding_cancelled       — funding cancelled; flip to cancelled, emit invoice.cancelled
+ *   settled                 â€” invoice settled; flip to settled, emit invoice.settled
+ *   refunded                â€” refund issued; flip to cancelled, emit invoice.cancelled
+ *   funding_cancelled       â€” funding cancelled; flip to cancelled, emit invoice.cancelled
  *
  * @module services/chain-sync
  */
@@ -40,6 +40,27 @@ function pickField(obj, names) {
     if (v !== undefined && v !== null && v !== '') { return v; }
   }
   return undefined;
+}
+
+/**
+ * Parses an on-chain i128 stroop amount into a positive BigInt (minor units).
+ * Returns null for non-integer, non-positive, or unsafe numeric inputs.
+ *
+ * @param {unknown} raw
+ * @returns {bigint|null}
+ */
+function parseStroops(raw) {
+  if (typeof raw === 'bigint') {
+    return raw > 0n ? raw : null;
+  }
+  if (typeof raw === 'number') {
+    return Number.isSafeInteger(raw) && raw > 0 ? BigInt(raw) : null;
+  }
+  if (typeof raw === 'string' && /^\d+$/.test(raw)) {
+    const val = BigInt(raw);
+    return val > 0n ? val : null;
+  }
+  return null;
 }
 
 /**
