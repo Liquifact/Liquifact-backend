@@ -151,10 +151,115 @@ describe('SME invoice ownership', () => {
     }
   });
 
-  test('OpenAPI documents NOT_INVOICE_OWNER on cancel and document upload', async () => {
+  test('unauthenticated document download and metadata return 401 problem+json', async () => {
+    const created = await createOwnedInvoice();
+    const id = created.body.data.id;
+    expect((await request(app)
+      .post(`/api/invoices/${id}/document`)
+      .set(bearer(SME_OWNER))
+      .attach('file', pdf, 'owner.pdf')).status).toBe(201);
+
+    const download = await request(app).get(`/api/invoices/${id}/document`);
+    expect(download.status).toBe(401);
+    expect(download.headers['content-type']).toMatch(/^application\/problem\+json\b/);
+    expect(download.body.code).toBe('UNAUTHENTICATED');
+
+    const meta = await request(app).get(`/api/invoices/${id}/document/meta`);
+    expect(meta.status).toBe(401);
+    expect(meta.headers['content-type']).toMatch(/^application\/problem\+json\b/);
+    expect(meta.body.code).toBe('UNAUTHENTICATED');
+
+    const denied = auditLog.query({ action: 'auth.denied' }).data;
+    expect(denied.filter((entry) => entry.statusCode === 401)).toHaveLength(2);
+  });
+
+  test('another SME gets 403 NOT_INVOICE_OWNER on document download and metadata; denied reads are audited', async () => {
+    const created = await createOwnedInvoice();
+    const id = created.body.data.id;
+    expect((await request(app)
+      .post(`/api/invoices/${id}/document`)
+      .set(bearer(SME_OWNER))
+      .attach('file', pdf, 'owner.pdf')).status).toBe(201);
+
+    const otherDownload = await request(app)
+      .get(`/api/invoices/${id}/document`)
+      .set(bearer(SME_OTHER));
+    expect(otherDownload.status).toBe(403);
+    expect(otherDownload.headers['content-type']).toMatch(/^application\/problem\+json\b/);
+    expect(otherDownload.body.code).toBe('NOT_INVOICE_OWNER');
+
+    const otherMeta = await request(app)
+      .get(`/api/invoices/${id}/document/meta`)
+      .set(bearer(SME_OTHER));
+    expect(otherMeta.status).toBe(403);
+    expect(otherMeta.headers['content-type']).toMatch(/^application\/problem\+json\b/);
+    expect(otherMeta.body.code).toBe('NOT_INVOICE_OWNER');
+
+    const readAudit = auditLog.query({ action: 'invoice.document.read' }).data;
+    expect(readAudit.filter((entry) => entry.outcome === 'rejected' && entry.metadata.code === 'NOT_INVOICE_OWNER')).toHaveLength(1);
+
+    const metaAudit = auditLog.query({ action: 'invoice.document.meta' }).data;
+    expect(metaAudit.filter((entry) => entry.outcome === 'rejected' && entry.metadata.code === 'NOT_INVOICE_OWNER')).toHaveLength(1);
+  });
+
+  test('owner SME, investor (open/funded), and admin can read document and metadata; ETag/304 works after auth', async () => {
+    const created = await createOwnedInvoice();
+    const id = created.body.data.id;
+    expect((await request(app)
+      .post(`/api/invoices/${id}/document`)
+      .set(bearer(SME_OWNER))
+      .attach('file', pdf, 'owner.pdf')).status).toBe(201);
+
+    // Owner SME download + ETag/304
+    const ownerRes = await request(app)
+      .get(`/api/invoices/${id}/document`)
+      .set(bearer(SME_OWNER));
+    expect(ownerRes.status).toBe(200);
+    const etag = ownerRes.headers.etag;
+    expect(etag).toBeDefined();
+
+    const owner304 = await request(app)
+      .get(`/api/invoices/${id}/document`)
+      .set(bearer(SME_OWNER))
+      .set('If-None-Match', etag);
+    expect(owner304.status).toBe(304);
+
+    // Unauthenticated request with matching ETag still gets 401
+    const unauthWithEtag = await request(app)
+      .get(`/api/invoices/${id}/document`)
+      .set('If-None-Match', etag);
+    expect(unauthWithEtag.status).toBe(401);
+
+    // Investor can download and read metadata for open invoice
+    expect((await request(app).get(`/api/invoices/${id}/document`).set(bearer(INVESTOR_KEY))).status).toBe(200);
+    expect((await request(app).get(`/api/invoices/${id}/document/meta`).set(bearer(INVESTOR_KEY))).status).toBe(200);
+
+    // Admin can download and read metadata
+    expect((await request(app).get(`/api/invoices/${id}/document`).set(bearer(ADMIN_KEY))).status).toBe(200);
+    expect((await request(app).get(`/api/invoices/${id}/document/meta`).set(bearer(ADMIN_KEY))).status).toBe(200);
+
+    // Cancel invoice: investor can no longer read, but owner SME and admin still can
+    expect((await request(app).post(`/api/invoices/${id}/cancel`).set(bearer(SME_OWNER))).status).toBe(200);
+    const investorCancelled = await request(app)
+      .get(`/api/invoices/${id}/document`)
+      .set(bearer(INVESTOR_KEY));
+    expect(investorCancelled.status).toBe(403);
+    expect(investorCancelled.body.code).toBe('FORBIDDEN');
+    expect((await request(app).get(`/api/invoices/${id}/document`).set(bearer(SME_OWNER))).status).toBe(200);
+    expect((await request(app).get(`/api/invoices/${id}/document`).set(bearer(ADMIN_KEY))).status).toBe(200);
+  });
+
+  test('OpenAPI documents NOT_INVOICE_OWNER on cancel and document routes', async () => {
     const spec = (await request(app).get('/openapi.json')).body;
-    for (const path of ['/api/invoices/{id}/cancel', '/api/invoices/{id}/document']) {
-      const response = spec.paths[path].post.responses['403'];
+    for (const [path, method] of [
+      ['/api/invoices/{id}/cancel', 'post'],
+      ['/api/invoices/{id}/document', 'post'],
+      ['/api/invoices/{id}/document', 'get'],
+      ['/api/invoices/{id}/document/meta', 'get'],
+    ]) {
+      const op = spec.paths[path][method];
+      expect(op.security).toEqual([{ ApiKeyAuth: [] }]);
+      const response = op.responses['403'];
       expect(response.content['application/problem+json']).toBeDefined();
       expect(response.content['application/problem+json'].schema.properties.code.enum).toContain('NOT_INVOICE_OWNER');
     }

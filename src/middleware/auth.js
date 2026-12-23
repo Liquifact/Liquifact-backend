@@ -268,6 +268,46 @@ function assertOwnerOrAdmin(req, res, invoice, { action = 'invoice.mutation', be
   });
 }
 
+const INVESTOR_READABLE_STATUSES = new Set(['open', 'funded']);
+
+/**
+ * Enforces read access for invoice documents and metadata.
+ *
+ * Admin principals may read any invoice document. SME principals may read only
+ * invoices they created (delegating to `assertOwnerOrAdmin`). Investor
+ * principals may read documents for `open` or `funded` invoices.
+ *
+ * @param {import('express').Request} req request
+ * @param {import('express').Response} res response
+ * @param {object|null} invoice invoice record
+ * @param {{ action?: string }} [options] audit context
+ * @returns {true|import('express').Response} true when allowed
+ */
+function assertCanReadInvoiceDocument(req, res, invoice, { action = 'invoice.document.read' } = {}) {
+  const principal = req.principal;
+  if (principal?.role === 'investor') {
+    if (INVESTOR_READABLE_STATUSES.has(invoice?.status)) {
+      return true;
+    }
+    if (typeof req.audit === 'function') {
+      req.audit({
+        action,
+        resourceType: 'invoice',
+        resourceId: req.params?.id || invoice?.id,
+        outcome: 'rejected',
+        statusCode: 403,
+        metadata: { code: 'FORBIDDEN', status: invoice?.status },
+      });
+    }
+    const detail = 'Investors may only read documents for open or funded invoices';
+    return sendProblem(req, res, 'FORBIDDEN', {
+      detail,
+      extra: { error: detail },
+    });
+  }
+  return assertOwnerOrAdmin(req, res, invoice, { action });
+}
+
 module.exports = {
   authenticate,
   constantTimeEqual,
@@ -275,4 +315,5 @@ module.exports = {
   requireRole,
   sha256Hex,
   assertOwnerOrAdmin,
+  assertCanReadInvoiceDocument,
 };

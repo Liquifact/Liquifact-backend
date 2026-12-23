@@ -637,6 +637,10 @@ function applyApiKeySecurity(spec) {
     operation.description = `${operation.description ? `${operation.description} ` : ''}Requires an API key with role: ${roles.join(' or ')}.`;
     // Keep any route-specific 403 codes (e.g. SME_NOT_VERIFIED) alongside FORBIDDEN.
     const existing403 = operation.responses[403];
+    const ownershipScoped =
+      path === '/api/invoices/{id}/cancel' ||
+      path === '/api/invoices/{id}/document' ||
+      path === '/api/invoices/{id}/document/meta';
     const extraCodes = existing403
       ? [...new Set(existing403.description.match(/\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b/g) || [])]
       : [];

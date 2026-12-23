@@ -19,7 +19,7 @@ const store = require('../data/store');
 const { ACTION, canTransition } = require('../domain/invoice-state');
 const { defaultDocumentStore } = require('../data/documentStore');
 
-const { requireRole, assertOwnerOrAdmin } = require('../middleware/auth');
+const { requireRole, assertOwnerOrAdmin, assertCanReadInvoiceDocument } = require('../middleware/auth');
 const { auditContext } = require('../audit/middleware');
 const { sendProblem } = require('../errors');
 const router = express.Router({ mergeParams: true });
@@ -236,12 +236,17 @@ function etagMatches(header, etag) {
  * GET /api/invoices/:id/document
  * Stream the PDF file.
  */
-router.get('/', (req, res) => {
+router.get('/', requireRole('sme', 'investor', 'admin'), (req, res) => {
   const { id } = req.params;
 
   const invoice = store.get(id);
   if (!invoice) {
     return sendProblem(req, res, 'INVOICE_NOT_FOUND');
+  }
+
+  const access = assertCanReadInvoiceDocument(req, res, invoice, { action: 'invoice.document.read' });
+  if (access !== true) {
+    return access;
   }
 
   const meta = defaultDocumentStore.getMeta(id);
@@ -272,12 +277,17 @@ router.get('/', (req, res) => {
  * GET /api/invoices/:id/document/meta
  * Return document metadata and attestation hash for on-chain binding.
  */
-router.get('/meta', (req, res) => {
+router.get('/meta', requireRole('sme', 'investor', 'admin'), (req, res) => {
   const { id } = req.params;
 
   const invoice = store.get(id);
   if (!invoice) {
     return sendProblem(req, res, 'INVOICE_NOT_FOUND');
+  }
+
+  const access = assertCanReadInvoiceDocument(req, res, invoice, { action: 'invoice.document.meta' });
+  if (access !== true) {
+    return access;
   }
 
   const meta = defaultDocumentStore.getMeta(id);

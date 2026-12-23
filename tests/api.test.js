@@ -796,7 +796,7 @@ describe('invoice document: download (GET /api/invoices/:id/document)', () => {
 
   test('returns identical bytes to what was uploaded', async () => {
     const res = await request(app)
-      .get('/api/invoices/INV_0001/document')
+      .get('/api/invoices/INV_0001/document').set(authHeader())
       .buffer(true)
       .parse((response, callback) => {
         const chunks = [];
@@ -809,32 +809,32 @@ describe('invoice document: download (GET /api/invoices/:id/document)', () => {
   });
 
   test('sets correct Content-Type header (application/pdf)', async () => {
-    const res = await request(app).get('/api/invoices/INV_0001/document');
+    const res = await request(app).get('/api/invoices/INV_0001/document').set(authHeader());
     expect(res.headers['content-type']).toMatch(/application\/pdf/);
   });
 
   test('sets Content-Disposition: attachment header', async () => {
-    const res = await request(app).get('/api/invoices/INV_0001/document');
+    const res = await request(app).get('/api/invoices/INV_0001/document').set(authHeader());
     expect(res.headers['content-disposition']).toMatch(/^attachment/);
   });
 
   test('sets X-Content-Type-Options: nosniff header', async () => {
-    const res = await request(app).get('/api/invoices/INV_0001/document');
+    const res = await request(app).get('/api/invoices/INV_0001/document').set(authHeader());
     expect(res.headers['x-content-type-options']).toBe('nosniff');
   });
 
   test('sets ETag header with the SHA-256 digest', async () => {
-    const res = await request(app).get('/api/invoices/INV_0001/document');
+    const res = await request(app).get('/api/invoices/INV_0001/document').set(authHeader());
     expect(res.headers['etag']).toBe(`"${FIXTURE_SHA256}"`);
   });
 
   test('returns 404 for unknown invoice', async () => {
-    const res = await request(app).get('/api/invoices/UNKNOWN_INV/document');
+    const res = await request(app).get('/api/invoices/UNKNOWN_INV/document').set(authHeader());
     expect(res.status).toBe(404);
   });
 
   test('returns 404 when invoice exists but has no document', async () => {
-    const res = await request(app).get('/api/invoices/INV_0002/document');
+    const res = await request(app).get('/api/invoices/INV_0002/document').set(authHeader());
     expect(res.status).toBe(404);
   });
 });
@@ -847,7 +847,7 @@ describe('invoice document: metadata (GET /api/invoices/:id/document/meta)', () 
   });
 
   test('returns metadata with attestationHash equal to sha256Hex', async () => {
-    const res = await request(app).get('/api/invoices/INV_0001/document/meta');
+    const res = await request(app).get('/api/invoices/INV_0001/document/meta').set(authHeader());
     expect(res.status).toBe(200);
     expect(res.body.data.sha256Hex).toBe(FIXTURE_SHA256);
     expect(res.body.data.attestationHash).toBe(FIXTURE_SHA256);
@@ -857,12 +857,12 @@ describe('invoice document: metadata (GET /api/invoices/:id/document/meta)', () 
   });
 
   test('returns 404 for unknown invoice', async () => {
-    const res = await request(app).get('/api/invoices/UNKNOWN_INV/document/meta');
+    const res = await request(app).get('/api/invoices/UNKNOWN_INV/document/meta').set(authHeader());
     expect(res.status).toBe(404);
   });
 
   test('returns 404 when invoice exists but has no document', async () => {
-    const res = await request(app).get('/api/invoices/INV_0002/document/meta');
+    const res = await request(app).get('/api/invoices/INV_0002/document/meta').set(authHeader());
     expect(res.status).toBe(404);
   });
 });
