@@ -32,8 +32,8 @@ const DEFAULT_CURSOR_KEY = '__default__';
  * @typedef {object} EventStore
  * @property {(events: object[]) => number} append
  * @property {(params?: object) => { data: object[], nextCursor: string | null }} query
- * @property {() => string | null} getCursor
- * @property {(cursor: string) => void} setCursor
+ * @property {(key?: string) => string | null} getCursor
+ * @property {(cursor: string, key?: string) => void} setCursor
  * @property {() => number} size
  * @property {() => void} clear
  */

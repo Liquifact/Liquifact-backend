@@ -484,6 +484,31 @@ function loadConfig(env = process.env) {
   const webhookFailureThreshold = envInt(env.WEBHOOK_FAILURE_THRESHOLD, 10, 1);
   const webhookCooldownMs = envInt(env.WEBHOOK_COOLDOWN_MS, 300000, 0);
 
+  const positiveIntValue = (name, fallback) => {
+    const raw = env[name];
+    if (raw === undefined || raw === '') { return fallback; }
+    const value = Number(raw);
+    if (!Number.isInteger(value) || value < 1) {
+      errors.push(`${name} must be a positive integer (got "${raw}")`);
+      return fallback;
+    }
+    return value;
+  };
+  const auditMaxEntries = positiveIntValue('AUDIT_MAX_ENTRIES', 10000);
+  const auditRotateBytes = positiveIntValue('AUDIT_ROTATE_BYTES', 0);
+
+  let auditLogFile = null;
+  if (env.AUDIT_LOG_FILE !== undefined && env.AUDIT_LOG_FILE !== '') {
+    const candidate = env.AUDIT_LOG_FILE.trim();
+    if (!candidate) {
+      errors.push('AUDIT_LOG_FILE must be a non-empty file path');
+    } else if (candidate.includes('\0')) {
+      errors.push('AUDIT_LOG_FILE must not contain NUL bytes');
+    } else {
+      auditLogFile = candidate;
+    }
+  }
+
   // Express trust proxy setting (default: 1 hop on Vercel, false otherwise).
   const trustProxy = parseTrustProxy(env.TRUST_PROXY, env, errors);
 
@@ -520,7 +545,9 @@ function loadConfig(env = process.env) {
     indexerStateFile: env.INDEXER_STATE_FILE?.trim() || null,
     shutdownTimeoutMs,
     logLevel,
-    auditMaxEntries: envInt(env.AUDIT_MAX_ENTRIES, 10000, 1),
+    auditMaxEntries,
+    auditLogFile,
+    auditRotateBytes,
     webhooksMax,
     webhookFailureThreshold,
     webhookCooldownMs,

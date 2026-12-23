@@ -333,7 +333,10 @@ router.post('/', mutatingLimiter, requireRole('sme', 'admin'), idempotency, defa
         extra: { error: smeRejection.error },
       });
     }
-    return res.status(smeRejection.status).json({ error: smeRejection.error, code: smeRejection.code });
+    return sendProblem(req, res, smeRejection.code, {
+      status: smeRejection.status,
+      detail: smeRejection.error,
+    });
   }
   let invoice;
   try {
@@ -349,7 +352,10 @@ router.post('/', mutatingLimiter, requireRole('sme', 'admin'), idempotency, defa
       statusCode: 409,
       metadata: { code: error.code, existingId: error.existingId },
     });
-    return res.status(409).json({ code: error.code, existingId: error.existingId });
+    return sendProblem(req, res, error.code, {
+      status: 409,
+      extra: { existingId: error.existingId },
+    });
   }
   req.audit({
     action: 'invoice.create',

@@ -90,6 +90,31 @@ const ERROR_CATALOG = {
     status: 409,
     description: 'The operation requires the invoice to be in open status.',
   },
+  DUPLICATE_INVOICE: {
+    title: 'Duplicate Invoice',
+    status: 409,
+    description: 'An invoice with the same invoice number already exists for this SME.',
+  },
+  POSSIBLE_DUPLICATE: {
+    title: 'Possible Duplicate Invoice',
+    status: 409,
+    description: 'An invoice with the same SME, debtor, amount and due date already exists; confirm it is not a duplicate to proceed.',
+  },
+  SME_ID_REQUIRED: {
+    title: 'SME ID Required',
+    status: 400,
+    description: 'An smeId is required when SME verification is enabled.',
+  },
+  SME_NOT_FOUND: {
+    title: 'SME Not Found',
+    status: 404,
+    description: 'No SME exists with the given identifier.',
+  },
+  SME_NOT_VERIFIED: {
+    title: 'SME Not Verified',
+    status: 403,
+    description: 'Only verified SMEs may create invoices.',
+  },
   INVOICE_MATURED: {
     title: 'Invoice Matured',
     status: 409,
