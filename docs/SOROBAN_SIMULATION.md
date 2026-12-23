@@ -1,5 +1,7 @@
 # Soroban Transaction Simulation
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 ## Overview
 
 The `simulateOrThrow` utility module (`src/services/sorobanSim.js`) provides transaction simulation capabilities for Soroban operations before submission. This prevents failed transactions from being submitted to the network, saving gas and improving user experience.

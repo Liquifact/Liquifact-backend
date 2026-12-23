@@ -90,6 +90,31 @@ const ERROR_CATALOG = {
     status: 409,
     description: 'The operation requires the invoice to be in open status.',
   },
+  DUPLICATE_INVOICE: {
+    title: 'Duplicate Invoice',
+    status: 409,
+    description: 'An invoice with the same invoice number already exists for this SME.',
+  },
+  POSSIBLE_DUPLICATE: {
+    title: 'Possible Duplicate Invoice',
+    status: 409,
+    description: 'An invoice with the same SME, debtor, amount and due date already exists; confirm it is not a duplicate to proceed.',
+  },
+  SME_ID_REQUIRED: {
+    title: 'SME ID Required',
+    status: 400,
+    description: 'An smeId is required when SME verification is enabled.',
+  },
+  SME_NOT_FOUND: {
+    title: 'SME Not Found',
+    status: 404,
+    description: 'No SME exists with the given identifier.',
+  },
+  SME_NOT_VERIFIED: {
+    title: 'SME Not Verified',
+    status: 403,
+    description: 'Only verified SMEs may create invoices.',
+  },
   INVOICE_MATURED: {
     title: 'Invoice Matured',
     status: 409,
@@ -114,6 +139,16 @@ const ERROR_CATALOG = {
     title: 'Self-Funding Not Allowed',
     status: 422,
     description: 'The SME cannot fund their own invoice.',
+  },
+  INVESTOR_NOT_ALLOWLISTED: {
+    title: 'Investor Not Allowlisted',
+    status: 403,
+    description: 'The investor address is not allowlisted on the linked escrow contract.',
+  },
+  ALLOWLIST_UNAVAILABLE: {
+    title: 'Allowlist Check Unavailable',
+    status: 503,
+    description: 'Unable to verify investor allowlist status against the linked escrow contract.',
   },
   INVALID_AMOUNT: {
     title: 'Invalid Amount',
@@ -185,6 +220,36 @@ const ERROR_CATALOG = {
     status: 502,
     description: 'The Soroban RPC read operation failed.',
   },
+  INVALID_CONTRACT_ID: {
+    title: 'Invalid Contract ID',
+    status: 400,
+    description: 'The supplied contract ID is not a valid Stellar contract address.',
+  },
+  ALREADY_LINKED: {
+    title: 'Invoice Already Linked',
+    status: 409,
+    description: 'The invoice is already linked to a different escrow contract.',
+  },
+  CONTRACT_IN_USE: {
+    title: 'Contract Already In Use',
+    status: 409,
+    description: 'The escrow contract is already linked to another invoice.',
+  },
+  ESCROW_NOT_FOUND: {
+    title: 'Escrow Not Found',
+    status: 422,
+    description: 'The contract could not be read as a valid escrow.',
+  },
+  ESCROW_TERMS_MISMATCH: {
+    title: 'Escrow Terms Mismatch',
+    status: 422,
+    description: 'The on-chain escrow terms do not match the invoice.',
+  },
+  NOT_LINKED: {
+    title: 'Escrow Not Linked',
+    status: 404,
+    description: 'The invoice does not have a linked escrow contract.',
+  },
   FUNDING_EXCEEDS_CAPACITY: {
     title: 'Funding Exceeds Capacity',
     status: 422,
@@ -214,6 +279,16 @@ const ERROR_CATALOG = {
     title: 'Not Invoice Owner',
     status: 403,
     description: 'Only the SME key that created the invoice may mutate it.',
+  },
+  SME_KEY_MISMATCH: {
+    title: 'SME Key Mismatch',
+    status: 403,
+    description: 'The API key is bound to a different SME than the requested smeId.',
+  },
+  SME_KEY_BINDING_REQUIRED: {
+    title: 'SME Key Binding Required',
+    status: 403,
+    description: 'SME API keys must be bound to an SME when REQUIRE_SME_KEY_BINDING=true.',
   },
   MALFORMED_JSON: {
     title: 'Malformed JSON',
@@ -249,6 +324,21 @@ const ERROR_CATALOG = {
     title: 'Indexer Busy',
     status: 409,
     description: 'An indexer run is already in progress; retry the request later.',
+  },
+  INDEXER_RUN_FAILED: {
+    title: 'Indexer Run Failed',
+    status: 500,
+    description: 'The indexer run failed unexpectedly; check the server logs for details.',
+  },
+  RECONCILIATION_RUN_FAILED: {
+    title: 'Reconciliation Run Failed',
+    status: 500,
+    description: 'The reconciliation run failed unexpectedly; check the server logs for details.',
+  },
+  MATURITY_BUSY: {
+    title: 'Maturity Sweep Busy',
+    status: 409,
+    description: 'A maturity sweep is already in progress; retry the request later.',
   },
   IDEMPOTENCY_KEY_REQUIRED: {
     title: 'Idempotency Key Required',

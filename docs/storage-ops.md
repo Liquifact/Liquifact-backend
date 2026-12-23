@@ -1,5 +1,7 @@
 # Object Storage Operations
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 This document describes how the LiquiFact API talks to **AWS S3** (or an
 S3-compatible service such as MinIO) for invoice PDF/JPEG uploads and how to
 diagnose misconfiguration before it breaks production traffic.
@@ -122,6 +124,32 @@ storage service freely. For manual local debugging, set
 `S3_HEALTHCHECK_ENABLED=false` when running without a real bucket, or set
 `STORAGE_IN_MEMORY=true` to make `uploadFileInMemory` skip the network even
 outside tests.
+
+## Disk-backed DocumentStore (`DOCUMENT_STORE_DIR`)
+
+By default, invoice PDF uploads served by `/api/invoices/:id/document` are held
+in an in-memory LRU store (`createDocumentStore`, 50 entries max). Restarts or
+eviction drop those PDFs even if their SHA-256 hash has already been anchored
+on-chain.
+
+To persist uploaded PDFs across restarts without an external object store, set
+`DOCUMENT_STORE_DIR` to a writable directory path:
+
+```bash
+DOCUMENT_STORE_DIR=/var/lib/liquifact/documents
+```
+
+When `DOCUMENT_STORE_DIR` is set, `src/data/documentStore.js` selects
+`createFileDocumentStore({ dir })`:
+
+- **On-disk layout**: PDF bytes are stored as `<sha256>.pdf` and per-invoice
+  metadata as `<invoiceId>.json`, both written atomically via temp file + rename.
+- **Path-traversal protection**: invoice IDs are validated with
+  `isValidInvoiceId()` before any filesystem access.
+- **Integrity verification**: every `getBuffer()` read re-hashes the PDF bytes
+  with SHA-256 and refuses to serve the file if the hash does not match its
+  stored metadata.
+- **Default**: leaving `DOCUMENT_STORE_DIR` unset keeps the in-memory LRU store.
 
 ## Related code
 

@@ -2,163 +2,141 @@
 
 ## Overview
 
-The api-keys subsystem authenticates service-to-service requests via a static,
-environment-configured key registry. There is no database table and no
-runtime key issuance — keys are provisioned by setting the `API_KEYS`
-environment variable and redeploying/restarting the process.
+The API key subsystem authenticates service and SME requests with a static
+registry from the `API_KEYS` environment variable. There is no database table
+and no runtime key issuance: keys are provisioned by changing `API_KEYS` and
+restarting or redeploying the process.
 
 **Source of truth:**
-- Configuration & parsing: `src/config/apiKeys.js`
-- Request authentication middleware: `src/middleware/apiKeyAuth.js`
+
+- Configuration and parsing: `src/config.js` (`parseApiKeys()`)
+- Request authentication and authorization: `src/middleware/auth.js`
+- Invoice SME binding: `src/routes/invoices.js` (`applySmeIdentity()`)
+- Key generator: `scripts/new-api-key.js` (`npm run apikey:new`)
 
 ## How it works
 
-1. A client sends a request with an `X-API-Key` header.
-2. `authenticateApiKey()` middleware (in `apiKeyAuth.js`) reads the header,
-   trims it, and looks it up against the in-memory registry built by
-   `loadApiKeyRegistry()`.
-3. Key comparison is constant-time (`timingSafeStringEqual`, SHA-256 hash +
-   `crypto.timingSafeEqual`) to prevent timing-based key enumeration.
-4. On a match: the entry's `revoked` flag is checked, then (if the route
-   requires one) the entry's `scopes` array is checked against the route's
-   `requiredScope`.
-5. On success, `req.apiClient = { clientId, scopes }` is attached for
-   downstream handlers.
-
-The registry is rebuilt from `process.env.API_KEYS` on **every request** (not
-cached at startup) — see "Rotating or revoking a key" below for why this
-matters operationally.
+1. A client sends a request with `Authorization: Bearer <key>` or
+   `X-API-Key: <key>`.
+2. `requireRole()` extracts and hashes the key, then compares it in constant
+   time against every `API_KEYS` entry.
+3. On a match, `req.principal` is set to `{ keyId, role, smeId? }` and the
+   route's allowed roles are checked.
+4. Mutating routes use `req.principal` to record `createdBy`, enforce SME key
+   binding and invoice ownership.
 
 ## Configuration
 
-### `API_KEYS` environment variable
+### `API_KEYS`
 
-A semicolon-separated list of JSON objects, one per key:
+Comma-separated entries:
 
+```
+id:role:sha256hex
+id:sme:sha256hex:SME_...
+```
 
+| Segment | Required | Notes |
+|---------|----------|-------|
+| `id` | yes | 1-64 letters, digits, `_` or `-`. |
+| `role` | yes | `sme`, `investor` or `admin`. |
+| `sha256hex` | yes | 64-character hex SHA-256 hash of the raw key. |
+| `smeId` | no | Only for `role` `sme`. Must match `^SME_[A-Za-z0-9-]{1,64}$`. Binds the key to one SME. |
 
-Each entry:
+Generate an entry with:
 
-| Field      | Type       | Required | Notes                                                        |
-|------------|------------|----------|----------------------------------------------------------------|
-| `key`      | string     | yes      | Must start with `lf_` and be at least 10 characters total.     |
-| `clientId` | string     | yes      | Non-empty; identifies the calling service in logs/`req.apiClient`. |
-| `scopes`   | string[]   | yes      | Non-empty array; each value must be one of the valid scopes below. |
-| `revoked`  | boolean    | no       | Defaults to `false`. Set `true` to disable a key without deleting it. |
+```
+npm run apikey:new -- --role sme --id my-sme-key --sme-id SME_...
+```
 
-### Valid scopes
+The raw key is printed once. Only the hash is written to the `API_KEYS` entry.
 
-Defined in `VALID_SCOPES` (`src/config/apiKeys.js`):
-- `invoices:read`
-- `invoices:write`
-- `escrow:read`
+### `REQUIRE_SME_KEY_BINDING`
 
-Any scope outside this list causes **the entire `API_KEYS` variable to fail
-validation at load time** (see Failure Modes below) — this is not per-key,
-it's fail-fast for the whole registry.
+Default `false`. When `true`, `POST /api/invoices` rejects unbound `sme` keys
+with `403 SME_KEY_BINDING_REQUIRED`. Set this to `true` in production to
+require every SME key to use the four-segment bound form.
+
+### `REQUIRE_SME_VERIFICATION`
+
+Default `false`. When `true`, invoice creation requires a verified `smeId` and
+takes `sme`/`smeAddress` from the SME record. A bound key uses its bound SME id
+when the body omits `smeId`.
 
 ## Common failure modes
 
-### 1. Missing header → `401`
-```json
-{ "error": "API key is required. Provide it via the X-API-Key header." }
-```
-Client didn't send `X-API-Key`. Not a server-side problem; confirm with the
-calling team that they're setting the header.
+### 1. Missing header or malformed credentials -> `401 UNAUTHENTICATED`
 
-### 2. Invalid/unknown key → `401`
-```json
-{ "error": "Invalid API key." }
-```
-The key wasn't found in the registry. Causes:
-- Typo in the client's key.
-- Key was rotated/removed from `API_KEYS` but the client wasn't updated.
-- `API_KEYS` env var isn't set at all in this environment (registry is empty).
+The client did not send a valid `Authorization: Bearer <key>` or non-empty
+`X-API-Key` header.
 
-### 3. Revoked key → `401`
-```json
-{ "error": "API key has been revoked." }
-```
-The key exists in the registry with `"revoked": true`. Intentional — confirm
-with whoever revoked it before re-enabling.
+### 2. Unknown key -> `401 UNAUTHENTICATED`
 
-### 4. Insufficient scope → `403`
-```json
-{ "error": "Insufficient permissions. Required scope: \"<scope>\"." }
-```
-Key is valid but missing the scope required by the route. Add the scope to
-that key's `scopes` array in `API_KEYS` and redeploy.
+The key does not match any configured entry. Check for a typo, a rotated key
+that was removed, or a missing `API_KEYS` value.
 
-### 5. Process fails to start / crashes on config load
-`loadApiKeyRegistry()` → `parseApiKeys()` throws synchronously if:
-- Any entry is malformed JSON.
-- Any entry is missing `key`, `clientId`, or `scopes`.
-- Any `key` doesn't start with `lf_` or is under 10 characters.
-- Any `scopes` entry isn't in `VALID_SCOPES`.
-- Two entries share the same `key` string (`buildKeyRegistry` duplicate check).
+### 3. Forbidden role -> `403 FORBIDDEN`
 
-Since the registry is rebuilt on every request (not just at startup), a
-malformed `API_KEYS` value will cause **every authenticated request to throw**,
-not just fail to start. This will surface as 500s across every api-key-gated
-route, not a clean startup failure — check application logs for the specific
-`Error` message thrown by `validateEntry`/`parseApiKeys`, which names the
-exact index and field that failed.
+The key role is not allowed on the route. SME keys can create and cancel
+invoices and upload documents; investors fund; admins can use all routes.
 
-## Alerts
+### 4. SME key mismatch -> `403 SME_KEY_MISMATCH`
 
-*(Adjust to match this repo's actual alerting/observability stack — the
-following describes what to watch for based on the code's behavior, not a
-specific existing alert.)*
+A bound `sme` key sent a different `smeId` in the invoice body. Change the body
+to omit `smeId` (to use the bound SME) or match the bound SME id.
 
-- Spike in `401` responses on api-key-gated routes → likely a client-side key
-  rotation that wasn't coordinated, or an accidental revocation.
-- Spike in `500` responses on api-key-gated routes → likely a malformed
-  `API_KEYS` env var deployed (see Failure Mode 5 above). Check recent
-  deploys/config changes first.
-- `403` responses are expected when a legitimate client is missing a scope;
-  only alert on unexpected volume increases, not the existence of any `403`.
+### 5. Unbound SME key with strict binding -> `403 SME_KEY_BINDING_REQUIRED`
+
+`REQUIRE_SME_KEY_BINDING=true` is set and the key has only three segments.
+Rotate the key to the four-segment form using
+`npm run apikey:new -- --role sme --sme-id SME_...`.
+
+### 6. Not invoice owner -> `403 NOT_INVOICE_OWNER`
+
+The SME key neither created the invoice nor is bound to `invoice.smeId`.
+
+### 7. Startup fails with `ConfigError`
+
+`parseApiKeys()` rejects:
+
+- Entry with fewer than 3 or more than 4 colon-separated segments.
+- Invalid key id, unknown role or non-hex SHA-256 hash.
+- Fourth segment on a non-`sme` role.
+- Fourth segment that is not a valid `SME_...` id.
+
+Fix the named `API_KEYS entry #N` and restart.
+
+### 8. Production fails closed with `503 AUTH_NOT_CONFIGURED`
+
+`API_KEYS` is empty in production. Configure at least one key.
 
 ## Recovery steps
 
 ### Rotating a key
-1. Add the new `{"key": "...", "clientId": "...", "scopes": [...]}` entry to
-   `API_KEYS` (append with a `;` separator).
-2. Deploy the updated env var to all relevant environments.
-3. Confirm the client has switched to the new key.
-4. Once confirmed, either remove the old entry or set `"revoked": true` on it
-   as an interim step before full removal.
 
-### Revoking a compromised key immediately
-1. Find the entry in `API_KEYS` matching the compromised key.
-2. Set `"revoked": true` on that entry (do not delete it yet — this preserves
-   an audit trail of which key existed and was revoked, vs. removing it
-   entirely).
-3. Redeploy. Because the registry is rebuilt per-request, revocation takes
-   effect on the next request after the new env var is live — no
-   in-process restart-and-wait needed beyond the deploy itself.
+1. Generate the replacement entry with `npm run apikey:new`.
+2. Add it to `API_KEYS` (comma-separated) and deploy.
+3. Switch the client to the new raw key.
+4. Remove the old entry and deploy again.
 
-### Diagnosing "valid key returns 401"
-1. Confirm the exact header name is `X-API-Key` (case-insensitive per HTTP,
-   but the code reads `req.headers['x-api-key']` — most frameworks
-   lowercase headers automatically, but verify if using a custom client).
-2. Confirm the key in `API_KEYS` for this environment matches character-for-
-   character what the client is sending (leading/trailing whitespace is
-   trimmed on both sides, so that specifically is not the cause).
-3. Confirm `API_KEYS` is actually set in this environment — an empty/unset
-   value results in an empty registry, meaning every key looks "unknown."
+### Revoking a compromised key
 
-### Diagnosing "everything is 500ing on api-key routes"
-1. This points to Failure Mode 5 — `API_KEYS` failed validation.
-2. Check the most recent change to the `API_KEYS` env var.
-3. Look for the thrown error message; it names the failing index (0-based
-   position in the semicolon-separated list) and the specific field/reason.
-4. Roll back the env var change, or fix the specific malformed entry it
-   identifies.
+1. Remove the entry from `API_KEYS` (or rotate its hash).
+2. Deploy. The registry is read from configuration at startup.
+3. Check the audit log for `auth.denied` entries and invoice activity from the
+   compromised key id.
+
+### Binding an existing SME key to an SME
+
+A binding is part of the key entry. Generate a new bound key with
+`--sme-id SME_...`, deploy it as a new entry, switch the client, then remove
+the unbound entry and enable `REQUIRE_SME_KEY_BINDING=true`.
 
 ## Cross-references
 
-- Middleware: `src/middleware/apiKeyAuth.js` — `authenticateApiKey()`,
-  `timingSafeStringEqual()`, `findEntry()`.
-- Config/parsing: `src/config/apiKeys.js` — `parseApiKeys()`,
-  `validateEntry()`, `buildKeyRegistry()`, `loadApiKeyRegistry()`.
-- Tests: `tests/apiKey.test.js`, `tests/unit/apiKeyAuth.test.js`.
+- Parsing and flags: `src/config.js`
+- Authentication and ownership: `src/middleware/auth.js`
+- SME identity enforcement: `src/routes/invoices.js`
+- Key generation: `scripts/new-api-key.js`
+- Tests: `tests/apiKeyAuth.test.js`, `tests/invoice-ownership.test.js`,
+  `tests/config.test.js`, `tests/smes.test.js`

@@ -1,5 +1,7 @@
 # KYC Webhooks API Changelog
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 Tracks notable, consumer-facing changes to the KYC webhooks API surface:
 
 - `POST /api/kyc/webhook` — inbound webhook ingestion from the external KYC provider.

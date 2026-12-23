@@ -194,6 +194,91 @@ describe('Graceful server shutdown', () => {
     });
   });
 
+  describe('onBeforeExit hooks', () => {
+    it('awaits store.flush() and webhook drain before exit', async () => {
+      const app = express();
+      const server = createServer(app);
+      await listenEphemeral(server);
+
+      const order = [];
+      const exit = jest.fn((code) => {
+        order.push(`exit:${code}`);
+      });
+
+      const code = await shutdown(server, {
+        timeoutMs: 2000,
+        exit,
+        logger: silentLogger,
+        onBeforeExit: [
+          async () => {
+            await new Promise((r) => setTimeout(r, 20));
+            order.push('flush');
+          },
+          async () => {
+            await new Promise((r) => setTimeout(r, 20));
+            order.push('drain');
+          },
+        ],
+      });
+
+      expect(code).toBe(0);
+      expect(order).toEqual(['flush', 'drain', 'exit:0']);
+      expect(exit).toHaveBeenCalledWith(0);
+    });
+
+    it('a throwing hook is logged and results in exit code 1', async () => {
+      const app = express();
+      const server = createServer(app);
+      await listenEphemeral(server);
+
+      const exit = jest.fn();
+      const code = await shutdown(server, {
+        timeoutMs: 2000,
+        exit,
+        logger: silentLogger,
+        onBeforeExit: [() => { throw new Error('flush failed'); }],
+      });
+
+      expect(code).toBe(1);
+      expect(exit).toHaveBeenCalledWith(1);
+      expect(silentLogger.error).toHaveBeenCalled();
+    });
+
+    it('bounds hooks by the shutdown timeout and forces exit code 1', async () => {
+      const app = express();
+      const server = createServer(app);
+      await listenEphemeral(server);
+
+      const exit = jest.fn();
+      const code = await shutdown(server, {
+        timeoutMs: 100,
+        exit,
+        logger: silentLogger,
+        onBeforeExit: [() => new Promise(() => {})],
+      });
+
+      expect(code).toBe(1);
+      expect(exit).toHaveBeenCalledWith(1);
+    });
+
+    it('repeated signals still share one shutdown promise and run hooks once', async () => {
+      const app = express();
+      const server = createServer(app);
+      await listenEphemeral(server);
+
+      const hook = jest.fn();
+      const exit = jest.fn();
+      const opts = { timeoutMs: 2000, exit, logger: silentLogger, onBeforeExit: [hook] };
+      const p1 = shutdown(server, opts);
+      const p2 = shutdown(server, { ...opts, signal: 'SIGINT' });
+
+      expect(p1).toBe(p2);
+      expect(await p1).toBe(0);
+      expect(hook).toHaveBeenCalledTimes(1);
+      expect(exit).toHaveBeenCalledTimes(1);
+    });
+  });
+
   describe('module import safety', () => {
     it('does not install SIGTERM or SIGINT handlers when src/index.js is imported', () => {
       const sigTermBefore = process.listenerCount('SIGTERM');
