@@ -1,5 +1,7 @@
 # Escrow-Read API — Runnable Examples
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 > **Scope:** `Liquifact/Liquifact-backend`
 > **Last updated:** 2026-07-27
 > **Cross-reference:** `src/app.js` · `src/routes/v1/index.js` · `src/routes/adminEscrow.js` · `src/routes/adminEscrowRead.js`

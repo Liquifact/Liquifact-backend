@@ -19,7 +19,7 @@ const store = require('../data/store');
 const { ACTION, canTransition } = require('../domain/invoice-state');
 const { defaultDocumentStore } = require('../data/documentStore');
 
-const { requireRole, assertOwnerOrAdmin } = require('../middleware/auth');
+const { requireRole, assertOwnerOrAdmin, assertCanReadInvoiceDocument } = require('../middleware/auth');
 const { auditContext } = require('../audit/middleware');
 const { sendProblem } = require('../errors');
 const router = express.Router({ mergeParams: true });
@@ -32,8 +32,29 @@ const MAX_DOCUMENT_BYTES = parseInt(process.env.MAX_DOCUMENT_BYTES || '', 10) ||
 /** PDF magic-byte header: %PDF- */
 const PDF_MAGIC = Buffer.from('%PDF-');
 
-/** Byte scan strings that indicate active JavaScript / Launch actions */
-const UNSAFE_PATTERNS = ['/JavaScript', '/JS', '/Launch'];
+/**
+ * Blocklist of PDF name objects that indicate active content, auto-run actions,
+ * embedded payloads, or external form/data actions.
+ */
+const UNSAFE_PDF_NAMES = new Set([
+  'JavaScript',
+  'JS',
+  'Launch',
+  'OpenAction',
+  'AA',
+  'EmbeddedFile',
+  'RichMedia',
+  'SubmitForm',
+  'ImportData',
+]);
+
+/**
+ * Matches PDF name objects per ISO 32000-1 §7.3.5: a leading '/' followed by
+ * one or more regular characters (anything other than PDF whitespace or
+ * delimiter characters).
+ */
+// eslint-disable-next-line no-control-regex
+const PDF_NAME_RE = /\/([^\x00\t\n\f\r ()<>[\]{}/%]+)/g;
 
 // ── Multer setup (memory storage, single file) ─────────────────────────────
 
@@ -65,7 +86,17 @@ function sanitiseName(name) {
 }
 
 /**
- * Validate a PDF buffer by magic bytes and trailer.
+ * Decode #xx hexadecimal escapes in a PDF name token (ISO 32000-1 §7.3.5).
+ *
+ * @param {string} raw - Raw PDF name without the leading '/'.
+ * @returns {string} Decoded name.
+ */
+function decodePdfName(raw) {
+  return raw.replace(/#([0-9A-Fa-f]{2})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+}
+
+/**
+ * Validate a PDF buffer by magic bytes, trailer, and active-content name scan.
  *
  * @param {Buffer} buf - File bytes.
  * @returns {{ ok: boolean, reason?: string }}
@@ -79,9 +110,12 @@ function validatePdf(buf) {
     return { ok: false, reason: 'File does not contain %%EOF trailer in the last 1 KiB' };
   }
   const content = buf.toString('latin1');
-  for (const pattern of UNSAFE_PATTERNS) {
-    if (content.includes(pattern)) {
-      return { ok: false, reason: `Unsafe PDF: contains '${pattern}' action` };
+  PDF_NAME_RE.lastIndex = 0;
+  let match;
+  while ((match = PDF_NAME_RE.exec(content)) !== null) {
+    const decoded = decodePdfName(match[1]);
+    if (UNSAFE_PDF_NAMES.has(decoded)) {
+      return { ok: false, reason: `Unsafe PDF: contains '/${decoded}' action` };
     }
   }
   return { ok: true };
@@ -115,7 +149,9 @@ function uploadSingle(req, res, next) {
  * Upload a PDF document for an invoice.
  * Rejects a second upload with 409 DOCUMENT_EXISTS unless `?replace=true` is
  * supplied (admin or owning SME only), in which case the existing document is replaced.
- * Returns 410 DOCUMENT_EVICTED when an LRU eviction occurs.
+ * Always returns 201 on success; when another invoice's document is evicted,
+ * that invoice's `document` metadata is cleared and the response carries
+ * `warning: DOCUMENT_EVICTED` plus `evictedInvoiceId`.
  */
 router.post('/', requireRole('sme', 'admin'), (req, res, next) => {
   const { id } = req.params;
@@ -180,7 +216,15 @@ router.post('/', requireRole('sme', 'admin'), (req, res, next) => {
   invoice.document = meta;
 
   if (evicted) {
-    return sendProblem(req, res, 'DOCUMENT_EVICTED', { extra: { error: 'DOCUMENT_EVICTED' } });
+    const evictedInvoice = store.get(evicted);
+    if (evictedInvoice) {
+      delete evictedInvoice.document;
+    }
+    return res.status(201).json({
+      data: meta,
+      warning: 'DOCUMENT_EVICTED',
+      evictedInvoiceId: evicted,
+    });
   }
 
   return res.status(201).json({ data: meta });
@@ -201,12 +245,17 @@ function etagMatches(header, etag) {
  * GET /api/invoices/:id/document
  * Stream the PDF file.
  */
-router.get('/', (req, res) => {
+router.get('/', requireRole('sme', 'investor', 'admin'), (req, res) => {
   const { id } = req.params;
 
   const invoice = store.get(id);
   if (!invoice) {
     return sendProblem(req, res, 'INVOICE_NOT_FOUND');
+  }
+
+  const access = assertCanReadInvoiceDocument(req, res, invoice, { action: 'invoice.document.read' });
+  if (access !== true) {
+    return access;
   }
 
   const meta = defaultDocumentStore.getMeta(id);
@@ -237,12 +286,17 @@ router.get('/', (req, res) => {
  * GET /api/invoices/:id/document/meta
  * Return document metadata and attestation hash for on-chain binding.
  */
-router.get('/meta', (req, res) => {
+router.get('/meta', requireRole('sme', 'investor', 'admin'), (req, res) => {
   const { id } = req.params;
 
   const invoice = store.get(id);
   if (!invoice) {
     return sendProblem(req, res, 'INVOICE_NOT_FOUND');
+  }
+
+  const access = assertCanReadInvoiceDocument(req, res, invoice, { action: 'invoice.document.meta' });
+  if (access !== true) {
+    return access;
   }
 
   const meta = defaultDocumentStore.getMeta(id);

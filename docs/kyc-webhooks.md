@@ -1,5 +1,7 @@
 # KYC Webhooks API
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 Reference for the KYC webhook ingestion and listing endpoints, including request/response shapes, error codes, and metrics.
 
 ## Base URL

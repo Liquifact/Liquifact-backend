@@ -267,6 +267,47 @@ describe('loadConfig', () => {
     });
   });
 
+  describe('API_KEYS parsing and SME key binding', () => {
+    const hash = 'a'.repeat(64);
+
+    test('parses unbound keys and a bound sme key with smeId', () => {
+      const config = loadConfig({
+        API_KEYS: [
+          `plain-sme:sme:${hash}`,
+          `ops-admin:admin:${'b'.repeat(64)}`,
+          `bound-sme:sme:${'c'.repeat(64)}:SME_acme-123`,
+        ].join(','),
+      });
+      expect(config.apiKeys).toEqual([
+        { id: 'plain-sme', role: 'sme', hash },
+        { id: 'ops-admin', role: 'admin', hash: 'b'.repeat(64) },
+        { id: 'bound-sme', role: 'sme', hash: 'c'.repeat(64), smeId: 'SME_acme-123' },
+      ]);
+    });
+
+    test.each([
+      ['non-sme role with fourth segment', `k1:admin:${hash}:SME_acme`],
+      ['investor role with fourth segment', `k1:investor:${hash}:SME_acme`],
+      ['smeId without SME_ prefix', `k1:sme:${hash}:acme`],
+      ['empty smeId', `k1:sme:${hash}:`],
+      ['smeId with invalid characters', `k1:sme:${hash}:SME_acme_1`],
+      ['too many segments', `k1:sme:${hash}:SME_acme:extra`],
+    ])('rejects %s', (_name, entry) => {
+      expect(() => loadConfig({ API_KEYS: entry })).toThrow(ConfigError);
+      try {
+        loadConfig({ API_KEYS: entry });
+      } catch (err) {
+        expect(err.errors.some((e) => e.includes('API_KEYS entry #1'))).toBe(true);
+      }
+    });
+
+    test('reads REQUIRE_SME_KEY_BINDING (default false)', () => {
+      expect(loadConfig({}).requireSmeKeyBinding).toBe(false);
+      expect(loadConfig({ REQUIRE_SME_KEY_BINDING: 'true' }).requireSmeKeyBinding).toBe(true);
+      expect(loadConfig({ REQUIRE_SME_KEY_BINDING: 'false' }).requireSmeKeyBinding).toBe(false);
+    });
+  });
+
   describe('ADMIN_API_TOKEN and CRON_SECRET strength', () => {
     test('exposes adminApiToken and cronSecret on config object', () => {
       const config = loadConfig({

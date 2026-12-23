@@ -7,10 +7,12 @@
  */
 
 const request = require('supertest');
+const { xdr } = require('@stellar/stellar-sdk');
 const { EVENT_TYPES } = require('../src/indexer/decode');
 
-// Access the real defaultStore directly — the route uses this same singleton
+// Access the real defaultStore and defaultQuarantine directly — the route uses these singletons
 const { createEventStore, defaultStore } = require('../src/indexer/EventStore');
+const { defaultQuarantine } = require('../src/indexer/quarantine');
 
 // Build app once
 const { createApp } = require('../src/app');
@@ -418,5 +420,115 @@ describe('GET /api/escrow/events', () => {
     expect(store.append([third])).toBe(1);
     expect(store.query({ after: 'first' })).toEqual({ error: 'INVALID_CURSOR' });
     expect(store.query({ limit: 2 }).data.map((event) => event.id)).toEqual(['second', 'third']);
+  });
+});
+
+describe('Admin quarantine endpoints (/api/escrow/events/quarantine)', () => {
+  const ADMIN_TOKEN = 'test-admin-quarantine-token';
+  let app;
+  let originalAdminToken;
+
+  beforeAll(() => {
+    app = createApp();
+  });
+
+  beforeEach(() => {
+    originalAdminToken = process.env.ADMIN_API_TOKEN;
+    process.env.ADMIN_API_TOKEN = ADMIN_TOKEN;
+    defaultStore.clear();
+    defaultQuarantine.clear();
+  });
+
+  afterEach(() => {
+    if (originalAdminToken === undefined) {
+      delete process.env.ADMIN_API_TOKEN;
+    } else {
+      process.env.ADMIN_API_TOKEN = originalAdminToken;
+    }
+    jest.restoreAllMocks();
+  });
+
+  test('GET /api/escrow/events/quarantine requires admin token', async () => {
+    const res = await request(app).get('/api/escrow/events/quarantine');
+    expect(res.status).toBe(401);
+  });
+
+  test('POST /api/escrow/events/quarantine/:id/retry requires admin token', async () => {
+    const res = await request(app).post('/api/escrow/events/quarantine/evt-1/retry');
+    expect(res.status).toBe(401);
+  });
+
+  test('GET /api/escrow/events/quarantine paginates quarantined entries', async () => {
+    defaultQuarantine.record({ id: 'q-1', ledger: 10, txHash: 'h1', contractId: 'CDUMMY' }, new Error('bad 1'));
+    defaultQuarantine.record({ id: 'q-2', ledger: 11, txHash: 'h2', contractId: 'CDUMMY' }, new Error('bad 2'));
+    defaultQuarantine.record({ id: 'q-3', ledger: 12, txHash: 'h3', contractId: 'CDUMMY' }, new Error('bad 3'));
+
+    const page1 = await request(app)
+      .get('/api/escrow/events/quarantine?limit=2')
+      .set('Authorization', `Bearer ${ADMIN_TOKEN}`);
+    expect(page1.status).toBe(200);
+    expect(page1.body.data.map((e) => e.id)).toEqual(['q-1', 'q-2']);
+    expect(page1.body.nextCursor).toBe('q-2');
+    expect(page1.body.total).toBe(3);
+
+    const page2 = await request(app)
+      .get('/api/escrow/events/quarantine?limit=2&after=q-2')
+      .set('Authorization', `Bearer ${ADMIN_TOKEN}`);
+    expect(page2.status).toBe(200);
+    expect(page2.body.data.map((e) => e.id)).toEqual(['q-3']);
+    expect(page2.body.nextCursor).toBeNull();
+  });
+
+  test('POST /api/escrow/events/quarantine/:id/retry returns 404 for unknown id', async () => {
+    const res = await request(app)
+      .post('/api/escrow/events/quarantine/missing-id/retry')
+      .set('Authorization', `Bearer ${ADMIN_TOKEN}`);
+    expect(res.status).toBe(404);
+  });
+
+  test('POST /api/escrow/events/quarantine/:id/retry re-decodes XDR, appends to store, and removes from quarantine', async () => {
+    const topic = [
+      xdr.ScVal.scvSymbol('EscrowEvent'),
+      xdr.ScVal.scvSymbol('funded'),
+      xdr.ScVal.scvSymbol('v1'),
+    ];
+    const value = xdr.ScVal.scvMap([
+      new xdr.ScMapEntry({
+        key: xdr.ScVal.scvSymbol('invoice_id'),
+        val: xdr.ScVal.scvString('INV-RETRY-1'),
+      }),
+    ]);
+
+    defaultQuarantine.record(
+      {
+        id: 'retry-evt-1',
+        ledger: 555,
+        ledgerClosedAt: '2025-02-01T00:00:00Z',
+        txHash: 'tx-retry-1',
+        contractId: 'CDUMMY',
+        topic,
+        value,
+      },
+      new Error('transient schema error'),
+    );
+
+    const res = await request(app)
+      .post('/api/escrow/events/quarantine/retry-evt-1/retry')
+      .set('Authorization', `Bearer ${ADMIN_TOKEN}`);
+
+    expect(res.status).toBe(200);
+    expect(res.body.retried).toBe(true);
+    expect(res.body.appended).toBe(true);
+    expect(res.body.event).toMatchObject({
+      id: 'retry-evt-1',
+      type: 'funded',
+      ledger: 555,
+      contractId: 'CDUMMY',
+      invoiceId: 'INV-RETRY-1',
+    });
+
+    // Appended to EventStore and removed from quarantine
+    expect(defaultStore.query({ type: 'funded' }).data.map((e) => e.id)).toContain('retry-evt-1');
+    expect(defaultQuarantine.get('retry-evt-1')).toBeNull();
   });
 });
