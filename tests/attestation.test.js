@@ -424,6 +424,78 @@ describe('POST /api/escrow/attestations/verify (multipart file upload)', () => {
     expect(res.status).toBe(413);
     expect(res.body.code).toBe('FILE_TOO_LARGE');
   });
+
+  test('a file of exactly 5 MiB is accepted (limit is inclusive)', async () => {
+    const exact = Buffer.alloc(5 * 1024 * 1024, 0x42);
+    const exactSha = crypto.createHash('sha256').update(exact).digest('hex');
+    setMockResponder(exactSha, []);
+    const res = await authedPost('/api/escrow/attestations/verify')
+      .attach('file', exact, 'exact.pdf');
+    expect(res.status).toBe(200);
+    expect(res.body.sha256).toBe(exactSha);
+    expect(res.body.match).toBe('primary');
+  });
+
+  test('400 NO_FILE when multipart body has no file field', async () => {
+    setMockResponder(PRIMARY_DIGEST, THREE_ENTRY_LOG);
+    // multipart/form-data with only a text field — multer parses it, but no
+    // file is present, so the endpoint must answer NO_FILE.
+    const res = await authedPost('/api/escrow/attestations/verify')
+      .field('note', 'no file here');
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe('NO_FILE');
+  });
+
+  test('400 UPLOAD_ERROR when a second file field is supplied', async () => {
+    setMockResponder(PRIMARY_DIGEST, THREE_ENTRY_LOG);
+    const res = await authedPost('/api/escrow/attestations/verify')
+      .attach('file', Buffer.from(KNOWN_CONTENT), 'invoice.pdf')
+      .attach('extra', Buffer.from(KNOWN_CONTENT), 'extra.pdf');
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe('UPLOAD_ERROR');
+  });
+
+  test('hashes exact uploaded bytes (binary content incl. CRLF-like sequences)', async () => {
+    const binary = Buffer.from([0x00, 0x0d, 0x0a, 0xff, 0x25, 0x2d, 0x2d, 0x00, 0x41]);
+    const binarySha = crypto.createHash('sha256').update(binary).digest('hex');
+    setMockResponder(binarySha, []);
+    const res = await authedPost('/api/escrow/attestations/verify')
+      .attach('file', binary, 'blob.bin');
+    expect(res.status).toBe(200);
+    expect(res.body.sha256).toBe(binarySha);
+    expect(res.body.match).toBe('primary');
+  });
+});
+
+// ===========================================================================
+// Upload parser hygiene (issue #1744): the multipart path must not depend on
+// formidable, which is only a transitive dev dependency of supertest.
+// ===========================================================================
+
+describe('POST /api/escrow/attestations/verify — parser hygiene', () => {
+  const fs = require('fs');
+  const path = require('path');
+
+  test('src/ contains no formidable reference', () => {
+    const srcDir = path.join(__dirname, '..', 'src');
+    const offenders = [];
+    const walk = (dir) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) { walk(full); continue; }
+        if (!entry.name.endsWith('.js')) { continue; }
+        if (fs.readFileSync(full, 'utf8').includes('formidable')) { offenders.push(full); }
+      }
+    };
+    walk(srcDir);
+    expect(offenders).toEqual([]);
+  });
+
+  test('multer is declared as a production dependency', () => {
+    const pkg = require('../package.json');
+    expect(pkg.dependencies.multer).toBeDefined();
+    expect(pkg.dependencies.formidable).toBeUndefined();
+  });
 });
 
 // ===========================================================================
