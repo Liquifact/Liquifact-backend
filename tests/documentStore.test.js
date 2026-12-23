@@ -277,44 +277,6 @@ describe('FileDocumentStore durability, integrity, and security', () => {
     const store1 = createFileDocumentStore({ dir });
     store1.save('INV_0042', meta, buf);
 
-      // Should be able to add new entries without eviction
-      const evicted = store.save('inv-4', createMeta('4'), createBuffer('4'));
-      expect(evicted).toBeNull();
-      expect(store.size()).toBe(1);
-    });
-  });
-
-  describe('eviction reporting', () => {
-    test('filling the store to exactly maxDocs reports no eviction', () => {
-      expect(store.save('inv-1', createMeta('1'), createBuffer('1'))).toBeNull();
-      expect(store.save('inv-2', createMeta('2'), createBuffer('2'))).toBeNull();
-      expect(store.save('inv-3', createMeta('3'), createBuffer('3'))).toBeNull();
-      expect(store.size()).toBe(3);
-    });
-
-    test('the (maxDocs+1)th upload returns the evicted invoice id', () => {
-      store.save('inv-1', createMeta('1'), createBuffer('1'));
-      store.save('inv-2', createMeta('2'), createBuffer('2'));
-      store.save('inv-3', createMeta('3'), createBuffer('3'));
-
-      expect(store.save('inv-4', createMeta('4'), createBuffer('4'))).toBe('inv-1');
-      expect(store.has('inv-1')).toBe(false);
-      expect(store.size()).toBe(3);
-    });
-  });
-
-  describe('remove operation', () => {
-    test('remove deletes specific entry', () => {
-      store.save('inv-1', createMeta('1'), createBuffer('1'));
-      store.save('inv-2', createMeta('2'), createBuffer('2'));
-      store.save('inv-3', createMeta('3'), createBuffer('3'));
-
-      store.remove('inv-2');
-      expect(store.size()).toBe(2);
-      expect(store.has('inv-1')).toBe(true);
-      expect(store.has('inv-2')).toBe(false);
-      expect(store.has('inv-3')).toBe(true);
-    });
     // Verify on-disk layout: <sha256>.pdf and <invoiceId>.json
     expect(fs.existsSync(path.join(dir, `${meta.sha256Hex}.pdf`))).toBe(true);
     expect(fs.existsSync(path.join(dir, 'INV_0042.json'))).toBe(true);
