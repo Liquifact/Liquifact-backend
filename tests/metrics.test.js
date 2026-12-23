@@ -1,6 +1,15 @@
 'use strict';
 
 const http = require('http');
+
+jest.mock('../src/webhooks/ssrf', () => ({
+  resolveAndValidateForDelivery: jest.fn(async (url) => ({
+    address: '93.184.216.34',
+    family: 4,
+    hostHeader: new URL(url).host,
+  })),
+}));
+
 const app = require('../src/app');
 
 let server;
@@ -54,7 +63,7 @@ const {
   escrowIndexerCycleFailuresTotal,
   escrowIndexerLastCursorAdvanceTimestampSeconds,
 } = require('../src/metrics/registry');
-const { deliverToWebhook } = require('../src/webhooks/deliver');
+const { deliverToWebhook, setTransportForTests } = require('../src/webhooks/deliver');
 const { runOnce } = require('../src/indexer/escrow-indexer');
 const idempotency = require('../src/middleware/idempotency');
 
@@ -211,20 +220,19 @@ describe('HTTP middleware label cardinality', () => {
 });
 
 describe('Webhook delivery metrics', () => {
-  const originalFetch = global.fetch;
+  let transport;
 
   beforeEach(() => {
     registry.reset();
+    transport = jest.fn().mockResolvedValue({ status: 200, headers: {} });
+    setTransportForTests(transport);
   });
 
   afterEach(() => {
-    global.fetch = originalFetch;
+    setTransportForTests(null);
   });
 
-  // TODO(ci): re-enable — webhook delivery never completes under the DNS-pinned HTTPS client (#1728); test mocks global fetch
-  it.skip('increments webhook_deliveries_total{status="delivered"} on 2xx response', async () => {
-    global.fetch = jest.fn().mockResolvedValue({ status: 200 });
-
+  it('increments webhook_deliveries_total{status="delivered"} on 2xx response', async () => {
     const wh = {
       id: 'wh_test_1',
       url: 'https://example.com/hook',
@@ -234,6 +242,14 @@ describe('Webhook delivery metrics', () => {
     };
 
     await deliverToWebhook(wh, 'invoice.created', { id: 'inv-1' });
+    expect(transport).toHaveBeenCalledTimes(1);
+    expect(transport.mock.calls[0][0]).toEqual({
+      url: 'https://example.com/hook',
+      pinnedAddress: '93.184.216.34',
+      headers: expect.objectContaining({ Host: 'example.com' }),
+      body: expect.stringContaining('"id":"inv-1"'),
+      timeoutMs: 5000,
+    });
     expect(webhookDeliveriesTotal.get({ status: 'delivered' })).toBe(1);
     expect(webhookDeliveriesTotal.get({ status: 'failed' })).toBe(0);
   });

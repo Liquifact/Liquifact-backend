@@ -322,3 +322,36 @@ deduplicate safely.
   next attempt, clamped to 256 000 ms. Otherwise the standard backoff applies.
 - **5xx and network errors** → retryable with the standard backoff.
 - After the final attempt fails, `reason` is set to `"attempts_exhausted"`.
+
+## Transport and DNS pinning
+
+Every outbound delivery attempt (`attempt()` in `src/webhooks/deliver.js`):
+
+1. Re-validates the target URL with `resolveAndValidateForDelivery()`
+   (`src/webhooks/ssrf.js`), which rejects non-HTTPS URLs (except localhost HTTP
+   outside production) and private/link-local/reserved IP ranges. Re-resolving on
+   every attempt prevents DNS rebinding between retries.
+2. Sends the POST through the production `http(s).request` path with:
+   - `lookup` pinned to the validated IP address/family (no second DNS lookup);
+   - `servername` set to the original hostname for HTTPS so TLS certificate
+     verification and SNI still target the real host, not the IP;
+   - `Host` set to the original `host` (including non-default port);
+   - a 5 s timeout, a 1 MiB response-body cap, and no redirect following.
+
+### Test transport seam
+
+Automated tests can replace only the network step by calling
+`setTransportForTests(fn)` from `src/webhooks/deliver.js`. The function receives:
+
+```js
+{ url, pinnedAddress, headers, body, timeoutMs }
+```
+
+and must resolve `{ status, headers }` (Node-style headers or a `Headers`-like
+object with `get()`) or reject with a network error. `attempt()` still performs
+SSRF re-validation before invoking it. Pass `null` to restore the production
+pinned transport.
+
+The seam is a module export used only by tests: it is not read from environment
+variables and cannot be changed through HTTP routes. Production deployments
+always use the DNS-pinned `http(s).request` client described above.

@@ -177,6 +177,103 @@ const { resolveAndValidateForDelivery } = require('./ssrf');
 const MAX_RESPONSE_BYTES = 1024 * 1024; // 1 MiB
 
 /**
+ * Test-only transport seam. Production never sets this: attempt() falls back
+ * to the DNS-pinned http(s).request path below. Not wired to env vars or routes.
+ *
+ * @type {((ctx: { url: string, pinnedAddress: string, headers: object, body: string, timeoutMs: number }) => Promise<{ status: number|null, headers?: object }>) | null}
+ */
+let transportForTests = null;
+
+/**
+ * Replace the network transport for delivery tests. Pass null to restore the
+ * production DNS-pinned request path.
+ *
+ * @param {Function|null} fn
+ */
+function setTransportForTests(fn) {
+  if (fn !== null && typeof fn !== 'function') {
+    throw new TypeError('transport must be a function or null');
+  }
+  transportForTests = fn;
+}
+
+/**
+ * Reads a response header from either a Node headers object or a Headers-like
+ * object exposing get().
+ *
+ * @param {object|undefined} headers
+ * @param {string} name
+ * @returns {string|undefined}
+ */
+function readHeader(headers, name) {
+  if (!headers) { return undefined; }
+  if (typeof headers.get === 'function') {
+    const value = headers.get(name);
+    return value === null ? undefined : value;
+  }
+  if (typeof headers !== 'object') { return undefined; }
+  const lower = name.toLowerCase();
+  const key = Object.keys(headers).find((candidate) => candidate.toLowerCase() === lower);
+  return key === undefined ? undefined : headers[key];
+}
+
+/**
+ * Production transport: TLS request to the already-validated pinned IP while
+ * verifying the certificate against the original hostname (servername/SNI)
+ * and sending the original Host header.
+ *
+ * @param {object} opts
+ * @returns {Promise<{ status: number|null, headers: object }>}
+ */
+function sendPinnedRequest({ protocol, hostname, port, path, isHttp, headers, body, timeoutMs, resolved }) {
+  const lib = isHttp ? http : https;
+  const family = resolved.family;
+
+  return new Promise((resolve, reject) => {
+    const req = lib.request(
+      {
+        protocol,
+        hostname,
+        port,
+        path,
+        method: 'POST',
+        headers,
+        // TLS: certificate verified against real hostname (not the IP).
+        servername: isHttp ? undefined : hostname,
+        // Connect to the IP we just validated; do not trust a second DNS lookup.
+        lookup: (_host, _opts, cb) => {
+          cb(null, resolved.address, family);
+        },
+        timeout: timeoutMs,
+        // Never follow redirects (http(s).request does not follow by default).
+      },
+      (res) => {
+        // 3xx: treat as final status, do not follow Location.
+        let total = 0;
+        res.on('data', (chunk) => {
+          total += chunk.length;
+          if (total > MAX_RESPONSE_BYTES) {
+            req.destroy(new Error('response body exceeds 1 MiB cap'));
+          }
+        });
+        res.on('end', () => resolve({
+          status: res.statusCode ?? null,
+          headers: res.headers || {},
+        }));
+        res.on('error', reject);
+      },
+    );
+
+    req.on('timeout', () => {
+      req.destroy(new Error('webhook delivery timed out'));
+    });
+    req.on('error', reject);
+    req.write(body);
+    req.end();
+  });
+}
+
+/**
  * @param {{ id: string, url: string, host?: string, secretHash?: string, pinnedUrl?: string }} wh
  * @param {string} rawBody
  * @param {string} eventId
@@ -192,10 +289,10 @@ async function attempt(wh, rawBody, eventId, signatureHeader, meta = {}) {
       return { status: null, durationMs: Date.now() - start, error: 'missing webhook url' };
     }
 
+    // Re-validate and re-resolve on every attempt (DNS rebinding mitigation).
     const resolved = await resolveAndValidateForDelivery(targetUrl);
     const parsed = new URL(targetUrl);
     const isHttp = parsed.protocol === 'http:';
-    const lib = isHttp ? http : https;
     const port = parsed.port
       ? Number(parsed.port)
       : isHttp
@@ -248,18 +345,30 @@ async function attempt(wh, rawBody, eventId, signatureHeader, meta = {}) {
         },
       );
 
-      req.on('timeout', () => {
-        req.destroy(new Error('webhook delivery timed out'));
+    const response = transportForTests
+      ? await transportForTests({
+        url: targetUrl,
+        pinnedAddress: resolved.address,
+        headers,
+        body: rawBody,
+        timeoutMs: TIMEOUT_MS,
+      })
+      : await sendPinnedRequest({
+        protocol: parsed.protocol,
+        hostname,
+        port,
+        path,
+        isHttp,
+        headers,
+        body: rawBody,
+        timeoutMs: TIMEOUT_MS,
+        resolved,
       });
-      req.on('error', reject);
-      req.write(rawBody);
-      req.end();
-    });
 
     return {
-      status: response.status,
+      status: response?.status ?? null,
       durationMs: Date.now() - start,
-      retryAfterMs: parseRetryAfter(response.retryAfter),
+      retryAfterMs: parseRetryAfter(readHeader(response?.headers, 'retry-after')),
     };
   } catch (err) {
     return { status: null, durationMs: Date.now() - start, error: err.message };
@@ -333,6 +442,7 @@ function executeDelivery(wh, deliveryRecord, rawBody, signatureHeader, { skipCir
   }).then((result) => {
     if (result && result.dropped) {
       if (isProbe) { webhookStore.releaseProbe(wh.id); }
+      webhookDeliveriesTotal.inc({ status: 'failed' });
       return;
     }
     if (!skipCircuitBreaker) {
