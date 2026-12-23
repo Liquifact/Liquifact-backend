@@ -19,11 +19,24 @@ const express = require('express');
 const config = require('../config');
 const { validateWebhookUrl } = require('../webhooks/ssrf');
 const webhookStore = require('../webhooks/store');
-const { replayDelivery } = require('../webhooks/deliver');
+const { replayDelivery, pingDelivery } = require('../webhooks/deliver');
 const { requireAdminToken } = require('../middleware/require-admin-token');
 const { mutatingLimiter } = require('../middleware/rate-limit');
+const { auditContext } = require('../audit/middleware');
 
 const router = express.Router();
+router.use(auditContext());
+
+function auditWebhook(req, action, resourceId, outcome, statusCode, metadata) {
+  req.audit({
+    action,
+    resourceType: 'webhook',
+    ...(resourceId ? { resourceId } : {}),
+    outcome,
+    statusCode,
+    ...(metadata ? { metadata } : {}),
+  });
+}
 
 // Every route below is admin-only (guard declared per route so the route table shows it).
 router.use(requireAdminToken);
@@ -36,16 +49,19 @@ router.post('/', requireAdminToken, mutatingLimiter, async (req, res) => {
   const { url, events } = req.body || {};
 
   if (typeof url !== 'string' || !url.trim()) {
+    auditWebhook(req, 'webhook.create', undefined, 'rejected', 400, { code: 'INVALID_URL' });
     return res.status(400).json({ error: 'url is required and must be a non-empty string' });
   }
 
   if (!Array.isArray(events) || events.length === 0) {
+    auditWebhook(req, 'webhook.create', undefined, 'rejected', 400, { code: 'INVALID_EVENTS' });
     return res.status(400).json({ error: 'events must be a non-empty array' });
   }
 
   const uniqueEvents = [...new Set(events)];
   const invalid = uniqueEvents.filter((e) => !webhookStore.VALID_EVENTS.includes(e));
   if (invalid.length > 0) {
+    auditWebhook(req, 'webhook.create', undefined, 'rejected', 400, { code: 'INVALID_EVENTS' });
     return res
       .status(400)
       .json({ error: `unknown event types: ${invalid.join(', ')}. Valid: ${webhookStore.VALID_EVENTS.join(', ')}` });
@@ -56,6 +72,7 @@ router.post('/', requireAdminToken, mutatingLimiter, async (req, res) => {
     maxWebhooks = config.loadConfig({ WEBHOOKS_MAX: process.env.WEBHOOKS_MAX }).webhooksMax;
   }
   if (webhookStore.countWebhooks() >= maxWebhooks) {
+    auditWebhook(req, 'webhook.create', undefined, 'rejected', 409, { code: 'WEBHOOKS_MAX_REACHED' });
     return res.status(409).json({
       error: `webhook subscription limit (${maxWebhooks}) reached`,
       code: 'WEBHOOKS_MAX_REACHED',
@@ -67,11 +84,13 @@ router.post('/', requireAdminToken, mutatingLimiter, async (req, res) => {
   try {
     urlMeta = await validateWebhookUrl(url.trim());
   } catch (err) {
+    auditWebhook(req, 'webhook.create', undefined, 'rejected', 400, { code: 'INVALID_WEBHOOK_URL' });
     return res.status(400).json({ error: `invalid webhook URL: ${err.message}` });
   }
 
   // Re-check cap after async URL validation to guard against concurrent registrations
   if (webhookStore.countWebhooks() >= maxWebhooks) {
+    auditWebhook(req, 'webhook.create', undefined, 'rejected', 409, { code: 'WEBHOOKS_MAX_REACHED' });
     return res.status(409).json({
       error: `webhook subscription limit (${maxWebhooks}) reached`,
       code: 'WEBHOOKS_MAX_REACHED',
@@ -85,6 +104,8 @@ router.post('/', requireAdminToken, mutatingLimiter, async (req, res) => {
     events: uniqueEvents,
   });
 
+  // Record only the validated host; never persist the URL, pinned address, or secret.
+  auditWebhook(req, 'webhook.create', result.id, 'success', 201, { host: urlMeta.host });
   // result.secret is the only place the plaintext secret is ever returned
   return res.status(201).json({ data: result });
 });
@@ -104,9 +125,25 @@ router.get('/', (req, res) => {
 router.post('/:id/enable', requireAdminToken, mutatingLimiter, (req, res) => {
   const wh = webhookStore.enableWebhook(req.params.id);
   if (!wh) {
+    auditWebhook(req, 'webhook.enable', req.params.id, 'rejected', 404);
     return res.status(404).json({ error: 'Webhook not found' });
   }
+  auditWebhook(req, 'webhook.enable', req.params.id, 'success', 200);
   return res.json({ data: webhookStore.getWebhook(req.params.id) });
+});
+
+// ---------------------------------------------------------------------------
+// POST /api/webhooks/:id/ping
+// Send a signed test delivery without requiring an enabled subscription.
+// ---------------------------------------------------------------------------
+
+router.post('/:id/ping', requireAdminToken, mutatingLimiter, (req, res) => {
+  const wh = webhookStore.getWebhookInternal(req.params.id);
+  if (!wh) {
+    return res.status(404).json({ error: 'Webhook not found' });
+  }
+  const delivery = pingDelivery(wh);
+  return res.status(202).json({ data: delivery });
 });
 
 // ---------------------------------------------------------------------------
@@ -128,8 +165,10 @@ router.get('/:id', requireAdminToken, (req, res) => {
 router.delete('/:id', requireAdminToken, mutatingLimiter, (req, res) => {
   const deleted = webhookStore.deleteWebhook(req.params.id);
   if (!deleted) {
+    auditWebhook(req, 'webhook.delete', req.params.id, 'rejected', 404);
     return res.status(404).json({ error: 'Webhook not found' });
   }
+  auditWebhook(req, 'webhook.delete', req.params.id, 'success', 204);
   return res.status(204).end();
 });
 // ---------------------------------------------------------------------------
@@ -140,22 +179,16 @@ router.delete('/:id', requireAdminToken, mutatingLimiter, (req, res) => {
 router.post('/:id/rotate-secret', requireAdminToken, mutatingLimiter, (req, res) => {
   const wh = webhookStore.getWebhookInternal(req.params.id);
   if (!wh) {
+    auditWebhook(req, 'webhook.rotate_secret', req.params.id, 'rejected', 404, { code: 'WEBHOOK_NOT_FOUND' });
     return res.status(404).json({ error: 'Webhook not found', code: 'WEBHOOK_NOT_FOUND' });
   }
   const rotated = webhookStore.rotateSecret(req.params.id);
   if (!rotated) {
+    auditWebhook(req, 'webhook.rotate_secret', req.params.id, 'rejected', 404, { code: 'WEBHOOK_NOT_FOUND' });
     return res.status(404).json({ error: 'Webhook not found', code: 'WEBHOOK_NOT_FOUND' });
   }
-  // Audit without the secret value (issue #1654).
-  if (typeof req.audit === 'function') {
-    req.audit({
-      action: 'webhook.rotate_secret',
-      resourceType: 'webhook',
-      resourceId: req.params.id,
-      outcome: 'success',
-      statusCode: 200,
-    });
-  }
+  // The returned secret is intentionally excluded from the audit record.
+  auditWebhook(req, 'webhook.rotate_secret', req.params.id, 'success', 200);
   return res.json({ data: rotated });
 });
 
@@ -201,23 +234,28 @@ router.get('/:id/deliveries', (req, res) => {
 router.post('/:id/deliveries/:deliveryId/replay', requireAdminToken, (req, res) => {
   const wh = webhookStore.getWebhookInternal(req.params.id);
   if (!wh) {
+    auditWebhook(req, 'webhook.replay', req.params.id, 'rejected', 404, { code: 'WEBHOOK_NOT_FOUND' });
     return res.status(404).json({ error: 'Webhook not found' });
   }
 
   const original = webhookStore.getDelivery(req.params.id, req.params.deliveryId);
   if (!original) {
+    auditWebhook(req, 'webhook.replay', req.params.id, 'rejected', 404, { code: 'DELIVERY_NOT_FOUND' });
     return res.status(404).json({ error: 'Delivery not found' });
   }
 
   if (original.status === 'pending') {
+    auditWebhook(req, 'webhook.replay', req.params.id, 'rejected', 409, { code: 'DELIVERY_PENDING' });
     return res.status(409).json({ error: 'Delivery is still pending' });
   }
 
   if (typeof original.rawBody !== 'string' || !original.rawBody) {
+    auditWebhook(req, 'webhook.replay', req.params.id, 'rejected', 409, { code: 'DELIVERY_PAYLOAD_UNAVAILABLE' });
     return res.status(409).json({ error: 'Delivery payload is not available for replay' });
   }
 
   const replayed = replayDelivery(wh, original);
+  auditWebhook(req, 'webhook.replay', req.params.id, 'success', 202, { deliveryId: req.params.deliveryId });
   return res.status(202).json({ data: replayed });
 });
 

@@ -1,5 +1,7 @@
 # Idempotency Key Purge Operations
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 The idempotency middleware (`src/middleware/idempotency.js`) writes rows into the `idempotency_keys` table with an `expires_at` timestamp to enable safe retry of funding submissions. Over time, expired keys accumulate, causing unbounded table growth that degrades lookup performance and consumes storage unnecessarily.
 
 The **idempotency purge job** (`src/jobs/idempotencyPurge.js`) runs periodically to delete expired keys in bounded batches, maintaining table health without impacting application performance.

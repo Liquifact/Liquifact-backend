@@ -1,5 +1,7 @@
 # Metrics Data Retention
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 ## Overview
 
 This document describes what metrics and operational data are collected, where they are stored, how long they are retained, and how old data is purged. It also covers PII handling and the current state of retention implementation.

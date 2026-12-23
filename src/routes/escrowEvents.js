@@ -12,8 +12,11 @@
 const { Router } = require('express');
 const { StrKey } = require('@stellar/stellar-sdk');
 const { defaultStore } = require('../indexer/defaultEventStore');
-const { EVENT_TYPES } = require('../indexer/decode');
-const { badRequest } = require('../errors');
+const { decodeEvent, EVENT_TYPES } = require('../indexer/decode');
+const { defaultQuarantine, toRawEvent } = require('../indexer/quarantine');
+const chainSync = require('../services/chain-sync');
+const { requireAdminToken } = require('../middleware/require-admin-token');
+const { badRequest, notFound } = require('../errors');
 
 const router = Router();
 const STRICT_UINT = /^\d+$/;
@@ -200,6 +203,76 @@ router.get('/', (req, res) => {
   }
 
   return res.json(result);
+});
+
+router.get('/quarantine', requireAdminToken, (req, res) => {
+  const { after } = req.query;
+
+  if (after !== undefined && typeof after !== 'string') {
+    throw badRequest('VALIDATION_FAILED', '`after` must be a single string.');
+  }
+
+  const rawLimit = req.query.limit;
+  let limit = 50;
+  if (rawLimit !== undefined) {
+    const parsed = parseStrictNonNegativeInt(rawLimit);
+    if (parsed === null || parsed < 1 || parsed > 200) {
+      return res.status(400).json({
+        type: 'https://liquifact.io/problems/validation-error',
+        title: 'Validation Error',
+        status: 400,
+        detail: '`limit` must be an integer between 1 and 200.',
+      });
+    }
+    limit = parsed;
+  }
+
+  const result = defaultQuarantine.list({ limit, after });
+  if (result.error) {
+    return res.status(400).json({
+      type: 'https://liquifact.io/problems/invalid-cursor',
+      title: 'Invalid Cursor',
+      status: 400,
+      code: 'INVALID_CURSOR',
+      detail: result.error,
+    });
+  }
+
+  return res.json(result);
+});
+
+router.post('/quarantine/:id/retry', requireAdminToken, (req, res) => {
+  const { id } = req.params;
+  const entry = defaultQuarantine.get(id);
+  if (!entry) {
+    throw notFound('NOT_FOUND', `Quarantined event "${id}" not found`);
+  }
+
+  let decoded;
+  try {
+    const rawEvent = toRawEvent(entry);
+    decoded = decodeEvent(rawEvent, entry.contractId || undefined);
+  } catch (err) {
+    return res.status(422).type('application/problem+json').json({
+      type: 'https://liquifact.io/problems/decode-failed',
+      title: 'Event Decode Failed',
+      status: 422,
+      code: 'DECODE_FAILED',
+      detail: err?.message ?? String(err),
+    });
+  }
+
+  const appended = defaultStore.append([decoded]);
+  if (appended > 0) {
+    chainSync.applyEvents([decoded]);
+  }
+  defaultQuarantine.remove(entry.id);
+
+  return res.json({
+    retried: true,
+    appended: appended > 0,
+    event: decoded,
+  });
 });
 
 module.exports = router;

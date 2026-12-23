@@ -18,6 +18,7 @@ const { Writable } = require('stream');
 const config = require('../config');
 const { badRequest, conflict, ApiError } = require('../errors');
 const { requireRole } = require('../middleware/auth');
+const { getRpcServer } = require('../stellar/rpc');
 
 const router = express.Router();
 
@@ -68,18 +69,24 @@ function clearCache() {
  */
 async function simulateCall(method, args = []) {
   const sdk = require('@stellar/stellar-sdk');
-  const { rpc, Contract, TransactionBuilder, Account, BASE_FEE } = sdk;
-  const server = new rpc.Server(config.rpcUrl);
-  const source = new Account('GA7TXEBMEPQCLHIYCWDN7RKAO5IMRD2UV7O7TZXMEW6VZUMEXNR4XBB5', '0');
+  const { Contract, TransactionBuilder, Account, BASE_FEE } = sdk;
+  const server = getRpcServer();
+  const source = new Account(config.simulationSourceAccount, '0');
   const contract = new Contract(config.contractId);
   const tx = new TransactionBuilder(source, { fee: BASE_FEE, networkPassphrase: config.networkPassphrase })
     .addOperation(contract.call(method, ...args))
     .setTimeout(30)
     .build();
-  const timeout = new Promise((_, reject) =>
-    setTimeout(() => reject(new Error('RPC timeout')), 6000),
-  );
-  const sim = await Promise.race([server.simulateTransaction(tx), timeout]);
+  let timer;
+  let sim;
+  try {
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('RPC timeout')), 6000);
+    });
+    sim = await Promise.race([server.simulateTransaction(tx), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
   if (!sim.result || !sim.result.retval) {
     throw new Error(sim.error || 'simulation returned no result');
   }
@@ -373,3 +380,4 @@ module.exports.clearCache = clearCache;
 module.exports._decodeOptionalHash = decodeOptionalHash;
 module.exports._decodeDigestVec = decodeDigestVec;
 module.exports._isValidHex = isValidHex;
+module.exports._simulateCall = simulateCall;

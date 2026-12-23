@@ -1,5 +1,7 @@
 # Escrow Integration Overview
 
+> **Status: planned** — several modules described here (database projection, `escrowSubmit`, and background reconciliation jobs) are planned; current escrow reads, event ingestion, and chain sync live in `src/routes/escrow.js`, `src/indexer/escrow-indexer.js`, and `src/services/chain-sync.js`.
+
 > **Authoritative end-to-end guide** for LiquiFact escrow on Stellar/Soroban.  
 > Deep dives: [indexing strategy](./escrow-indexing-strategy.md) · [deployment model](./escrow-deployment-model.md) · [signing ops](./ops-signing.md) · [reconciliation ops](./ops-reconcile.md) · [invoice correlation](./invoice-correlation.md)
 
