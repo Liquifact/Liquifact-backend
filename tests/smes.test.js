@@ -31,6 +31,7 @@ describe('SME onboarding and invoice verification (#1557)', () => {
   beforeEach(() => {
     resetSmes();
     store.reset();
+    auditLog.resetForTests();
     delete process.env.ADMIN_API_TOKEN;
     delete process.env.REQUIRE_SME_VERIFICATION;
   });
@@ -257,6 +258,56 @@ describe('SME onboarding and invoice verification (#1557)', () => {
       expect(response.status).toBe(404);
       expect(response.type).toBe('application/problem+json');
       expect(response.body.code).toBe('SME_NOT_FOUND');
+    });
+  });
+
+  describe('funding invoices linked to suspended or rejected SMEs', () => {
+    const prepareInvoice = async (decision) => {
+      process.env.ADMIN_API_TOKEN = TOKEN;
+      const created = (await createRecord()).body.data;
+      if (decision === 'suspend') {
+        await review(created.id, 'verify');
+      }
+      const invoice = await request(app)
+        .post('/api/invoices')
+        .set(authHeader('sme'))
+        .send({ ...validInvoice, smeId: created.id });
+      expect(invoice.status).toBe(201);
+      expect((await review(created.id, decision)).status).toBe(200);
+      return invoice.body.data;
+    };
+
+    test.each(['suspend', 'reject'])('fund and quote reject a %s SME with SME_SUSPENDED', async (decision) => {
+      const invoice = await prepareInvoice(decision);
+      const fund = await request(app)
+        .post(`/api/invoices/${invoice.id}/fund`)
+        .set(authHeader('investor'))
+        .send({ amount: 10, investor: OTHER_ADDRESS });
+      expect(fund.status).toBe(409);
+      expect(fund.type).toMatch(/application\/problem\+json/);
+      expect(fund.body.code).toBe('SME_SUSPENDED');
+      expect(fund.body.status).toBe(409);
+      expect(auditLog.query({ action: 'invoice.fund', outcome: 'rejected' }).data).toEqual(
+        expect.arrayContaining([expect.objectContaining({
+          resourceId: invoice.id,
+          statusCode: 409,
+          metadata: expect.objectContaining({ error: 'SME_SUSPENDED' }),
+        })]),
+      );
+
+      const quote = await request(app).get(`/api/invoices/${invoice.id}/quote?amount=10`);
+      expect(quote.status).toBe(409);
+      expect(quote.type).toMatch(/application\/problem\+json/);
+      expect(quote.body.code).toBe('SME_SUSPENDED');
+    });
+
+    test('leaves invoices without smeId fundable', async () => {
+      await prepareInvoice('suspend');
+      const fund = await request(app)
+        .post('/api/invoices/INV_0001/fund')
+        .set(authHeader('investor'))
+        .send({ amount: 1, investor: OTHER_ADDRESS });
+      expect(fund.status).toBe(200);
     });
   });
 

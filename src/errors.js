@@ -115,6 +115,11 @@ const ERROR_CATALOG = {
     status: 403,
     description: 'Only verified SMEs may create invoices.',
   },
+  SME_SUSPENDED: {
+    title: 'SME Suspended',
+    status: 409,
+    description: 'The linked SME is suspended or rejected and its invoices cannot be funded.',
+  },
   INVOICE_MATURED: {
     title: 'Invoice Matured',
     status: 409,
