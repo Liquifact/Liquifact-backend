@@ -39,6 +39,8 @@ Available filters (all scalar, at most once per request):
 - `minYieldBps`/`maxYieldBps` (inclusive integers from 0 to 10000).
 - `dueAfter`/`dueBefore` (inclusive real `YYYY-MM-DD` calendar dates).
 - `onChain=true|false`.
+- `overdue=true|false` (`true` keeps only funded invoices past their UTC due
+  date; settled and cancelled invoices are never overdue).
 
 `sort` accepts `createdAt`, `dueDate`, `yieldBps`, `amount`, or any of these
 prefixed with `-` for descending order. Default: `-createdAt`. Ties always use
@@ -111,12 +113,15 @@ works while `API_KEYS` is empty, with a startup warning.
 
 ### Marketplace statistics migration (#1530)
 
-`GET /api/stats` returns `byCurrency`, `byStatus`, `invoices`, `open` and
-`generatedAt`. Each currency contains decimal-string `faceValue`, `funded` and
-`outstanding`, plus an integer `weightedYieldBps`. Cancelled invoices count in
+`GET /api/stats` returns `byCurrency`, `byStatus`, `invoices`, `open`, `overdue`
+and `generatedAt`. Each currency contains decimal-string `faceValue`, `funded`
+and `outstanding`, plus integer `overdue`, decimal-string `overdueOutstanding`
+and integer `weightedYieldBps`. Cancelled invoices count in
 `invoices`/`byStatus` but are excluded from monetary totals and weighted yields.
 Outstanding principal includes only invoices currently in `funded` status;
-settled principal is not outstanding. A zero principal has yield zero.
+settled principal is not outstanding. Overdue counts and overdue outstanding
+principal include only funded invoices whose due date is before today UTC. A
+zero principal has yield zero.
 
 Use `?currency=USDC` to scope the entire response, including the legacy counters.
 Asset codes are case-sensitive, 1–12 alphanumeric characters. Unknown valid
