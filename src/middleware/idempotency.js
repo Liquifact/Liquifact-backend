@@ -1,11 +1,12 @@
 'use strict';
 
 const crypto = require('crypto');
+const config = require('../config');
 const { sendProblem } = require('../errors');
 const { idempotencyReplaysTotal } = require('../metrics/registry');
 
-const MAX_ENTRIES = parseInt(process.env.IDEMPOTENCY_MAX_ENTRIES, 10) || 10000;
-const TTL_SECONDS = parseInt(process.env.IDEMPOTENCY_TTL_SECONDS, 10) || 86400; // 24 hours
+const MAX_ENTRIES = config.idempotencyMaxEntries;
+const TTL_SECONDS = config.idempotencyTtlSeconds; // default 24 hours
 
 /**
  * Simple LRU cache implementation for idempotency store.
@@ -149,7 +150,7 @@ function idempotency(req, res, next) {
   const idempotencyKey = req.get('Idempotency-Key');
 
   // Check if key is required (read per request so it can be toggled at runtime)
-  if (process.env.IDEMPOTENCY_REQUIRED === 'true' && !idempotencyKey) {
+  if (config.isIdempotencyRequired() && !idempotencyKey) {
     return sendProblem(req, res, 'IDEMPOTENCY_KEY_REQUIRED', { extra: { error: 'IDEMPOTENCY_KEY_REQUIRED' } });
   }
 
@@ -183,6 +184,11 @@ function idempotency(req, res, next) {
     idempotencyReplaysTotal.inc();
     res.set('Idempotent-Replayed', 'true');
     res.set('Idempotency-Key', idempotencyKey);
+    if (existing.headers) {
+      for (const [name, value] of Object.entries(existing.headers)) {
+        res.set(name, value);
+      }
+    }
     return res.status(existing.status).json(existing.body);
   }
 
@@ -208,10 +214,18 @@ function idempotency(req, res, next) {
     const shouldCache = (status >= 200 && status < 300) || (status >= 400 && status < 500 && status !== 409 && status !== 429);
 
     if (shouldCache) {
+      const headers = {};
+      for (const name of ['Content-Type', 'Location', 'ETag']) {
+        const value = res.get(name);
+        if (value !== undefined) {
+          headers[name] = value;
+        }
+      }
       idempotencyStore.set(scopedKey, {
         fingerprint: fp,
         status,
         body,
+        headers,
         state: 'done',
         createdAt: new Date().toISOString(),
       }, TTL_SECONDS);

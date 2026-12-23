@@ -1,5 +1,7 @@
 # LiquiFact Config Module Reference
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 > **Source:** `src/config/`
 > **Last updated:** 2026-07-24
 

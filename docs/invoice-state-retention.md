@@ -1,5 +1,7 @@
 # Invoice-State Data Retention
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 > **Source of truth:** `src/services/invoiceStateSoftDelete.js`, `src/jobs/invoiceStatePurge.js`, `src/jobs/retentionPurge.js`
 
 ## What Invoice-State Stores

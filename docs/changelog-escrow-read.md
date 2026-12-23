@@ -1,5 +1,7 @@
 # Escrow-Read API Changelog
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 Tracks notable, consumer-facing changes to the escrow-read API surface:
 
 - `GET /api/escrow/:invoiceId` — legacy unauthenticated single-invoice read.
@@ -34,7 +36,7 @@ Additionally, DTO schemas and pure mapping functions were added to `src/schemas/
 
 ## 2026-07-25 — Soft-delete, restore, and retention purge for escrow-read records
 
-`PR_DESCRIPTION_31.md` (issue #31). Four new admin-only endpoints (all require JWT bearer or API key):
+Issue [#31](https://github.com/Liquifact/Liquifact-backend/issues/31). Four new admin-only endpoints (all require JWT bearer or API key):
 
 | Route | Behaviour | Notable statuses |
 |---|---|---|
@@ -49,7 +51,7 @@ The retention window defaults to 30 days (`ESCROW_READ_SOFT_DELETE_RETENTION_DAY
 
 ## 2026-07-24 — Tri-state legal hold with fail-closed semantics
 
-`PR_DESCRIPTION_424.md` (issue #424). The `legal_hold` field on escrow-state responses is now **fail-closed**: it is `true` when the on-chain hold status is either `held` **or** `unknown`. Previously an unreadable legal-hold read (RPC timeout, circuit-breaker open, adapter throw) silently collapsed to `false`, which could cause funding to proceed against an actually-held invoice during a Soroban outage.
+Issue [#424](https://github.com/Liquifact/Liquifact-backend/issues/424). The `legal_hold` field on escrow-state responses is now **fail-closed**: it is `true` when the on-chain hold status is either `held` **or** `unknown`. Previously an unreadable legal-hold read (RPC timeout, circuit-breaker open, adapter throw) silently collapsed to `false`, which could cause funding to proceed against an actually-held invoice during a Soroban outage.
 
 Changes visible in the response payload:
 
@@ -63,7 +65,7 @@ Route handlers and the funding gate also changed: an `unknown` legal-hold status
 
 ## 2026-07-21 — Rate limiting on v1 escrow-read endpoint
 
-`PR_DESCRIPTION_429.md` (related; issue #429). `GET /v1/escrow/:invoiceId` now applies the `escrowReadLimiter` (IP-based, configurable via `ESCROW_READ_RATE_LIMIT_*` env vars) **before** authentication — so abuse is gated before any JWT processing. Previously the v1 route had no rate limiting. Consumers receiving `429 Too Many Requests` should retry with exponential backoff; see [rate-limit-ops.md](./rate-limit-ops.md).
+Issue [#429](https://github.com/Liquifact/Liquifact-backend/issues/429) (related). `GET /v1/escrow/:invoiceId` now applies the `escrowReadLimiter` (IP-based, configurable via `ESCROW_READ_RATE_LIMIT_*` env vars) **before** authentication — so abuse is gated before any JWT processing. Previously the v1 route had no rate limiting. Consumers receiving `429 Too Many Requests` should retry with exponential backoff; see [rate-limit-ops.md](./rate-limit-ops.md).
 
 ---
 
@@ -159,7 +161,7 @@ New admin endpoints in `src/routes/adminEscrowRead.js` (all require admin auth):
 
 ## 2026-07-01 — Contract schema-version endpoint
 
-`PR_DESCRIPTION_598.md` (issue #598). New admin endpoint `GET /api/admin/escrow/version` that returns the on-chain `SCHEMA_VERSION` from the deployed LiquifactEscrow contract via Soroban RPC, enabling operators to detect version drift between the deployed wasm and the local registry.
+Issue [#598](https://github.com/Liquifact/Liquifact-backend/issues/598). New admin endpoint `GET /api/admin/escrow/version` that returns the on-chain `SCHEMA_VERSION` from the deployed LiquifactEscrow contract via Soroban RPC, enabling operators to detect version drift between the deployed wasm and the local registry.
 
 ---
 
@@ -174,4 +176,4 @@ New admin endpoints in `src/routes/adminEscrowRead.js` (all require admin auth):
 
 ---
 
-Entries above are backfilled from PR description documents in `docs/PR_DESCRIPTION_*.md` and `git log` against `src/services/escrowRead*.js`, `src/services/escrowBatchRead.js`, `src/services/escrowDerived.js`, `src/config/escrowMap.js`, `src/routes/v1/index.js`, `src/routes/adminEscrow*.js`, `src/app.js`, `src/schemas/escrowRead.js`, `src/jobs/escrowIndexer.js`, and `src/jobs/escrowReadPurge.js`. Commit hashes are abbreviated; run `git log <hash>` in this repository for full detail.
+Entries above are backfilled from `git log` against `src/services/escrowRead*.js`, `src/services/escrowBatchRead.js`, `src/services/escrowDerived.js`, `src/config/escrowMap.js`, `src/routes/v1/index.js`, `src/routes/adminEscrow*.js`, `src/app.js`, `src/schemas/escrowRead.js`, `src/jobs/escrowIndexer.js`, and `src/jobs/escrowReadPurge.js`. Commit hashes are abbreviated; run `git log <hash>` in this repository for full detail. The escrow-read API surface described here is not present in the current `src/` tree; see [escrow-read.md](./escrow-read.md).

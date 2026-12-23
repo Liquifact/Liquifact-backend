@@ -16,9 +16,21 @@
  */
 
 const crypto = require('crypto');
-const config = require('../config');
 const { sendProblem } = require('../errors');
 const { extractKey } = require('./auth');
+
+// Dynamically require authenticate so it can be mocked in tests
+function getAuthenticate() {
+  const auth = require('./auth');
+  return auth.authenticate;
+}
+
+// Get config - required at module load for default limiter creation
+const config = (() => {
+  // This is called at module load time, so we get the current config
+  // When jest.isolateModules reloads this module, it will get the new config
+  return require('../config');
+})();
 
 const MAX_WINDOW_MS = 24 * 60 * 60 * 1000;
 const MAX_REQUESTS = 1_000_000;
@@ -51,7 +63,9 @@ function normalizePositiveInt(value, fallback, max) {
 
 /**
  * Derives a namespaced client key from an Express request.
- * Raw API keys are always SHA-256 hashed before being returned.
+ * Only verified API keys are hashed and used for bucketing; unverified/missing
+ * keys fall back to IP-based identity so rotating fake tokens cannot bypass
+ * per-IP rate limits.
  *
  * @param {import('express').Request} req incoming request
  * @param {{ namespace?: string, keyBy?: 'apikey-or-ip' | 'ip' }} [options]
@@ -61,7 +75,18 @@ function getClientKey(req, { namespace = 'api', keyBy = 'apikey-or-ip' } = {}) {
   if (keyBy !== 'ip') {
     const extracted = extractKey(req);
     if (extracted.state === 'ok' && extracted.key) {
-      return `${namespace}:apikey:${sha256Hex(extracted.key)}`;
+      // Check if the key might be valid by attempting to authenticate.
+      // Store the result so requireRole doesn't need to re-authenticate.
+      const authenticate = getAuthenticate();
+      const principal = authenticate(extracted.key);
+      if (principal !== null) {
+        // Valid key - use apikey bucket and cache the result
+        req.cachedAuth = { extracted: extracted.key, principal };
+        return `${namespace}:apikey:${sha256Hex(extracted.key)}`;
+      }
+      // Invalid/unknown key - fall through to IP bucketing
+      // Store that we tried but it failed, so requireRole knows not to trust the key
+      req.cachedAuth = { extracted: extracted.key, principal: null };
     }
   }
   const ip = req.ip || req.socket?.remoteAddress || 'unknown';
