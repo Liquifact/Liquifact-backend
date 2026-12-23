@@ -1138,7 +1138,6 @@ describe('root endpoint index completeness (#1629)', () => {
     'GET /healthz',
     'GET /docs',
     'GET /openapi.json',
-    'POST /api/internal/indexer/run',
   ]);
 
   test('lists every documented path and method, with no malformed or undocumented entries', async () => {
