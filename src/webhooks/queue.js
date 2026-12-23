@@ -12,6 +12,8 @@
  *  - Graceful drain(timeoutMs) for shutdown and test isolation
  */
 
+const config = require('../config');
+
 const DEFAULT_CONCURRENCY = 8;
 const DEFAULT_QUEUE_MAX = 1000;
 
@@ -23,15 +25,8 @@ class DeliveryQueue {
    * @param {boolean} [options.perWebhookOrdering] If true, serialize jobs per webhookId.
    */
   constructor(options = {}) {
-    const envConcurrency = process.env.WEBHOOK_CONCURRENCY
-      ? parseInt(process.env.WEBHOOK_CONCURRENCY, 10)
-      : undefined;
-    const envMaxQueue = process.env.WEBHOOK_QUEUE_MAX
-      ? parseInt(process.env.WEBHOOK_QUEUE_MAX, 10)
-      : undefined;
-
-    this.concurrency = options.concurrency || envConcurrency || DEFAULT_CONCURRENCY;
-    this.maxQueueSize = options.maxQueueSize || envMaxQueue || DEFAULT_QUEUE_MAX;
+    this.concurrency = options.concurrency || config.webhookConcurrency || DEFAULT_CONCURRENCY;
+    this.maxQueueSize = options.maxQueueSize || config.webhookQueueMax || DEFAULT_QUEUE_MAX;
     this.perWebhookOrdering = options.perWebhookOrdering ?? false;
 
     this.queue = [];

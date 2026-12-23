@@ -122,31 +122,109 @@ describe('Sliding-window rate limiter', () => {
       expect(r3.body.retryAfter).toBeGreaterThanOrEqual(1);
     });
 
-    test('isolates budgets per API key and never stores raw keys in limiter state', async () => {
-      const limiter = createRateLimiter({ windowMs: 60_000, max: 1, maxClients: 50, namespace: 'iso' });
-      const testApp = buildTestApp(limiter);
+    test('isolates budgets per verified API key and falls back to IP for unverified tokens', async () => {
+      // We need to mock authenticate for this unit test since we're testing rate-limit
+      // in isolation without full auth config
+      const rateLimit = require('../src/middleware/rate-limit');
+      const auth = require('../src/middleware/auth');
+      
+      // Mock authenticate to verify only 'valid' prefixed keys
+      const originalAuthenticate = auth.authenticate;
+      jest.spyOn(auth, 'authenticate').mockImplementation((key) => {
+        if (key.startsWith('valid_')) {
+          return { keyId: key, role: 'admin' };
+        }
+        return null;
+      });
 
-      const secretA = 'ak_live_super_secret_key_alpha';
-      const secretB = 'ak_live_super_secret_key_beta';
+      try {
+        // Clear limiter before test
+        rateLimit.resetAllLimiters();
+        
+        const limiter = rateLimit.createRateLimiter({ windowMs: 60_000, max: 1, maxClients: 50, namespace: 'iso' });
+        const testApp = buildTestApp(limiter);
 
-      const a1 = await request(testApp).post('/test').set('Authorization', `Bearer ${secretA}`);
-      expect(a1.status).toBe(200);
+        const secretA = 'valid_key_alpha';
+        const secretB = 'valid_key_beta';
+        const fakeTokenA = 'fake_token_one';
+        const fakeTokenB = 'fake_token_two';
 
-      // Key A is now exhausted
-      const a2 = await request(testApp).post('/test').set('Authorization', `Bearer ${secretA}`);
-      expect(a2.status).toBe(429);
+        // Valid key A gets its own budget
+        const a1 = await request(testApp).post('/test').set('Authorization', `Bearer ${secretA}`);
+        expect(a1.status).toBe(200);
 
-      // Key B still has its own independent budget
-      const b1 = await request(testApp).post('/test').set('X-API-Key', secretB);
-      expect(b1.status).toBe(200);
+        // Key A is exhausted
+        const a2 = await request(testApp).post('/test').set('Authorization', `Bearer ${secretA}`);
+        expect(a2.status).toBe(429);
 
-      // Raw secrets must never appear in store keys
-      const storedKeys = limiter.store.keys();
-      expect(storedKeys.length).toBe(2);
-      for (const k of storedKeys) {
-        expect(k).not.toContain(secretA);
-        expect(k).not.toContain(secretB);
-        expect(k).toMatch(/^iso:apikey:[0-9a-f]{64}$/);
+        // Valid key B gets its own independent budget
+        const b1 = await request(testApp).post('/test').set('X-API-Key', secretB);
+        expect(b1.status).toBe(200);
+
+        // Key B is exhausted
+        const b2 = await request(testApp).post('/test').set('X-API-Key', secretB);
+        expect(b2.status).toBe(429);
+
+        // Fake token A falls back to IP bucketing and shares budget with fake token B
+        // (both are from the same test client IP). First fake token exhausts the IP budget.
+        const fake1 = await request(testApp).post('/test').set('Authorization', `Bearer ${fakeTokenA}`);
+        expect(fake1.status).toBe(200);
+
+        // Second fake token from the same IP is blocked (shares budget with first fake)
+        const fake2 = await request(testApp).post('/test').set('Authorization', `Bearer ${fakeTokenB}`);
+        expect(fake2.status).toBe(429);
+
+        // Verify that stored keys do not contain fake tokens (they key by IP instead)
+        const storedKeys = limiter.store.keys();
+        expect(storedKeys.length).toBe(3); // 2 apikey + 1 ip
+        const apiKeyCount = storedKeys.filter(k => k.includes(':apikey:')).length;
+        const ipCount = storedKeys.filter(k => k.includes(':ip:')).length;
+        expect(apiKeyCount).toBe(2);
+        expect(ipCount).toBe(1);
+        for (const k of storedKeys) {
+          expect(k).not.toContain(fakeTokenA);
+          expect(k).not.toContain(fakeTokenB);
+        }
+      } finally {
+        auth.authenticate.mockRestore();
+      }
+    });
+
+    test('never stores raw keys in limiter state', async () => {
+      const auth = require('../src/middleware/auth');
+      const rateLimit = require('../src/middleware/rate-limit');
+      
+      // Mock authenticate to verify only 'valid' prefixed keys
+      jest.spyOn(auth, 'authenticate').mockImplementation((key) => {
+        if (key.startsWith('valid_')) {
+          return { keyId: key, role: 'admin' };
+        }
+        return null;
+      });
+
+      try {
+        rateLimit.resetAllLimiters();
+        const limiter = rateLimit.createRateLimiter({ windowMs: 60_000, max: 1, maxClients: 50, namespace: 'iso' });
+        const testApp = buildTestApp(limiter);
+
+        const secretA = 'valid_key_alpha';
+        const secretB = 'valid_key_beta';
+
+        const a1 = await request(testApp).post('/test').set('Authorization', `Bearer ${secretA}`);
+        expect(a1.status).toBe(200);
+
+        const b1 = await request(testApp).post('/test').set('X-API-Key', secretB);
+        expect(b1.status).toBe(200);
+
+        // Raw secrets must never appear in store keys
+        const storedKeys = limiter.store.keys();
+        for (const k of storedKeys) {
+          expect(k).not.toContain(secretA);
+          expect(k).not.toContain(secretB);
+          expect(k).toMatch(/^iso:apikey:[0-9a-f]{64}$|^iso:ip:/);
+        }
+      } finally {
+        auth.authenticate.mockRestore();
       }
     });
 
@@ -230,22 +308,52 @@ describe('Sliding-window rate limiter', () => {
       expect(blocked.body.code).toBe('RATE_LIMIT_EXCEEDED');
     });
 
-    // TODO(ci): re-enable — failed cron auth attempts are not counted in the stricter admin/cron bucket (returns 401, expected 429)
-    test.skip('rate-limits repeated failed cron trigger attempts with 429', async () => {
+    test.each(['/api/internal/indexer/run', '/api/internal/reconciliation/run'])(
+      'rate-limits repeated failed cron trigger attempts with 429: %s', async (route) => {
       for (let i = 0; i < 10; i += 1) {
         const res = await request(app)
-          .post('/api/internal/indexer/run')
+          .post(route)
           .set('Authorization', `Bearer bad-cron-${i}`);
         expect(res.status).toBe(401);
       }
 
       const blocked = await request(app)
-        .post('/api/internal/indexer/run')
+        .post(route)
         .set('Authorization', 'Bearer bad-cron-11');
 
       expect(blocked.status).toBe(429);
       expect(blocked.headers['content-type']).toMatch(/application\/problem\+json/);
       expect(Number(blocked.headers['retry-after'])).toBeGreaterThanOrEqual(1);
+    });
+    test('shares failures across cron routes, ignores successful auth, and isolates IPs', async () => {
+      const { requireCronSecret } = require('../src/middleware/cron-secret');
+      const testApp = express();
+      // Only this test app trusts the synthetic forwarded IPs.
+      testApp.set('trust proxy', true);
+      testApp.post(['/indexer', '/reconciliation'], requireCronSecret, (_req, res) => res.sendStatus(204));
+      const call = (route, ip, token) => request(testApp).post(route)
+        .set('X-Forwarded-For', ip).set('Authorization', `Bearer ${token}`);
+      for (let i = 0; i < 12; i += 1) {
+        expect((await call('/indexer', '203.0.113.1', 'test-cron-secret')).status).toBe(204);
+      }
+      for (let i = 0; i < 10; i += 1) {
+        const failed = await call(i % 2 ? '/indexer' : '/reconciliation', '203.0.113.1', `wrong-${i}`);
+        expect(failed.status).toBe(401);
+        expect(failed.headers['ratelimit-remaining']).toBe(String(9 - i));
+      }
+      const blocked = await call('/reconciliation', '203.0.113.1', 'test-cron-secret');
+      expect(blocked.status).toBe(429);
+      expect(Number(blocked.headers['retry-after'])).toBeGreaterThanOrEqual(1);
+      expect((await call('/indexer', '203.0.113.2', 'test-cron-secret')).status).toBe(204);
+    });
+
+    test.each([undefined, 'Basic wrong', 'Bearer '])('counts missing or malformed cron credentials: %s', async (header) => {
+      for (let i = 0; i < 10; i += 1) {
+        const pending = request(app).post('/api/internal/indexer/run');
+        if (header !== undefined) { pending.set('Authorization', header); }
+        expect((await pending).status).toBe(401);
+      }
+      expect((await request(app).post('/api/internal/reconciliation/run')).status).toBe(429);
     });
   });
 });

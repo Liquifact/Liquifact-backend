@@ -8,12 +8,12 @@
  * so downstream subscriptions see on-chain-driven state changes identically.
  *
  * Event mapping (see src/indexer/decode.js EVENT_TYPE_MAP):
- *   funded                  — one investor contribution; records it via store.fund()
- *   funding_target_reached  — invoice has reached its funding target (status already
+ *   funded                  â€” one investor contribution; records it via store.fund()
+ *   funding_target_reached  â€” invoice has reached its funding target (status already
  *                             flipped by store.fund() when the last contribution arrived)
- *   settled                 — invoice settled; flip to settled, emit invoice.settled
- *   refunded                — refund issued; flip to cancelled, emit invoice.cancelled
- *   funding_cancelled       — funding cancelled; flip to cancelled, emit invoice.cancelled
+ *   settled                 â€” invoice settled; flip to settled, emit invoice.settled
+ *   refunded                â€” refund issued; flip to cancelled, emit invoice.cancelled
+ *   funding_cancelled       â€” funding cancelled; flip to cancelled, emit invoice.cancelled
  *
  * @module services/chain-sync
  */
@@ -21,6 +21,7 @@
 const defaultAuditLog = require('../audit/audit-log');
 const defaultEmitter = require('../webhooks/emitter');
 const defaultData = require('../data/store');
+const { InvalidStateTransitionError } = require('../domain/invoice-state');
 
 /** Process-lifetime set of event ids already applied. */
 const appliedEventIds = new Set();
@@ -103,57 +104,88 @@ function applyEvents(events, opts = {}) {
     const terminal = invoice.status === 'settled' || invoice.status === 'cancelled';
     let mutated = false;
 
-    switch (evt.type) {
-      case 'funded': {
-        if (terminal) { summary.ignored += 1; bumpIgnore('stateConflict'); continue; }
-        const investor = pickField(evt.data, ['investor', 'investor_address', 'from', 'sender']);
-        const rawAmount = pickField(evt.data, ['amount', 'amount_minor', 'amountMinor', 'amount_i128', 'amt']);
-        const amountMinor = parseStroops(rawAmount);
-        if (!investor || amountMinor === null) {
-          summary.ignored += 1; bumpIgnore('malformedData'); continue;
+    try {
+      switch (evt.type) {
+        case 'funded': {
+          if (terminal) { summary.ignored += 1; bumpIgnore('stateConflict'); continue; }
+          const investor = pickField(evt.data, ['investor', 'investor_address', 'from', 'sender']);
+          const rawAmount = pickField(evt.data, ['amount', 'amount_minor', 'amountMinor', 'amount_i128', 'amt']);
+          if (!investor || rawAmount === undefined) {
+            summary.ignored += 1; bumpIgnore('malformedData'); continue;
+          }
+          try {
+            data.fund(invoice, Number(rawAmount), String(investor));
+          } catch {
+            summary.ignored += 1; bumpIgnore('fundRejected'); continue;
+          }
+          em.emit('invoice.funding_received', invoice);
+          mutated = true;
+          break;
         }
+        case 'funding_target_reached': {
+          // Status was flipped by store.fund() when the last contribution arrived.
+          // Emit the webhook if the invoice is funded and we have not yet (the emitter
+          // is idempotent per subscriber; duplicate deliveries are acceptable per
+          // the existing webhook contract, and the applied-id set prevents re-firing
+          // for the same event).
+          if (invoice.status !== 'funded') {
+            summary.ignored += 1; bumpIgnore('stateConflict'); continue;
+          }
+          em.emit('invoice.funded', invoice);
+          mutated = true;
+          break;
+        }
+        case 'settled': {
+          if (invoice.status === 'settled') { summary.ignored += 1; bumpIgnore('duplicate'); continue; }
+          if (invoice.status === 'cancelled') { summary.ignored += 1; bumpIgnore('stateConflict'); continue; }
+          data.settle(invoice);
+          em.emit('invoice.settled', invoice);
+          mutated = true;
+          break;
+        }
+        case 'refunded':
+        case 'funding_cancelled': {
+          if (invoice.status === 'cancelled') { summary.ignored += 1; bumpIgnore('duplicate'); continue; }
+          if (invoice.status === 'settled') { summary.ignored += 1; bumpIgnore('stateConflict'); continue; }
+          data.cancel(invoice);
+          em.emit('invoice.cancelled', invoice);
+          mutated = true;
+          break;
+        }
+        default: {
+          summary.ignored += 1; bumpIgnore('unknownType:' + evt.type); continue;
+        }
+      }
+    } catch (err) {
+      if (err instanceof InvalidStateTransitionError) {
+        summary.ignored += 1;
+        bumpIgnore('invalidTransition');
         try {
-          data.fund(invoice, amountMinor, String(investor));
+          if (auditLog && typeof auditLog.append === 'function') {
+            auditLog.append({
+              action: 'invoice.chain_sync',
+              resourceType: 'invoice',
+              resourceId: invoice.id,
+              actor: 'indexer',
+              outcome: 'rejected',
+              statusCode: 409,
+              metadata: {
+                eventId: evt.id,
+                eventType: evt.type,
+                ledger: evt.ledger,
+                txHash: evt.txHash,
+                reason: 'invalidTransition',
+                from: err.from,
+                action: err.action,
+              },
+            });
+          }
         } catch {
-          summary.ignored += 1; bumpIgnore('fundRejected'); continue;
+          // Audit failures must not break sync
         }
-        em.emit('invoice.funding_received', invoice);
-        mutated = true;
-        break;
+        continue;
       }
-      case 'funding_target_reached': {
-        // Status was flipped by store.fund() when the last contribution arrived.
-        // Emit the webhook if the invoice is funded and we have not yet (the emitter
-        // is idempotent per subscriber; duplicate deliveries are acceptable per
-        // the existing webhook contract, and the applied-id set prevents re-firing
-        // for the same event).
-        if (invoice.status !== 'funded') {
-          summary.ignored += 1; bumpIgnore('stateConflict'); continue;
-        }
-        em.emit('invoice.funded', invoice);
-        mutated = true;
-        break;
-      }
-      case 'settled': {
-        if (invoice.status === 'settled') { summary.ignored += 1; bumpIgnore('duplicate'); continue; }
-        if (invoice.status === 'cancelled') { summary.ignored += 1; bumpIgnore('stateConflict'); continue; }
-        data.settle(invoice);
-        em.emit('invoice.settled', invoice);
-        mutated = true;
-        break;
-      }
-      case 'refunded':
-      case 'funding_cancelled': {
-        if (invoice.status === 'cancelled') { summary.ignored += 1; bumpIgnore('duplicate'); continue; }
-        if (invoice.status === 'settled') { summary.ignored += 1; bumpIgnore('stateConflict'); continue; }
-        data.cancel(invoice);
-        em.emit('invoice.cancelled', invoice);
-        mutated = true;
-        break;
-      }
-      default: {
-        summary.ignored += 1; bumpIgnore('unknownType:' + evt.type); continue;
-      }
+      throw err;
     }
 
     if (mutated) {

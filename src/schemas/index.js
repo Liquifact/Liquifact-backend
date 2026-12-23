@@ -9,6 +9,7 @@ const { z } = require('zod');
 const { extendZodWithOpenApi, OpenAPIRegistry } = require('@asteasolutions/zod-to-openapi');
 const { StrKey } = require('@stellar/stellar-sdk');
 const { STATUSES, normalizeIdentity } = require('../data/store');
+const { ACTIONS } = require('../domain/invoice-state');
 const { parseAmount } = require('../lib/money');
 
 // Money on the API boundary: a decimal string (preferred) or a JSON number,
@@ -76,6 +77,7 @@ const ListInvoicesQuery = registry.register(
       dueBefore: z.string().optional().openapi({ format: 'date' }),
       dueAfter: z.string().optional().openapi({ format: 'date' }),
       onChain: z.enum(['true', 'false']).optional(),
+      overdue: z.enum(['true', 'false']).optional().openapi({ description: 'true matches only funded invoices past their due date; false matches all others' }),
       sort: z.string().optional(),
     })
     .strict()
@@ -213,10 +215,19 @@ const Invoice = registry.register(
       yieldBps: z.number().int().openapi({ example: 800 }),
       dueDate: z.string().openapi({ format: 'date', example: '2027-01-17' }),
       status: z.enum(STATUSES),
+      overdue: z.boolean().openapi({ description: 'True only for funded invoices whose dueDate is before today UTC; settled and cancelled are never overdue', example: false, readOnly: true }),
+      daysOverdue: z.number().int().min(0).openapi({ description: 'Whole UTC days past due for funded invoices; 0 otherwise', example: 0, readOnly: true }),
+      allowedActions: z
+        .array(z.enum(ACTIONS))
+        .openapi({
+          description: 'Next actions a client may offer for this invoice. `fund` is omitted once the invoice is past its due date.',
+          example: ['fund', 'upload_document', 'cancel'],
+        }),
       escrowContractId: z.string().nullable().openapi({ description: 'Verified linked escrow contract (null when off-chain)' }),
       onChain: z.boolean().openapi({ description: 'Derived from escrowContractId !== null', readOnly: true }),
       createdAt: z.string().openapi({ format: 'date-time' }),
       duplicateOverride: z.boolean().optional(),
+      overdueNotifiedAt: z.string().nullable().optional().openapi({ format: 'date-time', description: 'When the maturity sweep sent invoice.overdue; absent until then' }),
       createdBy: z.string().optional().openapi({ description: 'Opaque id of the API key that created the invoice' }),
     })
     .openapi('Invoice'),

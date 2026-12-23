@@ -231,8 +231,7 @@ describe('chain-sync.applyEvents', () => {
     expect(res.applied).toBe(2);
   });
 
-  // TODO(ci): re-enable â€” replay throws InvalidStateTransitionError (settle on open invoice) after the central invoice state machine (#1733)
-  test.skip('full replay of the same event list is a no-op', () => {
+  test('full replay of the same event list is a no-op', () => {
     linkInvoice('INV_0002'); // remaining capacity 7000
     const events = [
       evt({ id: 'r1', type: 'funded', data: { investor: 'G1', amount: '5000000000' } }),
@@ -240,9 +239,46 @@ describe('chain-sync.applyEvents', () => {
     ];
     const first = chainSync.applyEvents(events);
     const second = chainSync.applyEvents(events);
-    expect(first.applied).toBe(2);
+    expect(first.applied).toBe(1);
+    expect(first.ignored).toBe(1);
+    expect(first.ignoredReasons.invalidTransition).toBe(1);
     expect(second.applied).toBe(0);
     expect(second.ignored).toBe(2);
+  });
+
+  test('disallowed transition is ignored with invalidTransition reason and later events in batch still apply', () => {
+    const inv = linkInvoice('INV_0002'); // open, remaining capacity 7000
+    const res = chainSync.applyEvents([
+      evt({ id: 'mb-1', type: 'settled', ledger: 10 }), // disallowed: open -> settle
+      evt({ id: 'mb-2', type: 'funded', ledger: 20, data: { investor: 'GINV1', amount: '7000' } }), // fills invoice -> funded
+      evt({ id: 'mb-3', type: 'settled', ledger: 30 }), // now allowed: funded -> settled
+    ]);
+
+    expect(res.applied).toBe(2);
+    expect(res.ignored).toBe(1);
+    expect(res.ignoredReasons.invalidTransition).toBe(1);
+    expect(inv.status).toBe('settled');
+
+    const entries = auditLog.auditLog.entries();
+    const rejected = entries.find(
+      (e) => e.action === 'invoice.chain_sync' && e.resourceId === inv.id && e.outcome === 'rejected'
+    );
+    expect(rejected).toBeDefined();
+    expect(rejected.actor).toBe('indexer');
+    expect(rejected.metadata.eventId).toBe('mb-1');
+    expect(rejected.metadata.reason).toBe('invalidTransition');
+  });
+
+  test('unexpected errors from store are not swallowed', () => {
+    linkInvoice('INV_0003'); // funded
+    const boom = new Error('db connection lost');
+    const failingData = {
+      list: () => store.list(),
+      settle: () => { throw boom; },
+    };
+    expect(() =>
+      chainSync.applyEvents([evt({ id: 'err-1', type: 'settled' })], { data: failingData })
+    ).toThrow('db connection lost');
   });
 
   test('unknown event type is ignored with a specific reason', () => {

@@ -1,5 +1,7 @@
 # KYC Inbound Webhook Contract
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 This document describes the inbound KYC webhook that external KYC providers
 POST to for signalling SME verification events.
 

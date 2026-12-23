@@ -66,6 +66,8 @@ If the invoice remains `drift` or `error`, or moves between `drift` and `error`,
 
 The mismatch list from the current result is included in the event payload.
 
+Each on-chain invoice is read from its own `escrowContractId` (falling back to the configured contract only when unset), and the reader result is normalised so both the `{ native, latestLedger }` wrapper returned by `readEscrowOnChain` and a bare escrow struct are compared correctly. Amounts are compared in stroops.
+
 ## Webhook event
 
 `invoice.reconciliation_drift` is a valid event for `POST /api/webhooks` and can be subscribed to like other invoice events. The signed envelope follows the existing format:
@@ -115,7 +117,7 @@ For `error` results, `code` and `detail` describe the RPC failure and `mismatche
 
 ## Scheduler example (documentation only)
 
-The following `vercel.json` cron entry is shown as an example only; this repository's `vercel.json` is intentionally unchanged:
+The following `vercel.json` cron entry is shown as an example only; this repository's `vercel.json` only schedules the [maturity sweep](#maturity-sweep):
 
 ```json
 {
@@ -132,7 +134,7 @@ The scheduler must send `POST` with `Authorization: Bearer $CRON_SECRET`. Vercel
 
 ## Environment variables
 
-- `CRON_SECRET`: shared secret for internal trigger routes. Unset disables both `/api/internal/*` triggers (`404`).
+- `CRON_SECRET`: shared secret for internal trigger routes. Unset disables all `/api/internal/*` triggers (`404`).
 - `ADMIN_API_TOKEN`: shared secret for admin reads, including `/api/reconciliation/latest`.
 
 ## Operational notes
@@ -148,3 +150,50 @@ npx jest --runInBand tests/reconciliation-trigger.test.js
 ```
 
 The test suite mocks `readEscrowOnChain` to exercise in-sync → drift transitions, error transitions, deduplication across runs, cron guard responses, admin access to the cached report, and registration of the new webhook event.
+
+## Maturity sweep
+
+`POST /api/internal/maturity/run` flags funded invoices that passed their due date without being settled. It uses the same `CRON_SECRET` guard as the reconciliation trigger.
+
+| Concern | Location |
+| --- | --- |
+| Trigger route | `src/routes/maturityTrigger.js` |
+| Sweep | `src/services/maturity.js` (`runMaturitySweep`) |
+| Schedule | `vercel.json` (`0 6 * * *`, daily at 06:00 UTC) |
+
+For each `funded` invoice where `daysToMaturity(dueDate) < -graceDays` and `overdueNotifiedAt` is not set, a run:
+
+1. stores `overdueNotifiedAt` on the invoice and flushes the storage adapter;
+2. emits `invoice.overdue`, whose `data.invoice` is the invoice plus `daysOverdue`;
+3. increments `maturity_overdue_alerts_total`;
+4. appends an `invoice.overdue` audit entry with actor `maturity-sweep`.
+
+Later runs skip the invoice. Open, settled and cancelled invoices are never alerted. If the flush fails, the marks are rolled back, nothing is emitted and the next run retries.
+
+```json
+{
+  "checkedAt": "2026-12-21T06:00:00.000Z",
+  "graceDays": 0,
+  "scanned": 12,
+  "alerts": 1,
+  "alertedInvoiceIds": ["INV_0007"]
+}
+```
+
+| Status | Meaning |
+| --- | --- |
+| `200` | Sweep finished |
+| `401` | Missing or wrong bearer token |
+| `404` | `CRON_SECRET` is not configured |
+| `409` | `MATURITY_BUSY`: another sweep is in progress; retry after `Retry-After` seconds |
+| `500` | Sweep failed; see the logs |
+
+`GET` on the same path runs the same guarded sweep, because Vercel Cron only issues `GET` requests (with the `CRON_SECRET` bearer token added automatically).
+
+`MATURITY_GRACE_DAYS` (default `0`) sets how many whole UTC days after the due date are tolerated. With `3`, an invoice is reported from the fourth day.
+
+The once-only guarantee is as durable as the storage adapter. The in-memory adapter forgets `overdueNotifiedAt` on restart, and the in-flight guard and the metric are per process.
+
+```bash
+npm test -- tests/maturity.test.js
+```
