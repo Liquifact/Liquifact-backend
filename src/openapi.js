@@ -221,12 +221,13 @@ const ErrorBody = {
   type: 'object',
   properties: { error: { type: 'string' }, detail: { type: 'string' }, details: { type: 'array', items: { type: 'string' } } },
 };
-const DuplicateError = {
+const DuplicateProblem = {
   type: 'object',
-  required: ['code', 'existingId'],
+  required: ['type', 'title', 'status', 'code', 'instance', 'requestId', 'existingId'],
   properties: {
-    code: { type: 'string', enum: ['DUPLICATE_INVOICE', 'POSSIBLE_DUPLICATE'] },
-    existingId: { type: 'string', pattern: '^[A-Za-z0-9_]{1,32}$' },
+    ...Problem.properties,
+    code: { type: 'string', enum: ['DUPLICATE_INVOICE', 'POSSIBLE_DUPLICATE', 'IDEMPOTENCY_IN_PROGRESS'] },
+    existingId: { type: 'string', pattern: '^[A-Za-z0-9_]{1,32}$', description: 'ID of the invoice that collided' },
   },
 };
 
@@ -629,20 +630,25 @@ function applyApiKeySecurity(spec) {
     }
     operation.security = [{ ApiKeyAuth: [] }];
     operation.description = `${operation.description ? `${operation.description} ` : ''}Requires an API key with role: ${roles.join(' or ')}.`;
-    // Keep any route-specific 403 (e.g. SME_NOT_VERIFIED) alongside FORBIDDEN.
+    // Keep any route-specific 403 codes (e.g. SME_NOT_VERIFIED) alongside FORBIDDEN.
     const existing403 = operation.responses[403];
-    const extraCode = existing403 && /^[A-Z_]+/.exec(existing403.description);
+    const extraCodes = existing403
+      ? [...new Set(existing403.description.match(/\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b/g) || [])]
+      : [];
     const ownershipScoped = path === '/api/invoices/{id}/cancel' || path === '/api/invoices/{id}/document';
-    const forbiddenCodes = ownershipScoped
-      ? ['FORBIDDEN', 'NOT_INVOICE_OWNER', ...(extraCode ? [extraCode[0]] : [])]
-      : (extraCode ? ['FORBIDDEN', extraCode[0]] : ['FORBIDDEN']);
+    const forbiddenCodes = [
+      ...new Set([
+        'FORBIDDEN',
+        ...(ownershipScoped ? ['NOT_INVOICE_OWNER'] : []),
+        ...extraCodes,
+      ]),
+    ];
     operation.responses = {
       ...operation.responses,
       401: { description: 'Missing, malformed or unknown API key', ...problemJson(authProblem(['UNAUTHENTICATED'])) },
       403: {
         description: `API key role not allowed (needs ${roles.join(' or ')})${existing403 ? `; or ${existing403.description}` : ''}`,
         ...problemJson(authProblem(forbiddenCodes)),
-        ...problemJson(authProblem(extraCode ? ['FORBIDDEN', extraCode[0]] : ['FORBIDDEN'])),
       },
       503: { description: 'API_KEYS not configured in production (fail closed)', ...problemJson(authProblem(['AUTH_NOT_CONFIGURED'])) },
     };
@@ -805,16 +811,18 @@ function createSpec(baseUrl) {
         get: {
           tags: ['System'],
           summary: 'Marketplace statistics grouped by asset (no FX conversion)',
+          description: 'Overdue counts and overdue outstanding principal include only funded invoices whose dueDate is before today UTC. Currencies are never combined.',
           parameters: [{ name: 'currency', in: 'query', schema: { type: 'string', pattern: '^[a-zA-Z0-9]{1,12}$' }, description: 'Exact asset code; an unknown valid code returns empty statistics. Repeated values are rejected.' }],
           responses: {
             200: {
               description: 'Statistics for the selected currency, or all currencies',
               ...json({
                 type: 'object',
-                required: ['invoices', 'open', 'byStatus', 'byCurrency', 'generatedAt', 'deprecated'],
+                required: ['invoices', 'open', 'overdue', 'byStatus', 'byCurrency', 'generatedAt', 'deprecated'],
                 properties: {
                   invoices: { type: 'integer', minimum: 0 },
                   open: { type: 'integer', minimum: 0 },
+                  overdue: { type: 'integer', minimum: 0, description: 'Count of funded invoices past their due date' },
                   byStatus: {
                     type: 'object',
                     required: ['open', 'funded', 'settled', 'cancelled'],
@@ -824,12 +832,14 @@ function createSpec(baseUrl) {
                     type: 'object',
                     additionalProperties: {
                       type: 'object',
-                      required: ['invoices', 'faceValue', 'funded', 'outstanding', 'weightedYieldBps'],
+                      required: ['invoices', 'faceValue', 'funded', 'outstanding', 'overdue', 'overdueOutstanding', 'weightedYieldBps'],
                       properties: {
                         invoices: { type: 'integer', minimum: 0, description: 'Includes cancelled invoices in this currency' },
                         faceValue: { type: 'string', pattern: '^\\d+(\\.\\d+)?$', description: 'Non-cancelled principal, as a decimal string' },
                         funded: { type: 'string', pattern: '^\\d+(\\.\\d+)?$', description: 'Non-cancelled funded principal' },
                         outstanding: { type: 'string', pattern: '^\\d+(\\.\\d+)?$', description: 'Funded principal of invoices currently in funded status' },
+                        overdue: { type: 'integer', minimum: 0, description: 'Funded invoices past their due date in this currency' },
+                        overdueOutstanding: { type: 'string', pattern: '^\\d+(\\.\\d+)?$', description: 'Funded principal of overdue invoices in this currency' },
                         weightedYieldBps: { type: 'integer', minimum: 0, maximum: 10000, description: 'Principal-weighted, rounded basis points; zero for zero principal' },
                       },
                     },
@@ -859,6 +869,7 @@ function createSpec(baseUrl) {
         get: {
           tags: ['Invoices'],
           summary: 'List invoices',
+          description: 'Each invoice includes derived `overdue` and `daysOverdue` fields. Use `overdue=true` to keep only funded invoices past their due date.',
           parameters: [
             { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 100, default: 20 } },
             { name: 'cursor', in: 'query', schema: { type: 'string', maxLength: 2048 }, description: 'Opaque base64url cursor from nextCursor; bound to sort. Reuse the same filters.' },
@@ -869,6 +880,7 @@ function createSpec(baseUrl) {
             ...['minYieldBps', 'maxYieldBps'].map((name) => ({ name, in: 'query', schema: { type: 'integer', minimum: 0, maximum: 10000 }, description: 'Inclusive yield bound in basis points' })),
             ...['dueBefore', 'dueAfter'].map((name) => ({ name, in: 'query', schema: { type: 'string', format: 'date' }, description: 'Inclusive real calendar date, YYYY-MM-DD' })),
             { name: 'onChain', in: 'query', schema: { type: 'boolean' } },
+            { name: 'overdue', in: 'query', schema: { type: 'boolean' }, description: 'true keeps only funded invoices past their due date; false keeps every other invoice' },
             { name: 'sort', in: 'query', schema: { type: 'string', enum: SORTS, default: '-createdAt' }, description: 'Primary order; ties always use ascending id. Unknown and repeated query parameters are rejected.' },
           ],
           responses: {
@@ -896,15 +908,16 @@ function createSpec(baseUrl) {
           responses: {
             201: { description: 'Created', headers: IdempotencyHeaders, ...json({ type: 'object', properties: { data: Invoice } }) },
             400: {
-              description: 'Validation failed (VALIDATION_FAILED, unknown keys rejected), or IDEMPOTENCY_KEY_REQUIRED / INVALID_IDEMPOTENCY_KEY',
-              ...IdempotencyProblem,
+              description: 'Validation failed (VALIDATION_FAILED, unknown keys rejected), SME_ID_REQUIRED (REQUIRE_SME_VERIFICATION=true without smeId), or IDEMPOTENCY_KEY_REQUIRED / INVALID_IDEMPOTENCY_KEY',
+              ...problemJson(authProblem(['VALIDATION_FAILED', 'SME_ID_REQUIRED', 'IDEMPOTENCY_KEY_REQUIRED', 'INVALID_IDEMPOTENCY_KEY'])),
             },
-            403: { description: 'SME_NOT_VERIFIED (REQUIRE_SME_VERIFICATION=true and the SME is not verified)', ...json(ref('ErrorResponse')) },
-            404: { description: 'SME_NOT_FOUND (unknown smeId)', ...json(ref('ErrorResponse')) },
+            403: { description: 'SME_KEY_MISMATCH, SME_KEY_BINDING_REQUIRED or SME_NOT_VERIFIED', ...json(ref('ErrorResponse')) },
+            403: { description: 'SME_NOT_VERIFIED (REQUIRE_SME_VERIFICATION=true and the SME is not verified)', ...problemJson(authProblem(['SME_NOT_VERIFIED'])) },
+            404: { description: 'SME_NOT_FOUND (unknown smeId)', ...problemJson(authProblem(['SME_NOT_FOUND'])) },
             409: {
-              description: 'Duplicate invoice or possible duplicate receivable, or IDEMPOTENCY_IN_PROGRESS (retry after Retry-After)',
+              description: 'Duplicate invoice (DUPLICATE_INVOICE) or possible duplicate receivable (POSSIBLE_DUPLICATE) with existingId, or IDEMPOTENCY_IN_PROGRESS (retry after Retry-After)',
               headers: { 'Retry-After': { description: 'Seconds to wait before retrying', schema: { type: 'string' } } },
-              ...json(DuplicateError),
+              ...problemJson(DuplicateProblem),
             },
             415: { description: 'Content-Type must be application/json (UNSUPPORTED_MEDIA_TYPE)', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
             422: IdempotencyErrors[422],
@@ -1174,19 +1187,20 @@ function createSpec(baseUrl) {
           },
           responses: {
             201: {
-              description: 'Document accepted; returns metadata including SHA-256 digest',
+              description: 'Document accepted; returns metadata including SHA-256 digest. When another invoice document was evicted, `warning` and `evictedInvoiceId` are included.',
               ...json({
                 type: 'object',
                 properties: {
                   data: DocumentMeta,
+                  warning: { type: 'string', enum: ['DOCUMENT_EVICTED'], description: 'Present when another invoice document was evicted to make room for this upload' },
+                  evictedInvoiceId: { type: 'string', description: 'ID of the invoice whose document metadata was cleared' },
                 },
               }),
             },
             400: { description: 'NO_FILE (missing file field) or UPLOAD_ERROR (extra file field)', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
             403: { description: 'NOT_INVOICE_OWNER', ...problemJson({ $ref: '#/components/schemas/NotInvoiceOwnerProblem' }) },
             404: { description: 'INVOICE_NOT_FOUND', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
-            409: { description: 'DOCUMENT_EXISTS (invoice not open)', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
-            410: { description: 'DOCUMENT_EVICTED (LRU eviction)', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
+            409: { description: 'CONFLICT (invoice not open)', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
             413: { description: 'FILE_TOO_LARGE (exceeds the 5 MiB limit)', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
             415: { description: 'UNSUPPORTED_MEDIA_TYPE (not a valid PDF)', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
             422: { description: 'UNSAFE_PDF (contains /JavaScript or /Launch)', ...problemJson({ $ref: '#/components/schemas/Problem' }) },
@@ -1807,6 +1821,25 @@ function createSpec(baseUrl) {
               description: 'List of subscriptions (secrets not included)',
               ...json({ type: 'object', properties: { data: { type: 'array', items: WebhookSubscription } } }),
             },
+            ...adminErrors,
+          },
+        },
+      },
+      '/api/webhooks/{id}/ping': {
+        post: {
+          tags: ['Webhooks'],
+          summary: 'Send a signed test delivery to a webhook',
+          description: 'Queues a webhook.ping event signed with the webhook secret. Works for disabled webhooks and does not affect circuit-breaker state.',
+          security: adminSecurity,
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: {
+            202: {
+              description: 'Ping accepted and queued for asynchronous delivery',
+              ...json({ type: 'object', properties: { data: { type: 'object', properties: {
+                deliveryId: { type: 'string' }, eventId: { type: 'string' }, status: { type: 'string', enum: ['pending'] },
+              } } } }),
+            },
+            404: { description: 'Webhook not found', ...json(ErrorBody) },
             ...adminErrors,
           },
         },
