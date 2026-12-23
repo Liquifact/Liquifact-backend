@@ -28,6 +28,7 @@ const {
 const { createEventStore } = require('../../src/indexer/EventStore');
 const { createQuarantineStore } = require('../../src/indexer/quarantine');
 const { getRpcServer, setRpcServer, resetRpcServer } = require('../../src/stellar/rpc');
+const { escrowIndexerCycleFailuresTotal } = require('../../src/metrics/registry');
 const config = require('../../src/config');
 
 // ---------------------------------------------------------------------------//
@@ -190,6 +191,7 @@ describe('runOnce — result structure', () => {
     expect('decodeFailures' in result).toBe(true);
     expect('cursor' in result).toBe(true);
     expect('latestLedger' in result).toBe(true);
+    expect('failedChunks' in result).toBe(true);
 
     // Verify correct types
     expect(typeof result.ingested).toBe('number');
@@ -197,6 +199,7 @@ describe('runOnce — result structure', () => {
     expect(typeof result.decodeFailures).toBe('number');
     expect(result.cursor === null || typeof result.cursor === 'string').toBe(true);
     expect(typeof result.latestLedger).toBe('number');
+    expect(result.failedChunks).toEqual([]);
   });
 });
 
@@ -519,6 +522,68 @@ describe('runOnce — multi-contract indexing', () => {
     expect(calls[0].contractIds).toEqual([config.contractId]);
     expect(result.contracts).toEqual([config.contractId]);
     expect(result.ingested).toBe(1);
+  });
+
+  test('isolates per-chunk RPC failures and still advances later chunks', async () => {
+    const store = createEventStore();
+    const expected = [config.contractId, ...LINKED_CONTRACTS].sort();
+    const firstChunk = expected.slice(0, 5);
+    const secondChunk = expected.slice(5);
+    const firstChunkKey = firstChunk.join(',');
+    const secondChunkKey = secondChunk.join(',');
+    const failuresBefore = escrowIndexerCycleFailuresTotal.get();
+
+    const server = {
+      getEvents: jest.fn().mockImplementation((req) => {
+        const ids = req.filters[0].contractIds;
+        if (ids.join(',') === firstChunkKey) {
+          return Promise.reject(new Error('bad contract id'));
+        }
+        return Promise.resolve({
+          events: ids.map((id) => makeRawEvent(`evt-${id}`, 'funded', id)),
+          cursor: `cur-${ids[0]}`,
+          latestLedger: 900,
+          oldestLedger: 1,
+        });
+      }),
+    };
+
+    const result = await runOnce({
+      server,
+      store,
+      data: fakeDataStore(LINKED_CONTRACTS),
+      log: silentLog,
+    });
+
+    expect(server.getEvents).toHaveBeenCalledTimes(2);
+    expect(result.failedChunks).toEqual([
+      { cursorKey: `chunk:${firstChunkKey}`, error: 'RPC_ERROR' },
+    ]);
+    expect(store.getCursor(`chunk:${firstChunkKey}`)).toBeNull();
+    expect(store.getCursor(`chunk:${secondChunkKey}`)).toBe(`cur-${secondChunk[0]}`);
+    expect(result.cursors[`chunk:${secondChunkKey}`]).toBe(`cur-${secondChunk[0]}`);
+    expect(result.ingested).toBe(secondChunk.length);
+    expect(escrowIndexerCycleFailuresTotal.get()).toBe(failuresBefore);
+  });
+
+  test('rejects and counts one cycle failure when every chunk fails', async () => {
+    const store = createEventStore();
+    const server = {
+      getEvents: jest.fn().mockRejectedValue(new Error('rpc down')),
+    };
+    const failuresBefore = escrowIndexerCycleFailuresTotal.get();
+
+    await expect(
+      runOnce({
+        server,
+        store,
+        data: fakeDataStore(LINKED_CONTRACTS),
+        log: silentLog,
+      }),
+    ).rejects.toThrow('rpc down');
+
+    expect(server.getEvents).toHaveBeenCalledTimes(2);
+    expect(escrowIndexerCycleFailuresTotal.get()).toBe(failuresBefore + 1);
   });
 
   test('tags events with the originating contract when the raw event omits it', async () => {

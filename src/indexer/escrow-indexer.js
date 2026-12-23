@@ -292,6 +292,7 @@ class IndexerBusyError extends Error {
  *   decodeFailures: number,
  *   cursor: string | null,
  *   cursors: Record<string, string | null>,
+ *   failedChunks: Array<{ cursorKey: string | undefined, error: 'RPC_ERROR' }>,
  *   contracts: string[],
  *   latestLedger: number,
  * }>}
@@ -335,19 +336,31 @@ async function runOnce({
     let latestLedger = 0;
     /** @type {Record<string, string | null>} */
     const cursors = {};
+    /** @type {Array<{ cursorKey: string | undefined, error: 'RPC_ERROR' }>} */
+    const failedChunks = [];
+    let firstChunkError;
     let lastCursor = null;
 
     for (const chunk of chunks) {
       const cursorKey = cursorKeyForChunk(chunk, contracts.length);
-      const result = await indexChunk({
-        server: _server,
-        store: _store,
+      let result;
+      try {
+        result = await indexChunk({
+          server: _server,
+          store: _store,
+          log: _log,
+          contractIds: chunk,
+          cursorKey,
+          maxPages,
+        });
+      } catch (err) {
+        failedChunks.push({ cursorKey, error: 'RPC_ERROR' });
+        if (firstChunkError === undefined) {
+          firstChunkError = err;
+        }
+        continue;
+      }
         quarantine: _quarantine,
-        log: _log,
-        contractIds: chunk,
-        cursorKey,
-        maxPages,
-      });
       ingested += result.ingested;
       skipped += result.skipped;
       applied += result.applied || 0;
@@ -358,6 +371,10 @@ async function runOnce({
       cursors[cursorKey ?? 'default'] = result.cursor;
     }
 
+    if (chunks.length > 0 && failedChunks.length === chunks.length) {
+      throw firstChunkError ?? new Error('All indexer chunks failed');
+    }
+
     return {
       ingested,
       skipped,
@@ -366,6 +383,7 @@ async function runOnce({
       decodeFailures,
       cursor: contracts.length <= 1 ? _store.getCursor() : lastCursor,
       cursors,
+      failedChunks,
       contracts,
       latestLedger,
     };
