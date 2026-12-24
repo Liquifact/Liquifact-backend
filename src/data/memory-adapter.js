@@ -70,6 +70,18 @@ function generateInvoiceId({ has = () => false } = {}) {
   throw new Error('Unable to generate a unique invoice ID');
 }
 
+/**
+ * Increments an invoice's optimistic-concurrency version after a mutation, so
+ * the strong ETag served by GET /api/invoices/:id changes with its state.
+ *
+ * @param {object} invoice stored invoice record
+ * @returns {object} the same invoice
+ */
+function bumpVersion(invoice) {
+  invoice.version = (invoice.version || 0) + 1;
+  return invoice;
+}
+
 function withDerivedOnChain(invoice) {
   Object.defineProperty(invoice, 'onChain', {
     enumerable: true,
@@ -314,6 +326,7 @@ class MemoryAdapter {
       createdAt: new Date().toISOString(),
       duplicateOverride: invoice.confirmNotDuplicate === true,
       ...invoice,
+      version: 0,
     };
     delete record.confirmNotDuplicate;
     withMoney(record);
@@ -341,6 +354,7 @@ class MemoryAdapter {
       this.sumContributionsForInvoice(invoice.id),
       `Invoice ${invoice.id} fundedAmount must equal contributions sum`,
     );
+    bumpVersion(invoice);
     this.persist();
     return invoice;
   }
@@ -357,6 +371,7 @@ class MemoryAdapter {
     // Allocate before flipping the status so a failure leaves the invoice unsettled.
     this.recordPayoutAllocations(invoice, { protocolFeeBps });
     invoice.status = targetStatus;
+    bumpVersion(invoice);
     this.persist();
     return invoice;
   }
@@ -371,6 +386,7 @@ class MemoryAdapter {
   cancelInvoice(invoice, { source = REFUND_SOURCE.API } = {}) {
     invoice.status = assertTransition(invoice?.status, ACTION.CANCEL);
     this.recordRefunds(invoice.id, source);
+    bumpVersion(invoice);
     this.persist();
     return invoice;
   }
