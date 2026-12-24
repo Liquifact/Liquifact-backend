@@ -260,6 +260,11 @@ const ERROR_CATALOG = {
     status: 422,
     description: 'The on-chain escrow terms do not match the invoice.',
   },
+  ESCROW_STATE_MISMATCH: {
+    title: 'Escrow State Mismatch',
+    status: 409,
+    description: 'The on-chain escrow state does not permit this invoice transition.',
+  },
   NOT_LINKED: {
     title: 'Escrow Not Linked',
     status: 404,

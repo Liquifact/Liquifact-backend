@@ -15,6 +15,7 @@ const { ApiError, badRequest, notFound, conflict, unprocessable, sendProblem } =
 const { parseInvoiceQuery, queryInvoices, InvoiceQueryError } = require('../services/invoice-query');
 const { requireAdminToken } = require('../middleware/require-admin-token');
 const escrowReader = require('./escrow');
+const { decodeEscrow } = require('../stellar/escrow-decoder');
 const contractReader = require('../stellar/contract-reader');
 const { CreateInvoiceBody, FundInvoiceBodyShape, InvoiceIdParam } = require('../schemas');
 const { validate } = require('../middleware/validate');
@@ -741,7 +742,7 @@ function transitionAudit(req, res, action) {
   };
 }
 
-router.post('/:id/settle', mutatingLimiter, requireRole('admin'), idParam('invoice.settle'), (req, res) => {
+router.post('/:id/settle', mutatingLimiter, requireRole('admin'), idParam('invoice.settle'), async (req, res) => {
   const audit = transitionAudit(req, res, 'invoice.settle');
   const invoice = store.get(req.params.id);
   if (!invoice) {
@@ -755,12 +756,46 @@ router.post('/:id/settle', mutatingLimiter, requireRole('admin'), idParam('invoi
   if (!canTransition(invoice.status, ACTION.SETTLE)) {
     return audit.reject(409, `Invoice is ${invoice.status}; only funded invoices can be settled`, before);
   }
+
+  const { force, reason } = req.body || {};
+  const forceValid = force === true && typeof reason === 'string' && reason.trim() !== '';
+  let escrow;
+  if (invoice.escrowContractId) {
+    escrow = await readLinkedEscrowState(req, res, 'invoice.settle', invoice);
+    if (escrow === null) {
+      return; // 503 ESCROW_READ_FAILED already sent
+    }
+    if (escrow.status !== 'settled' && !forceValid) {
+      req.audit({
+        action: 'invoice.settle',
+        resourceType: 'invoice',
+        resourceId: invoice.id,
+        outcome: 'rejected',
+        statusCode: 409,
+        metadata: { code: 'ESCROW_STATE_MISMATCH', escrowStatus: escrow.status },
+      });
+      return sendProblem(req, res, 'ESCROW_STATE_MISMATCH', {
+        status: 409,
+        detail: `Linked escrow is ${escrow.status}; invoice cannot be settled until the escrow is settled on-chain`,
+        extra: { escrowStatus: escrow.status },
+      });
+    }
+  }
+
   const updated = store.settle(invoice);
   emitter.emit('invoice.settled', presentInvoice(updated));
-  return audit.success(before, updated, { payouts: payoutTotals(store.listPayouts(updated.id)) });
+  const metadata = { payouts: payoutTotals(store.listPayouts(updated.id)) };
+  if (invoice.escrowContractId) {
+    metadata.escrowStatus = escrow.status;
+  }
+  if (forceValid) {
+    metadata.force = true;
+    metadata.reason = reason.trim();
+  }
+  return audit.success(before, updated, metadata);
 });
 
-router.post('/:id/cancel', mutatingLimiter, requireRole('sme', 'admin'), idParam('invoice.cancel'), (req, res) => {
+router.post('/:id/cancel', mutatingLimiter, requireRole('sme', 'admin'), idParam('invoice.cancel'), async (req, res) => {
   const audit = transitionAudit(req, res, 'invoice.cancel');
   const invoice = store.get(req.params.id);
   if (!invoice) {
@@ -778,10 +813,47 @@ router.post('/:id/cancel', mutatingLimiter, requireRole('sme', 'admin'), idParam
   if (!canTransition(invoice.status, ACTION.CANCEL)) {
     return audit.reject(409, `Invoice is ${invoice.status}; only open or funded invoices can be cancelled`, before);
   }
+
+  const { force, reason } = req.body || {};
+  const forceValid = force === true && typeof reason === 'string' && reason.trim() !== '';
+  let escrow;
+  if (invoice.escrowContractId) {
+    escrow = await readLinkedEscrowState(req, res, 'invoice.cancel', invoice);
+    if (escrow === null) {
+      return; // 503 ESCROW_READ_FAILED already sent
+    }
+    const fundedAmountMinor = BigInt(escrow.fundedAmount);
+    const onChainCancelled = escrow.status === 'cancelled';
+    const openAndUnfunded = escrow.status === 'open' && fundedAmountMinor === 0n;
+    if (!onChainCancelled && !openAndUnfunded && !forceValid) {
+      req.audit({
+        action: 'invoice.cancel',
+        resourceType: 'invoice',
+        resourceId: invoice.id,
+        outcome: 'rejected',
+        statusCode: 409,
+        metadata: { code: 'ESCROW_STATE_MISMATCH', escrowStatus: escrow.status },
+      });
+      return sendProblem(req, res, 'ESCROW_STATE_MISMATCH', {
+        status: 409,
+        detail: `Linked escrow is ${escrow.status} (funded ${escrow.fundedAmountDecimal}); invoice cannot be cancelled until the escrow is cancelled on-chain`,
+        extra: { escrowStatus: escrow.status, fundedAmountDecimal: escrow.fundedAmountDecimal },
+      });
+    }
+  }
+
   const updated = store.cancel(invoice, { source: REFUND_SOURCE.API });
   emitter.emit('invoice.cancelled', presentInvoice(updated));
-  announceRefunds(present(updated), store.listRefundsByInvoice(updated.id), { emitter, audit: req.audit });
-  return audit.success(before, updated);
+  announceRefunds(presentInvoice(updated), store.listRefundsByInvoice(updated.id), { emitter, audit: req.audit });
+  const metadata = {};
+  if (invoice.escrowContractId) {
+    metadata.escrowStatus = escrow.status;
+  }
+  if (forceValid) {
+    metadata.force = true;
+    metadata.reason = reason.trim();
+  }
+  return audit.success(before, updated, metadata);
 });
 
 router.get('/:id/refunds', idParam(), (req, res) => {
@@ -904,6 +976,51 @@ function jsonSafe(value) {
 async function readEscrow(contractId) {
   const result = await escrowReader.readEscrowOnChain(contractId);
   return result ? result.native : result;
+}
+
+/**
+ * Reads `get_escrow` for `contractId` on-chain and decodes it into the typed
+ * `EscrowState` shape. Propagates RPC and decode failures to the caller.
+ *
+ * @param {string} contractId escrow contract id
+ * @returns {Promise<object>} decoded escrow state
+ */
+async function readEscrowState(contractId) {
+  const result = await escrowReader.readEscrowOnChain(contractId);
+  return decodeEscrow(result.native);
+}
+
+/**
+ * Reads and decodes this invoice's linked escrow. On any RPC or decode failure
+ * records a rejection audit and sends 503 ESCROW_READ_FAILED; returns null so
+ * callers can short-circuit without sending a second response.
+ *
+ * @param {import('express').Request} req request carrying `req.audit`
+ * @param {import('express').Response} res response
+ * @param {string} action audit action, e.g. 'invoice.settle' or 'invoice.cancel'
+ * @param {object} invoice linked invoice record
+ * @returns {Promise<object|null>} decoded escrow state, or null when a 503 was sent
+ */
+async function readLinkedEscrowState(req, res, action, invoice) {
+  let escrow;
+  try {
+    escrow = await readEscrowState(invoice.escrowContractId);
+  } catch {
+    req.audit({
+      action,
+      resourceType: 'invoice',
+      resourceId: invoice.id,
+      outcome: 'rejected',
+      statusCode: 503,
+      metadata: { code: 'ESCROW_READ_FAILED' },
+    });
+    sendProblem(req, res, 'ESCROW_READ_FAILED', {
+      status: 503,
+      detail: 'Linked escrow could not be read from Soroban RPC',
+    });
+    return null;
+  }
+  return escrow;
 }
 
 router.post('/:id/escrow', requireAdminToken, mutatingLimiter, idParam(), async (req, res) => {

@@ -227,6 +227,25 @@ In `GET /api/investors/:address/portfolio`, positions in cancelled invoices carr
 | `invoice.refund.record` | A refund is created (actor is the API key id, or `indexer` for chain events) |
 | `invoice.refund.complete` | A completion is accepted or rejected |
 
+## Escrow State Verification on Settle and Cancel
+
+When an invoice is linked to an escrow contract (`escrowContractId` is set), `POST /api/invoices/:id/settle` and `POST /api/invoices/:id/cancel` verify the on-chain escrow state before transitioning:
+
+- **Settle** requires the escrow to be `settled` on-chain. A funded invoice whose escrow is still `funded` (or any other non-settled state) returns `409 ESCROW_STATE_MISMATCH` with the on-chain status in the response.
+- **Cancel** requires the escrow to be `cancelled` on-chain, or `open` with a zero funded amount. Otherwise it returns `409 ESCROW_STATE_MISMATCH` with the on-chain status.
+- Invoices that are **not linked** to an escrow contract keep their current behaviour and are not subject to the on-chain check.
+- If the Soroban RPC read fails, the endpoint returns `503 ESCROW_READ_FAILED`; raw RPC details are never returned to the client.
+
+### Admin override
+
+An admin (and, for cancel, the invoice's SME owner) may bypass the on-chain check by sending:
+
+```json
+{ "force": true, "reason": "..." }
+```
+
+The `reason` is required when `force` is true. Every override is audited as `invoice.settle` or `invoice.cancel` with `force: true`, the reason, and the observed on-chain escrow status, so the bypass is fully traceable.
+
 ## PATCH Field Validation
 
 `PATCH /v1/invoices/:id` enforces **strict field-level validation** via the
