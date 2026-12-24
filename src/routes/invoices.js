@@ -37,7 +37,7 @@ router.use(auditContext());
  * @returns {string} quoted strong ETag
  */
 function etagFor(invoice) {
-  return `"${invoice.id}-v${invoice.version}"`;
+  return `"${invoice.id}-v${invoice.version || 0}"`;
 }
 
 /**
@@ -1102,7 +1102,7 @@ router.get('/:id/escrow', idParam(), async (req, res) => {
   }
   try {
     const escrow = await readEscrow(invoice.escrowContractId);
-    emitter.emit('invoice.escrow_linked', present(invoice));
+    emitter.emit('invoice.escrow_linked', presentInvoice(invoice));
     return res.json({ contractId: invoice.escrowContractId, escrow: jsonSafe(escrow) });
   } catch {
     // Do not expose details from the upstream RPC exception.
