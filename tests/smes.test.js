@@ -779,3 +779,60 @@ describe('SME registration idempotency (#1632)', () => {
     expect(operation.responses['422'].content['application/problem+json']).toBeDefined();
   });
 });
+
+describe('SME persistence across JsonFileAdapter reload', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { JsonFileAdapter } = require('../src/data/json-file-adapter');
+  const { getSme, updateSmeReview } = require('../src/data/smes');
+
+  let tmpDir;
+  let tmpFile;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'liquifact-smes-'));
+    tmpFile = path.join(tmpDir, 'data.json');
+  });
+
+  afterEach(() => {
+    store.resetAdapter();
+    if (fs.existsSync(tmpDir)) {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test('SME records, review history, and duplicate detection survive adapter reload', async () => {
+    const adapter1 = new JsonFileAdapter({ filePath: tmpFile });
+    store.setAdapter(adapter1);
+
+    const created = createSme(validSme);
+    updateSmeReview(created.id, 'verified', {
+      decision: 'verify',
+      note: 'Persisted KYB check',
+      reviewedAt: '2026-12-01T00:00:00.000Z',
+    });
+    await store.flush();
+
+    const adapter2 = new JsonFileAdapter({ filePath: tmpFile });
+    store.setAdapter(adapter2);
+
+    const reloaded = getSme(created.id);
+    expect(reloaded).toMatchObject({
+      id: created.id,
+      legalName: validSme.legalName,
+      status: 'verified',
+      reviewHistory: [
+        { decision: 'verify', note: 'Persisted KYB check', reviewedAt: '2026-12-01T00:00:00.000Z' },
+      ],
+    });
+
+    expect(() =>
+      createSme({ ...validSme, stellarAddress: OTHER_ADDRESS }),
+    ).toThrow(expect.objectContaining({ code: 'SME_DUPLICATE' }));
+
+    expect(() =>
+      createSme({ ...validSme, registrationNumber: 'unique-after-reload' }),
+    ).toThrow(expect.objectContaining({ code: 'SME_DUPLICATE' }));
+  });
+});

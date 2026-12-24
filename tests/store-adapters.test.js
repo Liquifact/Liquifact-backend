@@ -17,6 +17,7 @@ const { MemoryAdapter, DuplicateInvoiceError } = require('../src/data/memory-ada
 const { JsonFileAdapter } = require('../src/data/json-file-adapter');
 const store = require('../src/data/store');
 const contributions = require('../src/data/contributions');
+const smes = require('../src/data/smes');
 
 function runContractSuite(adapterName, createAdapter) {
   describe(`Contract Suite: ${adapterName}`, () => {
@@ -173,6 +174,120 @@ function runContractSuite(adapterName, createAdapter) {
       // Already linked to different contract
       const contractB = 'CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB';
       expect(adapter.linkEscrow(inv, contractB)).toBe('ALREADY_LINKED');
+    });
+
+    test('creates, retrieves, lists, and reviews SMEs with detached copies', () => {
+      const smeA = adapter.createSme({
+        legalName: 'Alpha Exports Ltd',
+        registrationNumber: 'REG-100',
+        country: 'GB',
+        stellarAddress: 'GA7TXEBMEPQCLHIYCWDN7RKAO5IMRD2UV7O7TZXMEW6VZUMEXNR4XBB5',
+        contactEmail: 'alpha@exports.test',
+      });
+      const smeB = adapter.createSme({
+        legalName: 'Beta Imports Ltd',
+        registrationNumber: 'REG-200',
+        country: 'US',
+        stellarAddress: 'GBTUJNOF2WAAUPKCJHBB76ID5HGN6KMTUG43F3Z344T7QRTP7B7TVPVC',
+        contactEmail: 'beta@imports.test',
+      });
+
+      expect(smeA.id).toMatch(/^SME_/);
+      expect(smeA.status).toBe('pending');
+      expect(smeA.reviewHistory).toEqual([]);
+      expect(adapter.getSme('SME_missing')).toBeNull();
+
+      // Mutating returned copy must not leak into adapter state
+      smeA.legalName = 'Mutated';
+      smeA.reviewHistory.push({ decision: 'tampered' });
+      const fetched = adapter.getSme(smeA.id);
+      expect(fetched.legalName).toBe('Alpha Exports Ltd');
+      expect(fetched.reviewHistory).toEqual([]);
+
+      const reviewEntry = {
+        decision: 'verify',
+        note: 'KYB approved',
+        reviewedAt: '2026-12-01T00:00:00.000Z',
+      };
+      const updated = adapter.updateSmeReview(smeA.id, 'verified', reviewEntry);
+      reviewEntry.note = 'Tampered after call';
+      expect(updated.status).toBe('verified');
+      expect(updated.reviewHistory).toEqual([
+        { decision: 'verify', note: 'KYB approved', reviewedAt: '2026-12-01T00:00:00.000Z' },
+      ]);
+      expect(adapter.updateSmeReview('SME_missing', 'verified', reviewEntry)).toBeNull();
+
+      const verified = adapter.listSmes({ status: 'verified' });
+      expect(verified.data).toHaveLength(1);
+      expect(verified.data[0].id).toBe(smeA.id);
+      expect(verified.nextCursor).toBeNull();
+
+      const page1 = adapter.listSmes({ limit: 1 });
+      expect(page1.data.map((s) => s.id)).toEqual([smeA.id]);
+      expect(page1.nextCursor).toBe(smeA.id);
+
+      const page2 = adapter.listSmes({ limit: 1, cursor: page1.nextCursor });
+      expect(page2.data.map((s) => s.id)).toEqual([smeB.id]);
+      expect(page2.nextCursor).toBeNull();
+
+      expect(() => adapter.listSmes({ cursor: 'SME_unknown' })).toThrow(
+        expect.objectContaining({ code: 'INVALID_CURSOR' }),
+      );
+    });
+
+    test('enforces SME registration and Stellar address uniqueness', () => {
+      adapter.createSme({
+        legalName: 'Unique Corp',
+        registrationNumber: 'ABC-123',
+        country: 'GB',
+        stellarAddress: 'GA7TXEBMEPQCLHIYCWDN7RKAO5IMRD2UV7O7TZXMEW6VZUMEXNR4XBB5',
+        contactEmail: 'unique@corp.test',
+      });
+
+      expect(() =>
+        adapter.createSme({
+          legalName: 'Dup Reg Corp',
+          registrationNumber: 'abc-123',
+          country: 'GB',
+          stellarAddress: 'GBTUJNOF2WAAUPKCJHBB76ID5HGN6KMTUG43F3Z344T7QRTP7B7TVPVC',
+          contactEmail: 'dup1@corp.test',
+        }),
+      ).toThrow(expect.objectContaining({ code: 'SME_DUPLICATE' }));
+
+      expect(() =>
+        adapter.createSme({
+          legalName: 'Dup Addr Corp',
+          registrationNumber: 'XYZ-999',
+          country: 'GB',
+          stellarAddress: 'GA7TXEBMEPQCLHIYCWDN7RKAO5IMRD2UV7O7TZXMEW6VZUMEXNR4XBB5',
+          contactEmail: 'dup2@corp.test',
+        }),
+      ).toThrow(expect.objectContaining({ code: 'SME_DUPLICATE' }));
+    });
+
+    test('resetSmes and reset clear SMEs and uniqueness indexes', () => {
+      const input = {
+        legalName: 'Resettable SME',
+        registrationNumber: 'RST-001',
+        country: 'GB',
+        stellarAddress: 'GA7TXEBMEPQCLHIYCWDN7RKAO5IMRD2UV7O7TZXMEW6VZUMEXNR4XBB5',
+        contactEmail: 'reset@sme.test',
+      };
+      const created = adapter.createSme(input);
+      const invoiceCountBefore = adapter.listInvoices().length;
+
+      adapter.resetSmes();
+      expect(adapter.getSme(created.id)).toBeNull();
+      expect(adapter.listSmes().data).toEqual([]);
+      expect(adapter.listInvoices()).toHaveLength(invoiceCountBefore);
+
+      const recreated = adapter.createSme(input);
+      expect(recreated.id).toMatch(/^SME_/);
+
+      adapter.reset();
+      expect(adapter.getSme(recreated.id)).toBeNull();
+      expect(adapter.listSmes().data).toEqual([]);
+      expect(adapter.createSme(input).id).toMatch(/^SME_/);
     });
   });
 }
@@ -387,25 +502,138 @@ describe('Storage Adapters', () => {
       const fileAdapter = new JsonFileAdapter({ filePath: tmpFile });
       store.setAdapter(fileAdapter);
 
-      const created = store.create({
-        sme: 'Facade SME',
-        smeAddress: 'GA7TXEBMEPQCLHIYCWDN7RKAO5IMRD2UV7O7TZXMEW6VZUMEXNR4XBB5',
-        debtor: 'Facade Debtor',
-        amount: 1500,
-        currency: 'USDC',
-        yieldBps: 500,
-        dueDate: '2027-05-01',
+      try {
+        const created = store.create({
+          sme: 'Facade SME',
+          smeAddress: 'GA7TXEBMEPQCLHIYCWDN7RKAO5IMRD2UV7O7TZXMEW6VZUMEXNR4XBB5',
+          debtor: 'Facade Debtor',
+          amount: 1500,
+          currency: 'USDC',
+          yieldBps: 500,
+          dueDate: '2027-05-01',
+        });
+
+        expect(store.get(created.id)).toBeDefined();
+
+        store.fund(created, 500, 'GB46PNGL3W2G66OWSPBQOWWJWMEKO34HBZDAYAIZOKNPAU7PAZW7QHEE');
+        expect(contributions.sumForInvoice(created.id)).toBe(5000000000n);
+
+        const createdSme = smes.createSme({
+          legalName: 'Facade SME Ltd',
+          registrationNumber: 'FAC-001',
+          country: 'GB',
+          stellarAddress: 'GA7TXEBMEPQCLHIYCWDN7RKAO5IMRD2UV7O7TZXMEW6VZUMEXNR4XBB5',
+          contactEmail: 'facade@sme.test',
+        });
+        smes.updateSmeReview(createdSme.id, 'verified', {
+          decision: 'verify',
+          note: 'Facade verified',
+          reviewedAt: '2026-12-01T12:00:00.000Z',
+        });
+
+        await store.flush();
+
+        const reloadedAdapter = new JsonFileAdapter({ filePath: tmpFile });
+        store.setAdapter(reloadedAdapter);
+        const reloadedSme = smes.getSme(createdSme.id);
+        expect(reloadedSme).toMatchObject({
+          id: createdSme.id,
+          status: 'verified',
+          reviewHistory: [{ decision: 'verify', note: 'Facade verified', reviewedAt: '2026-12-01T12:00:00.000Z' }],
+        });
+      } finally {
+        // Reset back to default memory adapter for other tests
+        store.resetAdapter();
+      }
+    });
+
+    test('SMEs and review history survive restarts and duplicate detection works after reload', async () => {
+      const adapter1 = new JsonFileAdapter({ filePath: tmpFile });
+      const created = adapter1.createSme({
+        legalName: 'Persisted KYB Ltd',
+        registrationNumber: 'KYB-42',
+        country: 'GB',
+        stellarAddress: 'GA7TXEBMEPQCLHIYCWDN7RKAO5IMRD2UV7O7TZXMEW6VZUMEXNR4XBB5',
+        contactEmail: 'kyb@persisted.test',
+      });
+      adapter1.updateSmeReview(created.id, 'verified', {
+        decision: 'verify',
+        note: 'Verified docs',
+        reviewedAt: '2026-12-01T10:00:00.000Z',
+      });
+      await adapter1.flush();
+
+      const raw = JSON.parse(fs.readFileSync(tmpFile, 'utf8'));
+      expect(raw.smes).toHaveLength(1);
+      expect(raw.smes[0].id).toBe(created.id);
+
+      const adapter2 = new JsonFileAdapter({ filePath: tmpFile });
+      const reloaded = adapter2.getSme(created.id);
+      expect(reloaded).toEqual({
+        ...created,
+        status: 'verified',
+        reviewHistory: [
+          { decision: 'verify', note: 'Verified docs', reviewedAt: '2026-12-01T10:00:00.000Z' },
+        ],
       });
 
-      expect(store.get(created.id)).toBeDefined();
+      // Duplicate registration (case-insensitive) and Stellar address are rejected after reload
+      expect(() =>
+        adapter2.createSme({
+          legalName: 'Dup Reg After Reload',
+          registrationNumber: 'kyb-42',
+          country: 'GB',
+          stellarAddress: 'GBTUJNOF2WAAUPKCJHBB76ID5HGN6KMTUG43F3Z344T7QRTP7B7TVPVC',
+          contactEmail: 'dup1@persisted.test',
+        }),
+      ).toThrow(expect.objectContaining({ code: 'SME_DUPLICATE' }));
 
-      store.fund(created, 500, 'GB46PNGL3W2G66OWSPBQOWWJWMEKO34HBZDAYAIZOKNPAU7PAZW7QHEE');
-      expect(contributions.sumForInvoice(created.id)).toBe(5000000000n);
+      expect(() =>
+        adapter2.createSme({
+          legalName: 'Dup Addr After Reload',
+          registrationNumber: 'KYB-999',
+          country: 'GB',
+          stellarAddress: 'GA7TXEBMEPQCLHIYCWDN7RKAO5IMRD2UV7O7TZXMEW6VZUMEXNR4XBB5',
+          contactEmail: 'dup2@persisted.test',
+        }),
+      ).toThrow(expect.objectContaining({ code: 'SME_DUPLICATE' }));
 
-      await store.flush();
+      // Additional review transitions persist across subsequent reloads
+      adapter2.updateSmeReview(created.id, 'suspended', {
+        decision: 'suspend',
+        note: 'Compliance hold',
+        reviewedAt: '2026-12-02T10:00:00.000Z',
+      });
+      await adapter2.flush();
 
-      // Reset back to default memory adapter for other tests
-      store.resetAdapter();
+      const adapter3 = new JsonFileAdapter({ filePath: tmpFile });
+      expect(adapter3.getSme(created.id).status).toBe('suspended');
+      expect(adapter3.getSme(created.id).reviewHistory).toHaveLength(2);
+    });
+
+    test('loads data files written before smes existed', async () => {
+      const adapter1 = new JsonFileAdapter({ filePath: tmpFile });
+      await adapter1.flush();
+      const { smes: persistedSmes, ...legacy } = JSON.parse(fs.readFileSync(tmpFile, 'utf8'));
+      expect(persistedSmes).toEqual([]);
+      legacy.invoices[0].sme = 'Legacy Pre-SME File';
+      fs.writeFileSync(tmpFile, JSON.stringify(legacy));
+
+      const adapter2 = new JsonFileAdapter({ filePath: tmpFile });
+      expect(adapter2.getInvoice('INV_0001').sme).toBe('Legacy Pre-SME File');
+      expect(adapter2.listSmes()).toEqual({ data: [], nextCursor: null });
+
+      const added = adapter2.createSme({
+        legalName: 'Post-Migration SME',
+        registrationNumber: 'MIG-001',
+        country: 'GB',
+        stellarAddress: 'GA7TXEBMEPQCLHIYCWDN7RKAO5IMRD2UV7O7TZXMEW6VZUMEXNR4XBB5',
+        contactEmail: 'mig@sme.test',
+      });
+      await adapter2.flush();
+
+      const adapter3 = new JsonFileAdapter({ filePath: tmpFile });
+      expect(adapter3.getSme(added.id)).toEqual(added);
     });
   });
 
