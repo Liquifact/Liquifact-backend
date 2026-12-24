@@ -20,7 +20,7 @@
  */
 
 const crypto = require('crypto');
-const { signForAttempt } = require('./signature');
+const { sign, signForAttempt } = require('./signature');
 const webhookStore = require('./store');
 const emitter = require('./emitter');
 const webhookQueue = require('./queue');
@@ -285,8 +285,7 @@ async function attempt(wh, rawBody, eventId, signatureHeader, meta = {}) {
  * @param {string} rawBody serialised event envelope
  * @returns {Promise<void>}
  */
-function executeDelivery(wh, deliveryRecord, rawBody) {
-function executeDelivery(wh, deliveryRecord, rawBody, signatureHeader, { skipCircuitBreaker = false } = {}) {
+function executeDelivery(wh, deliveryRecord, rawBody, _signatureHeader, { skipCircuitBreaker = false } = {}) {
   let attemptCount = 0;
   const isProbe = !skipCircuitBreaker && wh.status === 'half-open';
   return webhookQueue.enqueue({
@@ -295,8 +294,7 @@ function executeDelivery(wh, deliveryRecord, rawBody, signatureHeader, { skipCir
     task: async () => {
       attemptCount++;
       const { header: signatureHeader, timestamp: signedAt } = signForAttempt(wh.secret, rawBody);
-      const result = await module.exports.attempt(wh, rawBody, deliveryRecord.eventId, signatureHeader);
-      const result = await attempt(wh, rawBody, deliveryRecord.eventId, signatureHeader, {
+      const result = await module.exports.attempt(wh, rawBody, deliveryRecord.eventId, signatureHeader, {
         eventType: deliveryRecord.eventType,
         deliveryId: deliveryRecord.deliveryId,
         attempt: attemptCount,
@@ -392,7 +390,7 @@ function prepareDelivery(wh, { eventId, eventType, rawBody, replayedFrom }) {
   // Append initial record immediately so it's visible
   webhookStore.appendDelivery(wh.id, deliveryRecord);
 
-  return { deliveryRecord };
+  return { deliveryRecord, signatureHeader };
 }
 
 /**
@@ -510,12 +508,18 @@ function startListening() {
     return;
   }
   listening = true;
+  emitter.on('invoice.created', (invoice) => dispatch('invoice.created', invoice));
+  emitter.on('invoice.funding_received', (invoice) => dispatch('invoice.funding_received', invoice));
+  emitter.on('invoice.funded', (invoice) => dispatch('invoice.funded', invoice));
+  emitter.on('invoice.settled', (invoice) => dispatch('invoice.settled', invoice));
+  emitter.on('invoice.cancelled', (invoice) => dispatch('invoice.cancelled', invoice));
   emitter.on('invoice.escrow_linked', (invoice) => dispatch('invoice.escrow_linked', invoice));
   emitter.on('invoice.document_uploaded', (payload) => dispatch('invoice.document_uploaded', payload));
   emitter.on('sme.verified', (sme) => dispatch('sme.verified', sme));
   emitter.on('sme.rejected', (sme) => dispatch('sme.rejected', sme));
   emitter.on('sme.suspended', (sme) => dispatch('sme.suspended', sme));
   emitter.on('invoice.refund_recorded', (invoice) => dispatch('invoice.refund_recorded', invoice));
+  emitter.on(RECONCILIATION_DRIFT_EVENT, (invoice) =>
     dispatch(RECONCILIATION_DRIFT_EVENT, invoice));
   emitter.on('invoice.overdue', (invoice) => dispatch('invoice.overdue', invoice));
 }
