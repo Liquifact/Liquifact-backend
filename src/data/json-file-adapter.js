@@ -3,8 +3,7 @@
 /**
  * JSON File Storage Adapter.
  *
- * Persists invoices, contributions and refunds to a local JSON file with:
- * Persists invoices, contributions and payout allocations to a local JSON file with:
+ * Persists invoices, contributions, payout allocations, refunds and SMEs to a local JSON file with:
  *  - BigInt-safe string serialization for minor unit fields
  *  - Atomic write via temporary file rename (POSIX atomic replacement)
  *  - Debounced writes to prevent I/O thrashing under burst workloads
@@ -144,6 +143,13 @@ class JsonFileAdapter extends MemoryAdapter {
         return record;
       });
 
+      this.smes = (parsed.smes || []).map((sme) => ({
+        ...sme,
+        reviewHistory: Array.isArray(sme.reviewHistory)
+          ? sme.reviewHistory.map((entry) => ({ ...entry }))
+          : [],
+      }));
+
       this.rebuildIndexes();
     } catch {
       // If reading/parsing fails, initialize with clean seeds
@@ -176,7 +182,6 @@ class JsonFileAdapter extends MemoryAdapter {
     if (!this.filePath) {
       return;
     }
-      overdueNotifiedAt: inv.overdueNotifiedAt,
     const serializedInvoices = this.invoices.map(serializeInvoice);
 
     const serializedContributions = this.contributions.map((c) => ({
@@ -206,6 +211,13 @@ class JsonFileAdapter extends MemoryAdapter {
       amountMinor: r.amountMinor.toString(),
     }));
 
+    const serializedSmes = this.smes.map((sme) => ({
+      ...sme,
+      reviewHistory: Array.isArray(sme.reviewHistory)
+        ? sme.reviewHistory.map((entry) => ({ ...entry }))
+        : [],
+    }));
+
     const data = JSON.stringify(
       {
         schemaVersion: SCHEMA_VERSION,
@@ -213,6 +225,7 @@ class JsonFileAdapter extends MemoryAdapter {
         contributions: serializedContributions,
         payoutAllocations: serializedPayoutAllocations,
         refunds: serializedRefunds,
+        smes: serializedSmes,
       },
       null,
       2,

@@ -140,18 +140,19 @@ See `migrations/20260625000000_create_background_jobs.sql` for the full `backgro
 
 There is currently no dedicated test file for `src/workers/jobPersistence.js`. Coverage for the surrounding `JobQueue`/`BackgroundWorker` call sites should be checked in the existing worker/queue test suites before relying on this contract in new code.
 
-## Invoice and Contribution Storage Adapters (`DATA_FILE`)
+## Invoice, Contribution, and SME Storage Adapters (`DATA_FILE`)
 
-Liquifact supports modular storage backends for invoices and investor contributions via a repository adapter pattern (`src/data/store.js` facade):
+Liquifact supports modular storage backends for invoices, investor contributions, payout allocations, refunds, and SME KYB records via a repository adapter pattern (`src/data/store.js`, `src/data/contributions.js`, and `src/data/smes.js` facades over `src/data/adapter-registry.js`):
 
-- **MemoryAdapter (`src/data/memory-adapter.js`)**: Default in-memory store. Starts with demo invoices/contributions only when demo seeding is enabled; otherwise starts empty.
+- **MemoryAdapter (`src/data/memory-adapter.js`)**: Default in-memory store. Starts with demo invoices/contributions only when demo seeding is enabled; otherwise starts empty. SMEs always start empty and are cleared by `reset()` (or independently via `resetSmes()`).
 - **JsonFileAdapter (`src/data/json-file-adapter.js`)**: Enabled when `DATA_FILE` is set to a file path. Persists data as a JSON snapshot with:
-  - `schemaVersion` (currently `1`) at the top level; legacy files without `schemaVersion` are still accepted and loaded
+  - `schemaVersion` (currently `1`) at the top level; legacy files without `schemaVersion` or without newer collections (`payoutAllocations`, `refunds`, `smes`) are still accepted and loaded with empty defaults
   - Every enumerable invoice field (`createdBy`, `smeId`, `version`, `document`, `invoiceNumber`, status, contract link, timestamps, etc.), excluding the derived getters `amount`, `fundedAmount` and `onChain` which are recomputed on load
+  - SME records and their `reviewHistory` in a top-level `smes` array, preserving KYB status across restarts and serverless cold starts
   - Exact BigInt string encoding for 7-decimal minor units (`amountMinor`, `fundedAmountMinor`) and any other BigInt values
   - Atomic POSIX file replacement via temporary write and rename
   - Debounced writes to prevent file I/O contention during bursts
-  - Fast index reconstruction (exact and fuzzy duplicate indexes) on cold starts and reloads
+  - Fast index reconstruction (invoice exact/fuzzy duplicate indexes and SME registration/Stellar-address uniqueness indexes) on cold starts and reloads
   - New or unreadable files are initialized from `reset()`, which follows the demo seeding flag
 
 ### Demo seed data (`SEED_DEMO_DATA`)
