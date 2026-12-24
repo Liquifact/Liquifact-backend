@@ -333,3 +333,186 @@ describe('escrow allowlist gate on off-chain funding', () => {
     expect(quoteParams.some((p) => p.name === 'investor')).toBe(true);
   });
 });
+
+describe('on-chain escrow state check on settle and cancel (#1799)', () => {
+  beforeEach(() => {
+    store.reset();
+    auditLog.resetForTests();
+    process.env.ADMIN_API_TOKEN = token;
+    delete process.env.ALLOWLIST_CHECK;
+    read.mockResolvedValue({ native: escrowRecord() });
+  });
+  afterEach(() => {
+    delete process.env.ADMIN_API_TOKEN;
+    delete process.env.ALLOWLIST_CHECK;
+  });
+
+  /** A complete raw `get_escrow` record that `decodeEscrow` accepts. */
+  function escrowRecord(overrides = {}) {
+    return {
+      invoice_id: 'INV_0002',
+      admin: 'GA7TXEBMEPQCLHIYCWDN7RKAO5IMRD2UV7O7TZXMEW6VZUMEXNR4XBB5',
+      sme_address: 'GBNORTHWINDDEMOADDRESSXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX',
+      amount: '250000000000',
+      funding_target: '250000000000',
+      funded_amount: '0',
+      yield_bps: 650,
+      maturity: 1800132005,
+      status: 0,
+      ...overrides,
+    };
+  }
+
+  /** Fund INV_0002 to its face value so it reaches `funded` status. */
+  async function fundToFunded() {
+    await request(app)
+      .post('/api/invoices/INV_0002/fund')
+      .set(authHeader('investor'))
+      .send({ amount: 7000, investor: INVESTOR_A });
+  }
+
+  /** Link INV_0002 to CONTRACT_A using the default `escrowRecord()` mock (open escrow). */
+  async function linkEscrow() {
+    const res = await request(app).post(base).set(auth).send({ contractId: CONTRACT_A });
+    expect(res.status).toBe(200);
+  }
+
+  /** Set the on-chain escrow status code (0 open, 1 funded, 2 settled, 4 cancelled). */
+  function escrowStatus(code, fundedAmount = '0') {
+    read.mockResolvedValue({ native: escrowRecord({ status: code, funded_amount: fundedAmount }) });
+  }
+
+  test('unlinked invoice settles normally without any on-chain read', async () => {
+    await fundToFunded();
+    const res = await request(app).post('/api/invoices/INV_0002/settle').set(authHeader());
+    expect(res.status).toBe(200);
+    expect(store.get('INV_0002').status).toBe('settled');
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  test('unlinked invoice cancels normally without any on-chain read', async () => {
+    await fundToFunded();
+    const res = await request(app).post('/api/invoices/INV_0002/cancel').set(authHeader());
+    expect(res.status).toBe(200);
+    expect(store.get('INV_0002').status).toBe('cancelled');
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  test('settling a linked invoice whose escrow is still funded returns 409 ESCROW_STATE_MISMATCH', async () => {
+    await fundToFunded();
+    await linkEscrow();
+    escrowStatus(1); // funded on-chain
+
+    const res = await request(app).post('/api/invoices/INV_0002/settle').set(authHeader());
+    expect(res.status).toBe(409);
+    expect(res.headers['content-type']).toContain('application/problem+json');
+    expect(res.body.code).toBe('ESCROW_STATE_MISMATCH');
+    expect(res.body.escrowStatus).toBe('funded');
+    expect(store.get('INV_0002').status).toBe('funded');
+  });
+
+  test('settling after on-chain settlement succeeds', async () => {
+    await fundToFunded();
+    await linkEscrow();
+    escrowStatus(2); // settled on-chain
+
+    const res = await request(app).post('/api/invoices/INV_0002/settle').set(authHeader());
+    expect(res.status).toBe(200);
+    expect(store.get('INV_0002').status).toBe('settled');
+  });
+
+  test('force with reason succeeds and is audited with the on-chain status', async () => {
+    await fundToFunded();
+    await linkEscrow();
+    escrowStatus(1); // still funded on-chain, bypassed by force
+
+    const res = await request(app)
+      .post('/api/invoices/INV_0002/settle')
+      .set(authHeader())
+      .send({ force: true, reason: 'chain settlement delayed, investor needs funds' });
+    expect(res.status).toBe(200);
+    expect(store.get('INV_0002').status).toBe('settled');
+
+    const entries = auditLog.entries().filter((e) => e.action === 'invoice.settle' && e.resourceId === 'INV_0002');
+    const success = entries.find((e) => e.outcome === 'success');
+    expect(success).toBeDefined();
+    expect(success.metadata).toMatchObject({ force: true, reason: 'chain settlement delayed, investor needs funds', escrowStatus: 'funded' });
+  });
+
+  test('force without a reason is rejected', async () => {
+    await fundToFunded();
+    await linkEscrow();
+    escrowStatus(1);
+
+    const res = await request(app).post('/api/invoices/INV_0002/settle').set(authHeader()).send({ force: true });
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe('ESCROW_STATE_MISMATCH');
+    expect(store.get('INV_0002').status).toBe('funded');
+  });
+
+  test('cancelling a linked invoice whose escrow is funded returns 409 ESCROW_STATE_MISMATCH', async () => {
+    await fundToFunded();
+    await linkEscrow();
+    escrowStatus(1, '1000000000'); // funded on-chain with funds
+
+    const res = await request(app).post('/api/invoices/INV_0002/cancel').set(authHeader());
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe('ESCROW_STATE_MISMATCH');
+    expect(store.get('INV_0002').status).toBe('funded');
+  });
+
+  test('cancelling when the escrow is open with zero funded amount succeeds', async () => {
+    await fundToFunded();
+    await linkEscrow();
+    escrowStatus(0, '0'); // open and unfunded on-chain
+
+    const res = await request(app).post('/api/invoices/INV_0002/cancel').set(authHeader());
+    expect(res.status).toBe(200);
+    expect(store.get('INV_0002').status).toBe('cancelled');
+  });
+
+  test('cancelling when the escrow is already cancelled on-chain succeeds', async () => {
+    await fundToFunded();
+    await linkEscrow();
+    escrowStatus(4, '0'); // cancelled on-chain
+
+    const res = await request(app).post('/api/invoices/INV_0002/cancel').set(authHeader());
+    expect(res.status).toBe(200);
+    expect(store.get('INV_0002').status).toBe('cancelled');
+  });
+
+  test('RPC failure on settle returns 503 ESCROW_READ_FAILED', async () => {
+    await fundToFunded();
+    await linkEscrow();
+    read.mockRejectedValueOnce(new Error('RPC down'));
+
+    const res = await request(app).post('/api/invoices/INV_0002/settle').set(authHeader());
+    expect(res.status).toBe(503);
+    expect(res.headers['content-type']).toContain('application/problem+json');
+    expect(res.body.code).toBe('ESCROW_READ_FAILED');
+    expect(store.get('INV_0002').status).toBe('funded');
+  });
+
+  test('RPC failure on cancel returns 503 ESCROW_READ_FAILED', async () => {
+    await fundToFunded();
+    await linkEscrow();
+    read.mockRejectedValueOnce(new Error('RPC down'));
+
+    const res = await request(app).post('/api/invoices/INV_0002/cancel').set(authHeader());
+    expect(res.status).toBe(503);
+    expect(res.body.code).toBe('ESCROW_READ_FAILED');
+    expect(store.get('INV_0002').status).toBe('funded');
+  });
+
+  test('OpenAPI documents 409 and 503 on settle and cancel', async () => {
+    const res = await request(app).get('/openapi.json');
+    const settle = res.body.paths['/api/invoices/{id}/settle'].post;
+    const cancel = res.body.paths['/api/invoices/{id}/cancel'].post;
+    expect(settle.responses['409']).toBeDefined();
+    expect(settle.responses['503']).toBeDefined();
+    expect(cancel.responses['409']).toBeDefined();
+    expect(cancel.responses['503']).toBeDefined();
+    expect(settle.requestBody).toBeDefined();
+    expect(cancel.requestBody).toBeDefined();
+  });
+});
