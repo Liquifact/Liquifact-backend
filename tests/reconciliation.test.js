@@ -2,11 +2,16 @@
 
 const { authHeader } = require('./helpers/auth');
 const request = require('supertest');
+const { Address, Keypair, rpc, StrKey, xdr } = require('@stellar/stellar-sdk');
 const app = require('../src/app');
 const store = require('../src/data/store');
-const { reconcileInvoice, toStroops } = require('../src/services/reconciliation');
+const contributions = require('../src/data/contributions');
+const { reconcileInvoice, reconcileInvestors, toStroops } = require('../src/services/reconciliation');
 const { DEPLOY_SNAPSHOT } = require('../src/routes/escrow');
+const contractReader = require('../src/stellar/contract-reader');
 const config = require('../src/config');
+const logger = require('../src/logger');
+const reconciliationRoute = require('../src/routes/reconciliation');
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -132,6 +137,46 @@ describe('reconcileInvoice — pure function', () => {
 
 });
 
+describe('reconcileInvestors — per-investor comparison', () => {
+  test('detects swapped investor amounts when the invoice total still matches', async () => {
+    const invoice = { ...syncedInvoice(), escrowContractId: 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC' };
+    const investorA = 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF';
+    const investorB = 'GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBWHF';
+    const rows = [
+      { invoiceId: invoice.id, investor: investorA, amountMinor: 6000000n },
+      { invoiceId: invoice.id, investor: investorA, amountMinor: 4000000n },
+      { invoiceId: invoice.id, investor: investorB, amountMinor: 20000000n },
+    ];
+    const actualByInvestor = new Map([
+      [investorA, '20000000'],
+      [investorB, '10000000'],
+    ]);
+    const readContribution = jest.fn(async (_contractId, investor) => actualByInvestor.get(investor));
+
+    const mismatches = await reconcileInvestors(invoice, rows, readContribution);
+
+    expect(readContribution).toHaveBeenCalledTimes(2);
+    expect(readContribution).toHaveBeenCalledWith(invoice.escrowContractId, investorA);
+    expect(readContribution).toHaveBeenCalledWith(invoice.escrowContractId, investorB);
+    expect(mismatches).toEqual([
+      {
+        field: 'investorContribution',
+        investor: investorA,
+        expected: '10000000',
+        actual: '20000000',
+        severity: 'critical',
+      },
+      {
+        field: 'investorContribution',
+        investor: investorB,
+        expected: '20000000',
+        actual: '10000000',
+        severity: 'critical',
+      },
+    ]);
+  });
+});
+
 // ---------------------------------------------------------------------------
 // HTTP integration tests (RPC mocked via jest.mock)
 // ---------------------------------------------------------------------------
@@ -153,15 +198,18 @@ jest.mock('../src/routes/escrow', () => {
 const escrowRoute = require('../src/routes/escrow');
 
 describe('GET /api/reconciliation', () => {
+  let investorRead;
 
   beforeEach(() => {
     store.reset();
     // Default: return the deploy snapshot (in-sync).
     escrowRoute.readEscrowOnChain.mockResolvedValue({ native: { ...DEPLOY_SNAPSHOT }, latestLedger: 123456 });
+    investorRead = jest.spyOn(contractReader, 'simulateRead').mockResolvedValue('0');
   });
 
   afterEach(() => {
     jest.clearAllMocks();
+    investorRead.mockRestore();
   });
 
   test('fund INV_0001 off-chain then GET /api/reconciliation/INV_0001 reports fundedAmount drift', async () => {
@@ -181,6 +229,7 @@ describe('GET /api/reconciliation', () => {
   });
 
   test('RPC failure → invoice reported as error, overall endpoint still 200', async () => {
+    const errorSpy = jest.spyOn(logger, 'error').mockImplementation(() => {});
     escrowRoute.readEscrowOnChain.mockRejectedValue(new Error('simulated RPC timeout'));
 
     const res = await request(app).get('/api/reconciliation');
@@ -190,7 +239,91 @@ describe('GET /api/reconciliation', () => {
     const errResult = res.body.results.find((r) => r.status === 'error');
     expect(errResult).toBeDefined();
     expect(errResult.code).toBe('RPC_ERROR');
-    expect(errResult.detail).toMatch(/simulated RPC timeout/);
+    expect(errResult.detail).toBe('RPC_ERROR');
+    expect(JSON.stringify(res.body)).not.toContain('simulated RPC timeout');
+    errorSpy.mockRestore();
+  });
+
+  describe('RPC failure handling', () => {
+    const RAW_MESSAGE = 'connect ECONNREFUSED 10.0.0.7:8000 (secret-rpc.internal)';
+    let errorSpy;
+
+    beforeEach(() => {
+      errorSpy = jest.spyOn(logger, 'error').mockImplementation(() => {});
+    });
+
+    afterEach(() => {
+      errorSpy.mockRestore();
+    });
+
+    test('GET /api/reconciliation result never contains the raw RPC message', async () => {
+      escrowRoute.readEscrowOnChain.mockRejectedValue(new Error(RAW_MESSAGE));
+
+      const res = await request(app).get('/api/reconciliation');
+      expect(res.status).toBe(200);
+      const errResult = res.body.results.find((r) => r.status === 'error');
+      expect(errResult).toBeDefined();
+      expect(errResult.code).toBe('RPC_ERROR');
+      expect(errResult.detail).toBe('RPC_ERROR');
+      expect(JSON.stringify(res.body)).not.toContain(RAW_MESSAGE);
+      expect(JSON.stringify(res.body)).not.toContain('ECONNREFUSED');
+    });
+
+    test('GET /api/reconciliation/:invoiceId result never contains the raw RPC message', async () => {
+      escrowRoute.readEscrowOnChain.mockRejectedValue(new Error(RAW_MESSAGE));
+
+      const res = await request(app).get('/api/reconciliation/INV_0001');
+      expect(res.status).toBe(200);
+      expect(res.body.status).toBe('error');
+      expect(res.body.code).toBe('RPC_ERROR');
+      expect(res.body.detail).toBe('RPC_ERROR');
+      expect(JSON.stringify(res.body)).not.toContain(RAW_MESSAGE);
+    });
+
+    test('the raw RPC error is logged through the structured logger', async () => {
+      const rawError = new Error(RAW_MESSAGE);
+      escrowRoute.readEscrowOnChain.mockRejectedValue(rawError);
+
+      await request(app).get('/api/reconciliation/INV_0001');
+
+      expect(errorSpy).toHaveBeenCalledTimes(1);
+      const [message, meta] = errorSpy.mock.calls[0];
+      expect(message).toBe('Reconciliation escrow read failed');
+      expect(meta.err).toBe(rawError);
+      expect(meta.code).toBe('RPC_ERROR');
+      expect(meta.contractId).toBe(store.get('INV_0001').escrowContractId || config.contractId);
+    });
+
+    test('RPC timeout from readEscrowOnChain is reported as RPC_TIMEOUT', async () => {
+      escrowRoute.readEscrowOnChain.mockRejectedValue(new Error('RPC timeout'));
+
+      const res = await request(app).get('/api/reconciliation/INV_0001');
+      expect(res.status).toBe(200);
+      expect(res.body.status).toBe('error');
+      expect(res.body.detail).toBe('RPC_TIMEOUT');
+      expect(errorSpy.mock.calls[0][1].code).toBe('RPC_TIMEOUT');
+    });
+
+    test.each([
+      ['TIMEOUT code', Object.assign(new Error('upstream slow'), { code: 'TIMEOUT' })],
+      ['TimeoutError name', Object.assign(new Error('aborted'), { name: 'TimeoutError' })],
+    ])('%s is reported as RPC_TIMEOUT', async (_label, err) => {
+      escrowRoute.readEscrowOnChain.mockRejectedValue(err);
+
+      const res = await request(app).get('/api/reconciliation');
+      const errResult = res.body.results.find((r) => r.status === 'error');
+      expect(errResult.detail).toBe('RPC_TIMEOUT');
+      expect(JSON.stringify(res.body)).not.toContain(err.message);
+    });
+
+    test('non-Error rejection is reported as RPC_ERROR', async () => {
+      escrowRoute.readEscrowOnChain.mockRejectedValue('socket hang up');
+
+      const res = await request(app).get('/api/reconciliation/INV_0001');
+      expect(res.body.detail).toBe('RPC_ERROR');
+      expect(JSON.stringify(res.body)).not.toContain('socket hang up');
+      expect(errorSpy).toHaveBeenCalledTimes(1);
+    });
   });
 
   test('seed INV_0001 vs DEPLOY_SNAPSHOT is in_sync (proves unit conversion)', async () => {
@@ -201,6 +334,57 @@ describe('GET /api/reconciliation', () => {
     expect(res.body.status).toBe('in_sync');
     expect(res.body.mismatches).toHaveLength(0);
     expect(escrowRoute.readEscrowOnChain).toHaveBeenCalledWith(store.get('INV_0001').escrowContractId);
+    expect(investorRead).not.toHaveBeenCalled();
+  });
+
+  test('investors=true reports expected and actual stroops against the invoice contract', async () => {
+    const investor = Keypair.fromRawEd25519Seed(Buffer.alloc(32, 11)).publicKey();
+    contributions.record({ invoiceId: 'INV_0001', investor, amountMinor: 10000000n });
+    investorRead.mockResolvedValue('9000000');
+
+    const res = await request(app).get('/api/reconciliation/INV_0001?investors=true');
+
+    expect(res.status).toBe(200);
+    expect(res.body.status).toBe('drift');
+    expect(res.body.mismatches).toContainEqual({
+      field: 'investorContribution',
+      investor,
+      expected: '10000000',
+      actual: '9000000',
+      severity: 'critical',
+    });
+    expect(investorRead).toHaveBeenCalledWith(
+      'get_contribution',
+      [expect.anything()],
+      { contractId: store.get('INV_0001').escrowContractId, timeoutMs: 5000 },
+    );
+    expect(Address.fromScVal(investorRead.mock.calls[0][1][0]).toString()).toBe(investor);
+  });
+
+  test('scheduled reconciliation bounds concurrent investor reads to four', async () => {
+    for (let i = 1; i <= 8; i++) {
+      const investor = Keypair.fromRawEd25519Seed(Buffer.alloc(32, i + 20)).publicKey();
+      contributions.record({ invoiceId: 'INV_0001', investor, amountMinor: 1n });
+    }
+
+    let activeReads = 0;
+    let maxActiveReads = 0;
+    investorRead.mockImplementation(async () => {
+      activeReads++;
+      maxActiveReads = Math.max(maxActiveReads, activeReads);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      activeReads--;
+      return '0';
+    });
+
+    const res = await request(app).get('/api/reconciliation');
+
+    expect(res.status).toBe(200);
+    expect(investorRead).toHaveBeenCalledTimes(8);
+    expect(maxActiveReads).toBeGreaterThan(1);
+    expect(maxActiveReads).toBeLessThanOrEqual(4);
+    expect(res.body.results[0].status).toBe('drift');
+    expect(res.body.results[0].mismatches).toHaveLength(8);
   });
 
   test('passes each invoice contract id and calls once for invoices sharing a contract', async () => {
@@ -235,15 +419,25 @@ describe('GET /api/reconciliation', () => {
     expect(escrowRoute.readEscrowOnChain).toHaveBeenCalledWith(contractB);
   });
 
-  test('GET /api/reconciliation/INV_0002 → 409 NOT_ON_CHAIN (onChain: false)', async () => {
+  test('GET /api/reconciliation/INV_0002 → 409 problem+json NOT_ON_CHAIN (onChain: false)', async () => {
     const res = await request(app).get('/api/reconciliation/INV_0002');
     expect(res.status).toBe(409);
-    expect(res.body.error).toBe('NOT_ON_CHAIN');
+    expect(res.headers['content-type']).toMatch(/^application\/problem\+json/);
+    expect(res.body.code).toBe('NOT_ON_CHAIN');
+    expect(res.body.status).toBe(409);
+    expect(res.body.type).toMatch(/\/errors\/NOT_ON_CHAIN$/);
+    expect(res.body.instance).toBe('/api/reconciliation/INV_0002');
+    expect(escrowRoute.readEscrowOnChain).not.toHaveBeenCalled();
   });
 
-  test('GET /api/reconciliation/UNKNOWN → 404', async () => {
+  test('GET /api/reconciliation/UNKNOWN → 404 problem+json INVOICE_NOT_FOUND', async () => {
     const res = await request(app).get('/api/reconciliation/UNKNOWN');
     expect(res.status).toBe(404);
+    expect(res.headers['content-type']).toMatch(/^application\/problem\+json/);
+    expect(res.body.code).toBe('INVOICE_NOT_FOUND');
+    expect(res.body.status).toBe(404);
+    expect(res.body.type).toMatch(/\/errors\/INVOICE_NOT_FOUND$/);
+    expect(res.body.instance).toBe('/api/reconciliation/UNKNOWN');
   });
 
   test('GET /api/reconciliation returns summary with expected shape', async () => {
@@ -265,6 +459,38 @@ describe('GET /api/reconciliation', () => {
 
 });
 
+describe('GET /api/reconciliation/latest', () => {
+  const ADMIN_TOKEN = 'reconciliation-latest-admin-token';
+  let originalAdminToken;
+
+  beforeEach(() => {
+    originalAdminToken = process.env.ADMIN_API_TOKEN;
+    process.env.ADMIN_API_TOKEN = ADMIN_TOKEN;
+    reconciliationRoute.resetLatestReport();
+  });
+
+  afterEach(() => {
+    reconciliationRoute.resetLatestReport();
+    if (originalAdminToken === undefined) {
+      delete process.env.ADMIN_API_TOKEN;
+    } else {
+      process.env.ADMIN_API_TOKEN = originalAdminToken;
+    }
+  });
+
+  test('returns 404 problem+json RECONCILIATION_REPORT_NOT_FOUND when no report is cached', async () => {
+    const res = await request(app)
+      .get('/api/reconciliation/latest')
+      .set({ Authorization: `Bearer ${ADMIN_TOKEN}` });
+    expect(res.status).toBe(404);
+    expect(res.headers['content-type']).toMatch(/^application\/problem\+json/);
+    expect(res.body.code).toBe('RECONCILIATION_REPORT_NOT_FOUND');
+    expect(res.body.status).toBe(404);
+    expect(res.body.type).toMatch(/\/errors\/RECONCILIATION_REPORT_NOT_FOUND$/);
+    expect(res.body.instance).toBe('/api/reconciliation/latest');
+  });
+});
+
 // ---------------------------------------------------------------------------
 // OpenAPI schema assertions
 // ---------------------------------------------------------------------------
@@ -277,6 +503,23 @@ describe('GET /openapi.json — reconciliation paths and schemas', () => {
     const paths = Object.keys(res.body.paths);
     expect(paths).toContain('/api/reconciliation');
     expect(paths).toContain('/api/reconciliation/{invoiceId}');
+  });
+
+  describe('contract reader contract selection', () => {
+    test('simulateRead uses the supplied contractId', async () => {
+      const contractId = StrKey.encodeContract(Buffer.alloc(32, 99));
+      const simulate = jest.spyOn(rpc.Server.prototype, 'simulateTransaction').mockImplementation(async (transaction) => {
+        const contractAddress = transaction.operations[0].func._value.contractAddress().value();
+        expect(StrKey.encodeContract(contractAddress)).toBe(contractId);
+        return { result: { retval: xdr.ScVal.scvVoid() } };
+      });
+
+      try {
+        await expect(contractReader.simulateRead('get_contribution', [], { contractId })).resolves.toBeNull();
+      } finally {
+        simulate.mockRestore();
+      }
+    });
   });
 
   test('/api/reconciliation has 200 response with ReconciliationReport schema', async () => {
@@ -296,6 +539,26 @@ describe('GET /openapi.json — reconciliation paths and schemas', () => {
     expect(op.responses).toHaveProperty('200');
     expect(op.responses).toHaveProperty('404');
     expect(op.responses).toHaveProperty('409');
+  });
+
+  test('reconciliation 404/409 responses are documented as problem+json', async () => {
+    const res = await request(app).get('/openapi.json');
+    const byId = res.body.paths['/api/reconciliation/{invoiceId}'].get.responses;
+    const latest = res.body.paths['/api/reconciliation/latest'].get.responses;
+    for (const response of [byId['404'], byId['409'], latest['404']]) {
+      expect(response.content).toHaveProperty('application/problem+json');
+      expect(response.content).not.toHaveProperty('application/json');
+      expect(response.content['application/problem+json'].schema.$ref).toBe('#/components/schemas/Problem');
+    }
+    expect(byId['404'].description).toContain('INVOICE_NOT_FOUND');
+    expect(byId['409'].description).toContain('NOT_ON_CHAIN');
+    expect(latest['404'].description).toContain('RECONCILIATION_REPORT_NOT_FOUND');
+  });
+
+  test('ReconciliationResult.detail documents only short RPC codes', async () => {
+    const res = await request(app).get('/openapi.json');
+    const schema = res.body.paths['/api/reconciliation/{invoiceId}'].get.responses['200'].content['application/json'].schema;
+    expect(schema.properties.detail.enum).toEqual(['RPC_TIMEOUT', 'RPC_ERROR']);
   });
 
   test('ReconciliationResult schema includes mismatches array with severity enum', async () => {

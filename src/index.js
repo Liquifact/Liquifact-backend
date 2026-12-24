@@ -17,7 +17,13 @@ try {
 if (require.main === module) {
   const { createServer, installSignalHandlers } = require('./server');
   const server = createServer(app);
-  installSignalHandlers(server, { timeoutMs: config.shutdownTimeoutMs });
+  installSignalHandlers(server, {
+    timeoutMs: config.shutdownTimeoutMs,
+    onBeforeExit: [
+      () => require('./data/store').flush(),
+      () => require('./webhooks/deliver').drain(config.shutdownTimeoutMs),
+    ],
+  });
   server.listen(config.port, () => {
     console.log(`LiquiFact API listening on http://localhost:${config.port} (docs: /docs)`);
   });

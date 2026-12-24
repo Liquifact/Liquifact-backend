@@ -2,6 +2,7 @@
 
 const path = require('path');
 const express = require('express');
+const { mountRouter } = require('./utils/mountRouter');
 
 const DEFAULT_FRONTEND_URL = 'https://liquifact-frontend.vercel.app';
 const ASSET_CACHE = 'public, max-age=31536000, immutable';
@@ -73,7 +74,7 @@ function mountDocs(app, cfg) {
       (err) => err && next(),
     );
   });
-  app.use('/docs/assets', assets);
+  mountRouter(app, '/docs/assets', assets);
 
   app.get('/docs', (req, res) => {
     res.type('html').send(renderDocsHtml(cfg));

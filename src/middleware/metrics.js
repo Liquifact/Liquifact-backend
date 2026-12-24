@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('crypto');
+const config = require('../config');
 const { httpRequestsTotal, httpRequestDurationSeconds } = require('../metrics/registry');
 
 const digest = (text) => crypto.createHash('sha256').update(text).digest();
@@ -58,7 +59,7 @@ function metricsMiddleware(req, res, next) {
  * @param {import('express').NextFunction} next
  */
 function requireMetricsAuth(req, res, next) {
-  const expected = process.env.METRICS_TOKEN || process.env.ADMIN_API_TOKEN;
+  const expected = config.getMetricsToken();
   if (!expected) {
     res.status(503).json({
       error: 'Metrics endpoint is not configured',

@@ -1,5 +1,7 @@
 # Investor lock persistence
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 Investor lock records currently live in the in-memory `_lockStore` map inside
 `investorCommitment` service. Production deployments should persist locks to
 the database with the same `(invoiceId, funderAddress)` uniqueness guarantees

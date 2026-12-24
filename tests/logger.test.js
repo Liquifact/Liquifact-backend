@@ -80,8 +80,7 @@ describe('logger', () => {
   });
 
   describe('circular references', () => {
-    // TODO(ci): re-enable — logger emits the root circular meta as an object instead of the '[Circular]' placeholder
-    test.skip('does not throw on circular meta and emits a placeholder', () => {
+    test('does not throw on circular meta and emits a placeholder', () => {
       const logger = loadLogger('info');
       const meta = { name: 'loop' };
       meta.self = meta;
@@ -91,6 +90,18 @@ describe('logger', () => {
       const [entry] = parseWritten(stdoutSpy);
       expect(entry.name).toBe('loop');
       expect(entry.self).toBe('[Circular]');
+    });
+
+    test('emits a placeholder for a root self reference nested inside meta', () => {
+      const logger = loadLogger('info');
+      const meta = { name: 'loop', child: { label: 'child' } };
+      meta.child.parent = meta;
+
+      expect(() => logger.info('nested root cycle', meta)).not.toThrow();
+
+      const [entry] = parseWritten(stdoutSpy);
+      expect(entry.child.label).toBe('child');
+      expect(entry.child.parent).toBe('[Circular]');
     });
 
     test('handles deeper cycles without throwing', () => {
@@ -113,6 +124,60 @@ describe('logger', () => {
       const [entry] = parseWritten(stdoutSpy);
       expect(entry.first).toEqual({ x: 1 });
       expect(entry.second).toEqual({ x: 1 });
+    });
+  });
+
+  describe('global error handler (500 path)', () => {
+    function appWithThrowingRoute() {
+      const express = require('express');
+      const requestId = require('../src/middleware/request-id');
+      const realApp = require('../src/app');
+      const errorHandler = realApp.router.stack.find((layer) => layer.handle.length === 4).handle;
+
+      const testApp = express();
+      testApp.use(requestId);
+      testApp.get('/boom', () => {
+        throw new Error('boom');
+      });
+      testApp.use(errorHandler);
+      return testApp;
+    }
+
+    test('logs one JSON line with request id, method, route and serialized error', async () => {
+      const request = require('supertest');
+      const app = appWithThrowingRoute();
+
+      const res = await request(app).get('/boom?secret=1').set('X-Request-Id', 'req-500');
+
+      expect(res.status).toBe(500);
+      expect(res.body.requestId).toBe('req-500');
+      expect(stderrSpy).toHaveBeenCalledTimes(1);
+
+      const chunk = String(stderrSpy.mock.calls[0][0]);
+      const lines = chunk.trim().split('\n');
+      expect(lines).toHaveLength(1);
+      const entry = JSON.parse(lines[0]);
+      expect(entry).toMatchObject({
+        level: 'error',
+        requestId: 'req-500',
+        method: 'GET',
+        route: '/boom',
+        err: { name: 'Error', message: 'boom' },
+      });
+      expect(entry.message).toEqual(expect.any(String));
+      expect(entry.err.stack).toBeUndefined();
+    });
+
+    test('uses the generated request id when none is supplied', async () => {
+      const request = require('supertest');
+      const app = appWithThrowingRoute();
+
+      const res = await request(app).get('/boom');
+
+      expect(res.status).toBe(500);
+      expect(stderrSpy).toHaveBeenCalledTimes(1);
+      const entry = JSON.parse(String(stderrSpy.mock.calls[0][0]).trim());
+      expect(entry.requestId).toBe(res.headers['x-request-id']);
     });
   });
 
@@ -153,6 +218,69 @@ describe('logger', () => {
       logger.error('e');
 
       expect(parseWritten(stderrSpy).map((e) => e.level)).toEqual(['error']);
+    });
+  });
+
+  describe('metadata redaction', () => {
+    test('redacts authorization header and never prints the token value', () => {
+      const logger = loadLogger('info');
+      logger.info('x', { headers: { authorization: 'Bearer abc' } });
+
+      const raw = String(stdoutSpy.mock.calls[0][0]);
+      expect(raw).not.toContain('abc');
+
+      const [entry] = parseWritten(stdoutSpy);
+      expect(entry.headers.authorization).toBe('[REDACTED]');
+    });
+
+    test('redacts all credential-like keys case-insensitively at top level and nested depths', () => {
+      const logger = loadLogger('info');
+      logger.info('credentials', {
+        Authorization: 'Bearer top-secret',
+        'X-API-Key': 'k-123',
+        secret: 's-1',
+        token: 't-1',
+        password: 'p-1',
+        apiKey: 'ak-1',
+        cookie: 'sid=xyz',
+        nested: {
+          webhookSecret: 'whsec_999',
+          accessToken: 'jwt-value',
+          userPassword: 'pw',
+          APIKEY: 'ak-2',
+          'Set-Cookie': 'a=b',
+        },
+      });
+
+      const [entry] = parseWritten(stdoutSpy);
+      expect(entry.Authorization).toBe('[REDACTED]');
+      expect(entry['X-API-Key']).toBe('[REDACTED]');
+      expect(entry.secret).toBe('[REDACTED]');
+      expect(entry.token).toBe('[REDACTED]');
+      expect(entry.password).toBe('[REDACTED]');
+      expect(entry.apiKey).toBe('[REDACTED]');
+      expect(entry.cookie).toBe('[REDACTED]');
+      expect(entry.nested).toEqual({
+        webhookSecret: '[REDACTED]',
+        accessToken: '[REDACTED]',
+        userPassword: '[REDACTED]',
+        APIKEY: '[REDACTED]',
+        'Set-Cookie': '[REDACTED]',
+      });
+    });
+
+    test('preserves requestId and keyId', () => {
+      const logger = loadLogger('info');
+      logger.info('request', {
+        requestId: 'req-123',
+        keyId: 'key-456',
+        nested: { requestId: 'req-789', keyId: 'key-012' },
+      });
+
+      const [entry] = parseWritten(stdoutSpy);
+      expect(entry.requestId).toBe('req-123');
+      expect(entry.keyId).toBe('key-456');
+      expect(entry.nested).toEqual({ requestId: 'req-789', keyId: 'key-012' });
     });
   });
 });

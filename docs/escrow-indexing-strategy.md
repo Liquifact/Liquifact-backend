@@ -66,6 +66,13 @@ When an incoming event contains an invalid `contractId` or `txHash` identifier:
 - Instead of terminating the cycle, the error is caught at the batch loop level in `runEscrowIndexerCycle`. The cycle increments the skipped counter (`skipped`) and emits a warning log including the error message and event identifier.
 - The `escrow_indexer_events_skipped_total` Prometheus counter is incremented, and the remaining valid events in the batch are processed normally.
 
+## Event Amount Units (Stroops)
+
+On-chain Soroban `i128` amount fields are denominated in **stroops** (minor units, where 1 whole unit = $10^7$ stroops; for example, 100 XLM is `'1000000000'`).
+
+- `src/indexer/decode.js` (`coerceVal` / `scValToAmountString`) preserves `i128` values as raw integer strings in stroops without scaling or converting through IEEE 754 `Number`.
+- `src/services/chain-sync.js` parses `funded` event amounts with `BigInt` and passes minor units directly to `store.fund()`, preserving exact precision above `Number.MAX_SAFE_INTEGER` ($2^{53} - 1$). Non-integer or non-positive amounts are rejected as `malformedData`.
+
 ## Why This Over Captive Core
 - Lower operational overhead for current Express service footprint.
 - Faster delivery for production-ready MVP.
@@ -82,6 +89,93 @@ When an incoming event contains an invalid `contractId` or `txHash` identifier:
   (idempotent upserts on `event_id` and `invoice_id`).
 - No signing keys or secrets are logged; configuration comes from `.env`
   (`ESCROW_ADDR_BY_INVOICE`, `STELLAR_HORIZON_URL`) and deployment secrets.
+
+## Per-contract cursors (Soroban RPC indexer, #1793)
+
+`src/indexer/escrow-indexer.js` indexes the configured default contract plus
+every distinct `escrowContractId` linked to an invoice. Soroban RPC accepts at
+most five `contractIds` per `getEvents` filter, so the sorted contract ids are
+requested in chunks of five. Chunks are only a batching detail: **progress is
+stored per contract**, never per chunk.
+
+### Cursor keys
+
+| Key | Meaning |
+| --- | --- |
+| `contract:<contractId>` | The RPC paging token up to which that contract's events have been fully processed. The only key the indexer writes. |
+| `meta:cursor-model` | `per-contract-v1` once legacy cursors have been migrated. |
+| `__default__` (legacy) | Single-contract cursor written before #1793. Read once during migration. |
+| `chunk:<id>,<id>,…` (legacy) | Per-chunk cursor written before #1793. Read once during migration. |
+
+Before #1793 a chunk's cursor was keyed by the joined ids of its members.
+Linking one escrow reshuffles the sorted chunks, so every chunk got a new key
+and re-scanned from `INDEXER_START_LEDGER`; going from one contract to two
+abandoned the default cursor. Keying by contract id removes both problems.
+
+### Request start
+
+For each chunk the indexer reads every member's cursor and starts from the
+lowest position:
+
+- Every member has a cursor and they can be ordered: resume from the lowest
+  cursor (`request.cursor`).
+- Otherwise use `request.startLedger` = the lowest of each member's position:
+  the ledger encoded in its cursor (a paging token is `<toid>-<index>`, ledger
+  = `toid >> 32`), the ledger it was linked at (`escrowLinkedLedger` on the
+  invoice) for a contract with no cursor yet, or `INDEXER_START_LEDGER`.
+  `startLedger` is still clamped to the RPC's `oldestLedger`.
+
+Because the chunk starts at its slowest member, faster members see events they
+have already processed. Those events (id at or before the member's own cursor)
+are skipped before they reach the EventStore or chain-sync.
+
+### Advancing
+
+After each page the indexer advances, to the page's `cursor`, every member
+whose events in that page were all processed (persisted and applied, or
+quarantined as undecodable). A member's cursor never moves backwards. If
+persisting or applying one of a member's events throws, that member keeps its
+cursor, is skipped for the rest of the run, and is listed in the run result's
+`heldContracts`; the next run re-fetches from its cursor. An RPC error keeps
+every cursor advanced by earlier pages and leaves the rest unchanged.
+
+New contracts start from the ledger at which they were linked, or from
+`INDEXER_START_LEDGER` when the invoice does not record it. Existing contracts
+keep their cursors when a new contract is linked, whatever chunk they land in.
+
+### Migration from legacy keys
+
+On the first run (no `meta:cursor-model` marker) the indexer:
+
+1. Gives each contract listed in a `chunk:` key that key's cursor. A contract
+   found in several legacy chunk keys (left behind by earlier reshuffles) takes
+   the lowest, so no event is skipped.
+2. Gives the `__default__` cursor to the contract that owned it: the only
+   contract when one is indexed now; otherwise the configured default contract;
+   otherwise the single current contract that already has events in the store.
+   When the owner is still ambiguous the cursor is not inherited and a warning
+   is logged; that contract re-scans and dedupe drops what was already applied.
+3. Never overwrites an existing `contract:` cursor, then writes the marker so
+   migration does not run again.
+
+Legacy keys are left in place (read-only) so a rollback to the previous
+version still finds them. The run result's `migratedCursors` lists what was
+migrated.
+
+### No event is applied twice
+
+Re-scanned windows are deduplicated three times: the per-contract cursor filter
+above, the EventStore's idempotent append (an event id is stored once, and only
+a newly stored event is passed to chain-sync), and chain-sync's applied-id set.
+
+### Run result
+
+`runOnce` returns `cursors`, a map of every indexed contract id to its own
+cursor (`null` until its first page). `cursor` is that contract's cursor for a
+single-contract run, otherwise the lowest cursor across contracts (`null` when
+some contract has none). `failedChunks` entries are
+`{ cursorKey: 'chunk:<ids>', contractIds, error: 'RPC_ERROR' }`; `cursorKey` is
+kept as a chunk label for API compatibility and is no longer a store key.
 
 ## Failure and Recovery
 - Cursor is updated only after batch processing.
@@ -336,5 +430,8 @@ All metrics and health checks are tested in `tests/unit/escrowIndexer.metrics.te
 - Security validation (invalid input, feature flag parsing).
 - Integration with `/ready` and `/metrics` endpoints.
 - Vacuousness checks confirm conditions are correctly implemented.
+
+The per-contract cursor model and its migration are tested in
+`tests/unit/escrowIndexerNew.test.js` ("per-contract cursors (#1793)").
 
 See [Coverage Report](./Test-Coverage-Analysis.md) for full test coverage.

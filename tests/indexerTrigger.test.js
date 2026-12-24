@@ -122,6 +122,32 @@ describe('POST /api/internal/indexer/run — authentication', () => {
     expect(runOnce).toHaveBeenCalledTimes(1);
   });
 
+  test('returns 200 with the partial summary when some chunks fail', async () => {
+    process.env.CRON_SECRET = 'my-secret';
+    runOnce.mockResolvedValueOnce({
+      ingested: 2,
+      skipped: 0,
+      decodeFailures: 0,
+      cursor: 'cur-second',
+      cursors: {},
+      failedChunks: [{ cursorKey: 'chunk:CFIRST', error: 'RPC_ERROR' }],
+      contracts: ['CFIRST', 'CSECOND'],
+      latestLedger: 100,
+    });
+    const app = createApp();
+
+    const res = await request(app)
+      .post('/api/internal/indexer/run')
+      .set('Authorization', 'Bearer my-secret')
+      .send({});
+
+    expect(res.status).toBe(200);
+    expect(res.body.ingested).toBe(2);
+    expect(res.body.failedChunks).toEqual([
+      { cursorKey: 'chunk:CFIRST', error: 'RPC_ERROR' },
+    ]);
+  });
+
   test('passes maxPages from request body to runOnce', async () => {
     process.env.CRON_SECRET = 'my-secret';
     const app = createApp();
@@ -202,8 +228,15 @@ describe('POST /api/internal/indexer/run — authentication', () => {
         .send({});
 
       expect(res.status).toBe(500);
-      expect(res.body.status).toBe(500);
-      expect(res.body.detail).toMatch(/rpc down/);
+      expect(res.headers['content-type']).toMatch(/application\/problem\+json/);
+      expect(res.body).toMatchObject({
+        status: 500,
+        code: 'INDEXER_RUN_FAILED',
+        title: 'Indexer Run Failed',
+        detail: 'The indexer run failed unexpectedly.',
+      });
+      expect(res.body.type).toMatch(/\/INDEXER_RUN_FAILED$/);
+      expect(JSON.stringify(res.body)).not.toMatch(/rpc down/);
 
       expect(stderrSpy).toHaveBeenCalled();
       const parsed = JSON.parse(stderrLines[stderrLines.length - 1]);

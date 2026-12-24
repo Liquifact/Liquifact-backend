@@ -5,6 +5,7 @@ const request = require('supertest');
 const app = require('../src/app');
 const store = require('../src/data/store');
 const { createSme, resetSmes } = require('../src/data/smes');
+const { auditLog } = require('../src/audit/audit-log');
 
 const VALID_ADDRESS = 'GA7TXEBMEPQCLHIYCWDN7RKAO5IMRD2UV7O7TZXMEW6VZUMEXNR4XBB5';
 const OTHER_ADDRESS = 'GBTUJNOF2WAAUPKCJHBB76ID5HGN6KMTUG43F3Z344T7QRTP7B7TVPVC';
@@ -30,6 +31,7 @@ describe('SME onboarding and invoice verification (#1557)', () => {
   beforeEach(() => {
     resetSmes();
     store.reset();
+    auditLog.resetForTests();
     delete process.env.ADMIN_API_TOKEN;
     delete process.env.REQUIRE_SME_VERIFICATION;
   });
@@ -203,6 +205,7 @@ describe('SME onboarding and invoice verification (#1557)', () => {
     test('requires smeId', async () => {
       const response = await request(app).post('/api/invoices').set(authHeader()).send(validInvoice);
       expect(response.status).toBe(400);
+      expect(response.type).toBe('application/problem+json');
       expect(response.body.code).toBe('SME_ID_REQUIRED');
     });
 
@@ -217,6 +220,7 @@ describe('SME onboarding and invoice verification (#1557)', () => {
       for (const id of [pending.id, rejected.id, suspended.id]) {
         const response = await request(app).post('/api/invoices').set(authHeader()).send({ ...validInvoice, smeId: id });
         expect(response.status).toBe(403);
+        expect(response.type).toBe('application/problem+json');
         expect(response.body.code).toBe('SME_NOT_VERIFIED');
       }
       expect(store.list()).toHaveLength(4);
@@ -252,7 +256,58 @@ describe('SME onboarding and invoice verification (#1557)', () => {
     test('returns not found for an unknown smeId', async () => {
       const response = await request(app).post('/api/invoices').set(authHeader()).send({ ...validInvoice, smeId: 'SME_missing' });
       expect(response.status).toBe(404);
+      expect(response.type).toBe('application/problem+json');
       expect(response.body.code).toBe('SME_NOT_FOUND');
+    });
+  });
+
+  describe('funding invoices linked to suspended or rejected SMEs', () => {
+    const prepareInvoice = async (decision) => {
+      process.env.ADMIN_API_TOKEN = TOKEN;
+      const created = (await createRecord()).body.data;
+      if (decision === 'suspend') {
+        await review(created.id, 'verify');
+      }
+      const invoice = await request(app)
+        .post('/api/invoices')
+        .set(authHeader('sme'))
+        .send({ ...validInvoice, smeId: created.id });
+      expect(invoice.status).toBe(201);
+      expect((await review(created.id, decision)).status).toBe(200);
+      return invoice.body.data;
+    };
+
+    test.each(['suspend', 'reject'])('fund and quote reject a %s SME with SME_SUSPENDED', async (decision) => {
+      const invoice = await prepareInvoice(decision);
+      const fund = await request(app)
+        .post(`/api/invoices/${invoice.id}/fund`)
+        .set(authHeader('investor'))
+        .send({ amount: 10, investor: OTHER_ADDRESS });
+      expect(fund.status).toBe(409);
+      expect(fund.type).toMatch(/application\/problem\+json/);
+      expect(fund.body.code).toBe('SME_SUSPENDED');
+      expect(fund.body.status).toBe(409);
+      expect(auditLog.query({ action: 'invoice.fund', outcome: 'rejected' }).data).toEqual(
+        expect.arrayContaining([expect.objectContaining({
+          resourceId: invoice.id,
+          statusCode: 409,
+          metadata: expect.objectContaining({ error: 'SME_SUSPENDED' }),
+        })]),
+      );
+
+      const quote = await request(app).get(`/api/invoices/${invoice.id}/quote?amount=10`);
+      expect(quote.status).toBe(409);
+      expect(quote.type).toMatch(/application\/problem\+json/);
+      expect(quote.body.code).toBe('SME_SUSPENDED');
+    });
+
+    test('leaves invoices without smeId fundable', async () => {
+      await prepareInvoice('suspend');
+      const fund = await request(app)
+        .post('/api/invoices/INV_0001/fund')
+        .set(authHeader('investor'))
+        .send({ amount: 1, investor: OTHER_ADDRESS });
+      expect(fund.status).toBe(200);
     });
   });
 
@@ -490,6 +545,156 @@ describe('SME onboarding and invoice verification (#1557)', () => {
   });
 });
 
+describe('SME audit entries (#1748)', () => {
+  const PII_EMAIL = 'kyb-private-contact@acme.test';
+  const PII_REGISTRATION = 'REG-PRIVATE-98765';
+  const NOTE = 'Director background issue: private-note-pii@example.test';
+  const previousAdminToken = process.env.ADMIN_API_TOKEN;
+
+  const createRecord = (overrides = {}) => request(app).post('/api/smes').set(authHeader()).send({ ...validSme, ...overrides });
+  const review = (id, decision, note) =>
+    request(app).post(`/api/smes/${id}/review`).set('Authorization', `Bearer ${TOKEN}`).send({ decision, note });
+
+  beforeEach(() => {
+    resetSmes();
+    store.reset();
+    auditLog.resetForTests();
+    process.env.ADMIN_API_TOKEN = TOKEN;
+  });
+
+  afterAll(() => {
+    if (previousAdminToken === undefined) {
+      delete process.env.ADMIN_API_TOKEN;
+    } else {
+      process.env.ADMIN_API_TOKEN = previousAdminToken;
+    }
+  });
+
+  test('records a successful registration without storing PII', async () => {
+    const res = await createRecord({ contactEmail: PII_EMAIL, registrationNumber: PII_REGISTRATION });
+    expect(res.status).toBe(201);
+
+    const entries = auditLog.entries();
+    expect(entries).toHaveLength(1);
+    const [entry] = entries;
+    expect(entry).toMatchObject({
+      action: 'sme.create',
+      resourceType: 'sme',
+      resourceId: res.body.data.id,
+      actor: 'test-admin',
+      outcome: 'success',
+      statusCode: 201,
+      before: null,
+      after: { status: 'pending' },
+    });
+    expect(entry.after).toEqual({ status: 'pending' });
+    expect(JSON.stringify(entries)).not.toContain(PII_EMAIL);
+    expect(JSON.stringify(entries)).not.toContain(PII_REGISTRATION);
+    expect(auditLog.verify()).toEqual({ valid: true, entries: 1 });
+  });
+
+  test('records a duplicate registration as a rejected sme.create entry', async () => {
+    expect((await createRecord({ contactEmail: PII_EMAIL, registrationNumber: PII_REGISTRATION })).status).toBe(201);
+    const duplicate = await createRecord({
+      country: 'gb',
+      registrationNumber: PII_REGISTRATION.toLowerCase(),
+      stellarAddress: OTHER_ADDRESS,
+      contactEmail: PII_EMAIL,
+    });
+    expect(duplicate.status).toBe(409);
+    expect(duplicate.body.code).toBe('SME_DUPLICATE');
+
+    const entries = auditLog.entries();
+    expect(entries).toHaveLength(2);
+    expect(entries[1]).toMatchObject({
+      action: 'sme.create',
+      resourceType: 'sme',
+      resourceId: null,
+      outcome: 'rejected',
+      statusCode: 409,
+      metadata: { code: 'SME_DUPLICATE' },
+    });
+    expect(JSON.stringify(entries)).not.toContain(PII_EMAIL);
+    expect(JSON.stringify(entries)).not.toContain(PII_REGISTRATION);
+  });
+
+  test('records successful review transitions with before/after status, decision and note length only', async () => {
+    const created = await createRecord().then((res) => res.body.data);
+    const verified = await review(created.id, 'verify', NOTE);
+    expect(verified.status).toBe(200);
+    expect(verified.body.data.status).toBe('verified');
+
+    const entries = auditLog.entries();
+    expect(entries).toHaveLength(2);
+    const entry = entries[1];
+    expect(entry).toMatchObject({
+      action: 'sme.review',
+      resourceType: 'sme',
+      resourceId: created.id,
+      outcome: 'success',
+      statusCode: 200,
+      before: { status: 'pending' },
+      after: { status: 'verified' },
+      metadata: { decision: 'verify', noteLength: NOTE.length },
+    });
+    expect(entry.metadata.note).toBeUndefined();
+    expect(JSON.stringify(entry)).not.toContain(NOTE);
+    expect(JSON.stringify(entry)).not.toContain('private-note-pii@example.test');
+
+    const listed = await request(app)
+      .get('/api/audit?action=sme.review')
+      .set('Authorization', `Bearer ${TOKEN}`);
+    expect(listed.status).toBe(200);
+    expect(listed.body.count).toBe(1);
+    expect(listed.body.data[0]).toMatchObject({
+      action: 'sme.review',
+      resourceId: created.id,
+      before: { status: 'pending' },
+      after: { status: 'verified' },
+      metadata: { decision: 'verify', noteLength: NOTE.length },
+    });
+  });
+
+  test('records invalid review transitions as rejected with the existing status', async () => {
+    const created = await createRecord().then((res) => res.body.data);
+    const rejected = await review(created.id, 'suspend', NOTE);
+    expect(rejected.status).toBe(409);
+    expect(rejected.body.code).toBe('INVALID_TRANSITION');
+
+    const entries = auditLog.entries();
+    expect(entries).toHaveLength(2);
+    expect(entries[1]).toMatchObject({
+      action: 'sme.review',
+      resourceType: 'sme',
+      resourceId: created.id,
+      outcome: 'rejected',
+      statusCode: 409,
+      before: { status: 'pending' },
+      after: null,
+      metadata: { code: 'INVALID_TRANSITION', decision: 'suspend', noteLength: NOTE.length },
+    });
+    expect(JSON.stringify(entries[1])).not.toContain(NOTE);
+  });
+
+  test('records a review of a missing SME as rejected without losing the chain', async () => {
+    const missing = await review('SME_missing', 'verify', NOTE);
+    expect(missing.status).toBe(404);
+
+    const [entry] = auditLog.entries();
+    expect(entry).toMatchObject({
+      action: 'sme.review',
+      resourceType: 'sme',
+      resourceId: 'SME_missing',
+      outcome: 'rejected',
+      statusCode: 404,
+      before: null,
+      metadata: { code: 'SME_NOT_FOUND', decision: 'verify', noteLength: NOTE.length },
+    });
+    expect(JSON.stringify(entry)).not.toContain(NOTE);
+    expect(auditLog.verify()).toEqual({ valid: true, entries: 1 });
+  });
+});
+
 describe('SME registration idempotency (#1632)', () => {
   const idempotency = require('../src/middleware/idempotency');
 
@@ -572,5 +777,62 @@ describe('SME registration idempotency (#1632)', () => {
     expect(operation.responses['400']).toBeDefined();
     expect(operation.responses['409']).toBeDefined();
     expect(operation.responses['422'].content['application/problem+json']).toBeDefined();
+  });
+});
+
+describe('SME persistence across JsonFileAdapter reload', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { JsonFileAdapter } = require('../src/data/json-file-adapter');
+  const { getSme, updateSmeReview } = require('../src/data/smes');
+
+  let tmpDir;
+  let tmpFile;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'liquifact-smes-'));
+    tmpFile = path.join(tmpDir, 'data.json');
+  });
+
+  afterEach(() => {
+    store.resetAdapter();
+    if (fs.existsSync(tmpDir)) {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test('SME records, review history, and duplicate detection survive adapter reload', async () => {
+    const adapter1 = new JsonFileAdapter({ filePath: tmpFile });
+    store.setAdapter(adapter1);
+
+    const created = createSme(validSme);
+    updateSmeReview(created.id, 'verified', {
+      decision: 'verify',
+      note: 'Persisted KYB check',
+      reviewedAt: '2026-12-01T00:00:00.000Z',
+    });
+    await store.flush();
+
+    const adapter2 = new JsonFileAdapter({ filePath: tmpFile });
+    store.setAdapter(adapter2);
+
+    const reloaded = getSme(created.id);
+    expect(reloaded).toMatchObject({
+      id: created.id,
+      legalName: validSme.legalName,
+      status: 'verified',
+      reviewHistory: [
+        { decision: 'verify', note: 'Persisted KYB check', reviewedAt: '2026-12-01T00:00:00.000Z' },
+      ],
+    });
+
+    expect(() =>
+      createSme({ ...validSme, stellarAddress: OTHER_ADDRESS }),
+    ).toThrow(expect.objectContaining({ code: 'SME_DUPLICATE' }));
+
+    expect(() =>
+      createSme({ ...validSme, registrationNumber: 'unique-after-reload' }),
+    ).toThrow(expect.objectContaining({ code: 'SME_DUPLICATE' }));
   });
 });

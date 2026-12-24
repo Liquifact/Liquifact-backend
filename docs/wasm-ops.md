@@ -1,5 +1,7 @@
 # LiquifactEscrow Wasm Deployment Operations
 
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 Operational guide for detecting a new `LiquifactEscrow` wasm version on-chain
 and triggering a contract list refresh.
 
