@@ -80,8 +80,7 @@ describe('logger', () => {
   });
 
   describe('circular references', () => {
-    // TODO(ci): re-enable — logger emits the root circular meta as an object instead of the '[Circular]' placeholder
-    test.skip('does not throw on circular meta and emits a placeholder', () => {
+    test('does not throw on circular meta and emits a placeholder', () => {
       const logger = loadLogger('info');
       const meta = { name: 'loop' };
       meta.self = meta;
@@ -91,6 +90,18 @@ describe('logger', () => {
       const [entry] = parseWritten(stdoutSpy);
       expect(entry.name).toBe('loop');
       expect(entry.self).toBe('[Circular]');
+    });
+
+    test('emits a placeholder for a root self reference nested inside meta', () => {
+      const logger = loadLogger('info');
+      const meta = { name: 'loop', child: { label: 'child' } };
+      meta.child.parent = meta;
+
+      expect(() => logger.info('nested root cycle', meta)).not.toThrow();
+
+      const [entry] = parseWritten(stdoutSpy);
+      expect(entry.child.label).toBe('child');
+      expect(entry.child.parent).toBe('[Circular]');
     });
 
     test('handles deeper cycles without throwing', () => {
