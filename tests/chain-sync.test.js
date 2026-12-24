@@ -133,7 +133,6 @@ describe('chain-sync.applyEvents', () => {
   test('funded events emit presented payloads and target-reached does not duplicate invoice.funded', () => {
     const inv = linkInvoice('INV_0002');
     // Fund the remaining capacity (7000 units = 70000000000 stroops) to reach the target.
-      evt({ id: 'f-full', type: 'funded', data: { investor: 'G', amount: '70000000000' } }),
     const received = [];
     const funded = [];
     const receivedListener = (invoice) => received.push(invoice);

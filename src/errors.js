@@ -225,6 +225,16 @@ const ERROR_CATALOG = {
     status: 502,
     description: 'The Soroban RPC read operation failed.',
   },
+  NOT_ON_CHAIN: {
+    title: 'Invoice Not On Chain',
+    status: 409,
+    description: 'The invoice is not tracked on-chain, so it cannot be reconciled against escrow state.',
+  },
+  RECONCILIATION_REPORT_NOT_FOUND: {
+    title: 'Reconciliation Report Not Found',
+    status: 404,
+    description: 'No scheduled reconciliation report is available yet.',
+  },
   INVALID_CONTRACT_ID: {
     title: 'Invalid Contract ID',
     status: 400,

@@ -19,7 +19,6 @@ const config = require('../src/config');
 const { auditLog } = require('../src/audit/audit-log');
 const emitter = require('../src/webhooks/emitter');
 const { parseAmount } = require('../src/lib/money');
-const { auditLog } = require('../src/audit/audit-log');
 
 /** Authenticated POST helper (mutating routes require an API key). */
 const authedPost = (url) => request(app).post(url).set('authorization', `Bearer ${ADMIN_KEY}`);
