@@ -20,7 +20,7 @@
  */
 
 const crypto = require('crypto');
-const { signForAttempt } = require('./signature');
+const { sign, signForAttempt } = require('./signature');
 const webhookStore = require('./store');
 const emitter = require('./emitter');
 const webhookQueue = require('./queue');
@@ -390,7 +390,7 @@ function prepareDelivery(wh, { eventId, eventType, rawBody, replayedFrom }) {
   // Append initial record immediately so it's visible
   webhookStore.appendDelivery(wh.id, deliveryRecord);
 
-  return { deliveryRecord };
+  return { deliveryRecord, signatureHeader };
 }
 
 /**
@@ -508,6 +508,11 @@ function startListening() {
     return;
   }
   listening = true;
+  emitter.on('invoice.created', (invoice) => dispatch('invoice.created', invoice));
+  emitter.on('invoice.funding_received', (invoice) => dispatch('invoice.funding_received', invoice));
+  emitter.on('invoice.funded', (invoice) => dispatch('invoice.funded', invoice));
+  emitter.on('invoice.settled', (invoice) => dispatch('invoice.settled', invoice));
+  emitter.on('invoice.cancelled', (invoice) => dispatch('invoice.cancelled', invoice));
   emitter.on('invoice.escrow_linked', (invoice) => dispatch('invoice.escrow_linked', invoice));
   emitter.on('invoice.document_uploaded', (payload) => dispatch('invoice.document_uploaded', payload));
   emitter.on('sme.verified', (sme) => dispatch('sme.verified', sme));

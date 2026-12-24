@@ -768,16 +768,19 @@ describe('POST /api/webhooks/:id/rotate-secret', () => {
   });
 
   test('subscriptions accept the new event names', async () => {
-    const res = await request(app).post('/api/webhooks').send({
-      url: `http://127.0.0.1:${receiver.port}/hook`,
-      events: [
-        'invoice.escrow_linked',
-        'invoice.document_uploaded',
-        'sme.verified',
-        'sme.rejected',
-        'sme.suspended',
-      ],
-    });
+    const res = await request(app)
+      .post('/api/webhooks')
+      .set('Authorization', `Bearer ${ADMIN}`)
+      .send({
+        url: 'http://localhost:9999/hook',
+        events: [
+          'invoice.escrow_linked',
+          'invoice.document_uploaded',
+          'sme.verified',
+          'sme.rejected',
+          'sme.suspended',
+        ],
+      });
     expect(res.status).toBe(201); // or whatever create returns
     expect(res.body.data.events).toEqual(expect.arrayContaining([
       'invoice.escrow_linked',
@@ -803,8 +806,8 @@ describe('POST /api/webhooks/:id/ping', () => {
     process.env.ADMIN_API_TOKEN = ADMIN;
   });
   afterAll(() => {
-    if (originalAdminToken === undefined) delete process.env.ADMIN_API_TOKEN;
-    else process.env.ADMIN_API_TOKEN = originalAdminToken;
+    if (originalAdminToken === undefined) { delete process.env.ADMIN_API_TOKEN; }
+    else { process.env.ADMIN_API_TOKEN = originalAdminToken; }
   });
   beforeEach(() => webhookStore.reset());
 
@@ -1032,5 +1035,315 @@ describe('PATCH /api/webhooks/:id', () => {
       .patch('/api/webhooks/wh_x')
       .send({ events: ['invoice.created'] });
     expect([401, 403, 503]).toContain(res.status);
+  });
+});
+
+// ===========================================================================
+// File-backed webhook store persistence (WEBHOOKS_FILE)
+// ===========================================================================
+
+describe('file-backed webhook store (WEBHOOKS_FILE)', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { createFileStore } = require('../src/webhooks/file-store');
+  const { loadConfig, ConfigError } = require('../src/config');
+
+  let tmpDir;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'liquifact-webhooks-'));
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  test('loadConfig parses WEBHOOKS_FILE and WEBHOOK_RAW_BODY_MAX_AGE_MS', () => {
+    expect(loadConfig({}).webhooksFile).toBeNull();
+    expect(loadConfig({}).webhookRawBodyMaxAgeMs).toBe(86400000);
+    expect(loadConfig({ WEBHOOKS_FILE: '  /tmp/hooks.json  ' }).webhooksFile).toBe('/tmp/hooks.json');
+    expect(loadConfig({ WEBHOOK_RAW_BODY_MAX_AGE_MS: '0' }).webhookRawBodyMaxAgeMs).toBe(0);
+    expect(loadConfig({ WEBHOOK_RAW_BODY_MAX_AGE_MS: '60000' }).webhookRawBodyMaxAgeMs).toBe(60000);
+
+    expect(() => loadConfig({ WEBHOOKS_FILE: '   ' })).toThrow(ConfigError);
+    expect(() => loadConfig({ WEBHOOKS_FILE: 'bad\0path.json' })).toThrow(ConfigError);
+    expect(() => loadConfig({ WEBHOOK_RAW_BODY_MAX_AGE_MS: '-1' })).toThrow(ConfigError);
+    expect(() => loadConfig({ WEBHOOK_RAW_BODY_MAX_AGE_MS: 'abc' })).toThrow(ConfigError);
+  });
+
+  test('subscriptions and secrets (including rotation state) survive a reload when WEBHOOKS_FILE is set', () => {
+    const filePath = path.join(tmpDir, 'webhooks.json');
+    const store1 = createFileStore({ filePath });
+
+    const created = store1.createWebhook({
+      url: 'https://example.com/hook',
+      pinnedUrl: 'https://93.184.216.34/hook',
+      host: 'example.com',
+      events: ['invoice.created', 'invoice.settled'],
+    });
+    const rotated = store1.rotateSecret(created.id, 600);
+
+    // Reload from disk in a brand-new store instance
+    const store2 = createFileStore({ filePath });
+    expect(store2.countWebhooks()).toBe(1);
+
+    const pub = store2.getWebhook(created.id);
+    expect(pub).toMatchObject({
+      id: created.id,
+      url: 'https://example.com/hook',
+      events: ['invoice.created', 'invoice.settled'],
+      status: 'enabled',
+    });
+    expect(pub.secret).toBeUndefined();
+    expect(pub.previousSecret).toBeUndefined();
+
+    const internal = store2.getWebhookInternal(created.id);
+    expect(internal.secret).toBe(rotated.secret);
+    expect(internal.previousSecret).toBe(created.secret);
+    expect(internal.previousSecretExpiresAt).toBe(rotated.previousSecretExpiresAt);
+
+    // Signing with reloaded secret still verifies
+    const body = JSON.stringify({ id: 'evt_reload', type: 'invoice.created' });
+    const { sign } = require('../src/webhooks/signature');
+    const header = sign(internal.secret, body, undefined, {
+      previousSecret: internal.previousSecret,
+      previousSecretExpiresAt: internal.previousSecretExpiresAt,
+    });
+    expect(verifySignature(rotated.secret, header, body).ok).toBe(true);
+    expect(verifySignature(created.secret, header, body).ok).toBe(true);
+  });
+
+  test('file is written atomically (temp + rename) with mode 0600', () => {
+    const filePath = path.join(tmpDir, 'nested', 'webhooks.json');
+    const writeSpy = jest.spyOn(fs, 'writeFileSync');
+    const chmodSpy = jest.spyOn(fs, 'chmodSync');
+    const renameSpy = jest.spyOn(fs, 'renameSync');
+
+    try {
+      const store1 = createFileStore({ filePath });
+      store1.createWebhook({
+        url: 'https://example.com/hook',
+        pinnedUrl: 'https://93.184.216.34/hook',
+        host: 'example.com',
+        events: ['invoice.created'],
+      });
+
+      expect(fs.existsSync(filePath)).toBe(true);
+      expect(writeSpy).toHaveBeenCalledWith(
+        expect.stringContaining('webhooks.json.tmp.'),
+        expect.any(String),
+        expect.objectContaining({ encoding: 'utf8', mode: 0o600 }),
+      );
+      expect(chmodSpy).toHaveBeenCalledWith(
+        expect.stringContaining('webhooks.json.tmp.'),
+        0o600,
+      );
+      expect(renameSpy).toHaveBeenCalledWith(
+        expect.stringContaining('webhooks.json.tmp.'),
+        filePath,
+      );
+
+      if (process.platform !== 'win32') {
+        const mode = fs.statSync(filePath).mode & 0o777;
+        expect(mode).toBe(0o600);
+      }
+
+      // No leftover temporary files
+      const siblings = fs.readdirSync(path.dirname(filePath));
+      expect(siblings).toEqual(['webhooks.json']);
+    } finally {
+      writeSpy.mockRestore();
+      chmodSpy.mockRestore();
+      renameSpy.mockRestore();
+    }
+  });
+
+  test('restores breaker state (status, consecutiveFailures, disabledAt) on reload', () => {
+    const filePath = path.join(tmpDir, 'webhooks.json');
+    const store1 = createFileStore({ filePath });
+
+    const wh1 = store1.createWebhook({
+      url: 'https://example.com/one',
+      pinnedUrl: 'https://93.184.216.34/one',
+      host: 'example.com',
+      events: ['invoice.created'],
+    });
+    const wh2 = store1.createWebhook({
+      url: 'https://example.com/two',
+      pinnedUrl: 'https://93.184.216.34/two',
+      host: 'example.com',
+      events: ['invoice.created'],
+    });
+
+    // Trip wh1 after 2 consecutive failures; leave wh2 with 1 failure (still enabled)
+    store1.recordDeliveryResult(wh1.id, false, 2);
+    store1.recordDeliveryResult(wh1.id, false, 2);
+    store1.recordDeliveryResult(wh2.id, false, 3);
+
+    const beforeDisabledAt = store1.getWebhook(wh1.id).disabledAt;
+    expect(beforeDisabledAt).toEqual(expect.any(String));
+
+    const store2 = createFileStore({ filePath });
+    expect(store2.getWebhook(wh1.id)).toMatchObject({
+      status: 'disabled',
+      consecutiveFailures: 2,
+      disabledAt: beforeDisabledAt,
+      disabledReason: 'consecutive_failures',
+    });
+    expect(store2.getWebhook(wh2.id)).toMatchObject({
+      status: 'enabled',
+      consecutiveFailures: 1,
+      disabledAt: null,
+    });
+  });
+
+  test('caps deliveries at 50 per webhook and drops rawBody older than rawBodyMaxAgeMs', () => {
+    const filePath = path.join(tmpDir, 'webhooks.json');
+    const baseTime = Date.parse('2026-12-01T12:00:00.000Z');
+    let currentTime = baseTime;
+
+    const store1 = createFileStore({
+      filePath,
+      rawBodyMaxAgeMs: 60_000,
+      now: () => currentTime,
+    });
+
+    const created = store1.createWebhook({
+      url: 'https://example.com/hook',
+      pinnedUrl: 'https://93.184.216.34/hook',
+      host: 'example.com',
+      events: ['invoice.created'],
+    });
+
+    // Append 55 deliveries: oldest ones are >60s old, newest ones are fresh
+    for (let i = 0; i < 55; i += 1) {
+      const ageMs = i < 10 ? 120_000 : 10_000;
+      store1.appendDelivery(created.id, {
+        deliveryId: `dlv_${i}`,
+        eventId: `evt_${i}`,
+        eventType: 'invoice.created',
+        webhookId: created.id,
+        url: created.url,
+        attempts: [],
+        status: 'delivered',
+        createdAt: new Date(baseTime - ageMs).toISOString(),
+        rawBody: JSON.stringify({ index: i }),
+      });
+    }
+
+    const store2 = createFileStore({
+      filePath,
+      rawBodyMaxAgeMs: 60_000,
+      now: () => currentTime,
+    });
+
+    const loaded = store2.getDeliveries(created.id);
+    expect(loaded).toHaveLength(50);
+    // Most recent first: dlv_54 .. dlv_5
+    expect(loaded[0].deliveryId).toBe('dlv_54');
+    expect(loaded[49].deliveryId).toBe('dlv_5');
+
+    // Fresh delivery retains rawBody
+    expect(store2.getDelivery(created.id, 'dlv_54').rawBody).toBe(JSON.stringify({ index: 54 }));
+    // Stale delivery (age 120s > 60s) has rawBody dropped
+    expect(store2.getDelivery(created.id, 'dlv_5').rawBody).toBeUndefined();
+
+    // Advance clock past max age and reload: previously fresh rawBody is now dropped too
+    currentTime = baseTime + 120_000;
+    const store3 = createFileStore({
+      filePath,
+      rawBodyMaxAgeMs: 60_000,
+      now: () => currentTime,
+    });
+    expect(store3.getDelivery(created.id, 'dlv_54').rawBody).toBeUndefined();
+  });
+
+  test('quarantines corrupt file instead of overwriting it', () => {
+    const filePath = path.join(tmpDir, 'webhooks.json');
+    const corruptContent = '{ not valid json';
+    fs.writeFileSync(filePath, corruptContent, 'utf8');
+
+    const store1 = createFileStore({ filePath });
+    expect(store1.countWebhooks()).toBe(0);
+    expect(store1.lastQuarantinedPath).toMatch(/webhooks\.json\.corrupt\./);
+    expect(fs.existsSync(store1.lastQuarantinedPath)).toBe(true);
+    expect(fs.readFileSync(store1.lastQuarantinedPath, 'utf8')).toBe(corruptContent);
+    expect(fs.existsSync(filePath)).toBe(false);
+
+    // Subsequent writes create a fresh file while keeping the quarantined copy intact
+    store1.createWebhook({
+      url: 'https://example.com/fresh',
+      pinnedUrl: 'https://93.184.216.34/fresh',
+      host: 'example.com',
+      events: ['invoice.created'],
+    });
+    expect(fs.existsSync(filePath)).toBe(true);
+    expect(fs.readFileSync(store1.lastQuarantinedPath, 'utf8')).toBe(corruptContent);
+  });
+
+  test('quarantines file with invalid schema', () => {
+    const filePath = path.join(tmpDir, 'webhooks.json');
+    const badSchema = JSON.stringify({ webhooks: [{ id: 'wh_bad' }] });
+    fs.writeFileSync(filePath, badSchema, 'utf8');
+
+    const store1 = createFileStore({ filePath });
+    expect(store1.countWebhooks()).toBe(0);
+    expect(store1.lastQuarantinedPath).toMatch(/webhooks\.json\.corrupt\./);
+    expect(fs.readFileSync(store1.lastQuarantinedPath, 'utf8')).toBe(badSchema);
+  });
+
+  test('selects file store when WEBHOOKS_FILE is set and keeps in-memory store when unset', () => {
+    const filePath = path.join(tmpDir, 'auto-webhooks.json');
+    const originalEnv = process.env.WEBHOOKS_FILE;
+
+    try {
+      // Unset -> in-memory store (no filePath property)
+      delete process.env.WEBHOOKS_FILE;
+      jest.isolateModules(() => {
+        const memMod = require('../src/webhooks/store');
+        expect(memMod.getStore().filePath).toBeUndefined();
+        const created = memMod.createWebhook({
+          url: 'https://example.com/mem',
+          pinnedUrl: 'https://93.184.216.34/mem',
+          host: 'example.com',
+          events: ['invoice.created'],
+        });
+        expect(memMod.getWebhook(created.id)).toBeDefined();
+      });
+
+      // Set -> file-backed store persists across fresh module reload
+      process.env.WEBHOOKS_FILE = filePath;
+      let savedId;
+      let savedSecret;
+      jest.isolateModules(() => {
+        const fileMod1 = require('../src/webhooks/store');
+        expect(fileMod1.getStore().filePath).toBe(path.resolve(filePath));
+        const created = fileMod1.createWebhook({
+          url: 'https://example.com/persisted',
+          pinnedUrl: 'https://93.184.216.34/persisted',
+          host: 'example.com',
+          events: ['invoice.settled'],
+        });
+        savedId = created.id;
+        savedSecret = created.secret;
+      });
+
+      jest.isolateModules(() => {
+        const fileMod2 = require('../src/webhooks/store');
+        expect(fileMod2.getWebhook(savedId)).toMatchObject({
+          id: savedId,
+          url: 'https://example.com/persisted',
+          events: ['invoice.settled'],
+        });
+        expect(fileMod2.getWebhookInternal(savedId).secret).toBe(savedSecret);
+      });
+    } finally {
+      if (originalEnv === undefined) {
+        delete process.env.WEBHOOKS_FILE;
+      } else {
+        process.env.WEBHOOKS_FILE = originalEnv;
+      }
+    }
   });
 });

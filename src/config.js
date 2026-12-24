@@ -549,6 +549,19 @@ function loadConfig(env = process.env) {
 
   const webhookFailureThreshold = strictInt('WEBHOOK_FAILURE_THRESHOLD', 10, 1);
   const webhookCooldownMs = strictInt('WEBHOOK_COOLDOWN_MS', 300000, 0);
+  const webhookRawBodyMaxAgeMs = strictInt('WEBHOOK_RAW_BODY_MAX_AGE_MS', 86400000, 0);
+
+  let webhooksFile = null;
+  if (env.WEBHOOKS_FILE !== undefined && env.WEBHOOKS_FILE !== '') {
+    const candidate = env.WEBHOOKS_FILE.trim();
+    if (!candidate) {
+      errors.push('WEBHOOKS_FILE must be a non-empty file path');
+    } else if (candidate.includes('\0')) {
+      errors.push('WEBHOOKS_FILE must not contain NUL bytes');
+    } else {
+      webhooksFile = candidate;
+    }
+  }
 
   // Readiness probe: per-check timeout, maximum accepted ledger age and how
   // long a probe result may be reused before the RPC is called again.
@@ -674,6 +687,8 @@ function loadConfig(env = process.env) {
     auditLogFile,
     auditRotateBytes,
     webhooksMax,
+    webhooksFile,
+    webhookRawBodyMaxAgeMs,
     webhookFailureThreshold,
     webhookCooldownMs,
     // Optimistic concurrency: when true, fund/settle/cancel/escrow-link

@@ -123,6 +123,18 @@ During a secret rotation grace window the header has **two** v1 values, new firs
 ### Secret Management
 Webhook secrets are configured per tenant. Store this secret securely. The backend will not emit webhooks if the secret is not configured or is empty.
 
+### Persistence & Secrets at Rest (`WEBHOOKS_FILE`)
+
+By default, webhook subscriptions, signing secrets, circuit-breaker state, and delivery logs are stored in memory only and are lost when the process restarts.
+
+To persist webhook state across restarts, set `WEBHOOKS_FILE` to a writable JSON file path (for example, `/var/lib/liquifact/webhooks.json`):
+
+- **Atomic writes with mode `0600`**: Every mutation writes to a temporary file in the same directory with permissions `0600` (owner read/write only) and atomically renames it over `WEBHOOKS_FILE`.
+- **Secrets at rest**: Because outbound webhook deliveries must compute HMAC-SHA256 signatures, `WEBHOOKS_FILE` stores the active signing `secret` (and any in-flight rotation `previousSecret`) in plaintext JSON. Protect the backing volume with disk encryption, restrict OS user/container access to the service account only, never commit `WEBHOOKS_FILE` to version control, and exclude it from unencrypted log or backup exports.
+- **Circuit-breaker restoration**: Breaker fields (`status`, `consecutiveFailures`, `disabledAt`, `disabledReason`) are persisted and restored on startup so disabled endpoints remain tripped across restarts.
+- **Bounded delivery history**: At most 50 deliveries per webhook are retained. Delivery `rawBody` payloads older than `WEBHOOK_RAW_BODY_MAX_AGE_MS` (default `86400000` ms / 24 hours; set `0` to omit `rawBody` from disk) are automatically dropped on save and load.
+- **Corruption quarantine**: If `WEBHOOKS_FILE` is unreadable, contains malformed JSON, or fails schema validation on startup, it is never overwritten. The file is moved aside to `<WEBHOOKS_FILE>.corrupt.<timestamp>` for operator inspection and the store starts clean.
+
 ### Updating a subscription
 
 `PATCH /api/webhooks/:id` (admin bearer token required) changes a subscription
