@@ -622,6 +622,8 @@ function loadConfig(env = process.env) {
 
   // Optional JSON persistence file for invoices/contributions (see src/data).
   const dataFile = env.DATA_FILE?.trim() || null;
+  const dataFileOnCorrupt = (env.DATA_FILE_ON_CORRUPT || (isProduction ? 'fail' : 'reseed')).trim().toLowerCase();
+  if (!['fail', 'reseed'].includes(dataFileOnCorrupt)) errors.push('DATA_FILE_ON_CORRUPT must be either fail or reseed');
 
   // Optional bearer token guarding GET /metrics (falls back to ADMIN_API_TOKEN).
   const metricsToken = env.METRICS_TOKEN || null;
@@ -722,6 +724,7 @@ function loadConfig(env = process.env) {
     webhookQueueMax,
     indexerStartLedger,
     dataFile,
+    dataFileOnCorrupt,
     metricsToken,
     accessLog,
     sorobanContractId,
