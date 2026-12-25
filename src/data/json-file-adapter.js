@@ -12,6 +12,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const logger = require('../logger');
 const {
   MemoryAdapter,
   withDerivedOnChain,
@@ -76,6 +77,7 @@ class JsonFileAdapter extends MemoryAdapter {
    * @param {object} options
    * @param {string} options.filePath Absolute or relative path to the JSON backing file.
    * @param {number} [options.debounceMs=25] Debounce interval in ms for writes.
+   * @param {'fail'|'reseed'} [options.onCorrupt='fail'] Recovery policy for an unreadable existing file.
    */
   constructor(options = {}) {
     if (!options.filePath) {
@@ -85,6 +87,8 @@ class JsonFileAdapter extends MemoryAdapter {
     super({ ...options, filePath: resolvedPath });
     this.filePath = resolvedPath;
     this.debounceMs = options.debounceMs ?? 25;
+    this.onCorrupt = options.onCorrupt ?? 'fail';
+    if (!['fail', 'reseed'].includes(this.onCorrupt)) throw new Error('onCorrupt must be fail or reseed');
     this.saveTimer = null;
 
     // Load from file if present, or initialize with seed
@@ -151,8 +155,17 @@ class JsonFileAdapter extends MemoryAdapter {
       }));
 
       this.rebuildIndexes();
-    } catch {
-      // If reading/parsing fails, initialize with clean seeds
+    } catch (error) {
+      const quarantinePath = this.filePath + '.corrupt-' + Date.now();
+      try { fs.renameSync(this.filePath, quarantinePath); }
+      catch (renameError) {
+        logger.error('Could not quarantine unreadable DATA_FILE; refusing to overwrite it', { filePath: this.filePath, error: renameError });
+        throw new Error('DATA_FILE is unreadable and could not be quarantined; startup aborted.', { cause: renameError });
+      }
+      logger.error('Unreadable DATA_FILE quarantined', { filePath: this.filePath, quarantinePath, recoveryPolicy: this.onCorrupt, error });
+      if (this.onCorrupt === 'fail') {
+        throw new Error('DATA_FILE is unreadable. Original data was preserved at ' + quarantinePath + '. Set DATA_FILE_ON_CORRUPT=reseed only to start with seed data.', { cause: error });
+      }
       super.reset();
       this.saveImmediate();
     }

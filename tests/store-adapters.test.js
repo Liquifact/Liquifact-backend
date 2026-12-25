@@ -637,6 +637,28 @@ describe('Storage Adapters', () => {
     });
   });
 
+  describe('Corrupt DATA_FILE recovery', () => {
+    test('quarantines corrupt bytes and fails by default', () => {
+      fs.writeFileSync(tmpFile, '{"invoices": [', 'utf8');
+      const original = fs.readFileSync(tmpFile, 'utf8');
+      expect(() => new JsonFileAdapter({ filePath: tmpFile })).toThrow(/DATA_FILE is unreadable/);
+      const quarantined = fs.readdirSync(path.dirname(tmpFile)).find((name) => name.startsWith(path.basename(tmpFile) + '.corrupt-'));
+      expect(quarantined).toBeDefined();
+      expect(fs.readFileSync(path.join(path.dirname(tmpFile), quarantined), 'utf8')).toBe(original);
+      expect(fs.existsSync(tmpFile)).toBe(false);
+    });
+    test('reseed mode preserves corrupt bytes and creates a fresh data file', () => {
+      fs.writeFileSync(tmpFile, '{"invoices": [', 'utf8');
+      const original = fs.readFileSync(tmpFile, 'utf8');
+      const adapter = new JsonFileAdapter({ filePath: tmpFile, onCorrupt: 'reseed' });
+      expect(adapter.listInvoices()).toHaveLength(4);
+      expect(fs.readFileSync(tmpFile, 'utf8')).not.toBe(original);
+      const quarantined = fs.readdirSync(path.dirname(tmpFile)).find((name) => name.startsWith(path.basename(tmpFile) + '.corrupt-'));
+      expect(quarantined).toBeDefined();
+      expect(fs.readFileSync(path.join(path.dirname(tmpFile), quarantined), 'utf8')).toBe(original);
+    });
+  });
+
   describe('Demo Seed Data (SEED_DEMO_DATA)', () => {
     test('MemoryAdapter starts empty and reset() stays empty when seeding is disabled', () => {
       const adapter = new MemoryAdapter({ seedDemoData: false });

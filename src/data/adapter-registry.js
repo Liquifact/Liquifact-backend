@@ -12,7 +12,7 @@ const config = require('../config');
 function createDefaultAdapter() {
   const dataFile = config.dataFile;
   if (dataFile) {
-    return new JsonFileAdapter({ filePath: dataFile });
+    return new JsonFileAdapter({ filePath: dataFile, onCorrupt: config.dataFileOnCorrupt });
   }
   return new MemoryAdapter();
 }
