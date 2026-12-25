@@ -1,7 +1,5 @@
 # Persistence Subsystem Operations Runbook
 
-> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
-
 Operator runbook for the LiquiFact backend **persistence subsystem**: the
 durable background-job persistence layer that lets the in-process job queue
 survive restarts and crashes. It covers configuration, common failure modes,
@@ -43,6 +41,20 @@ jobs before the processing loop begins. When persistence is disabled the queue
 runs purely in memory and none of the adapter functions are called.
 
 ---
+
+## JSON data-file corruption recovery
+
+When `DATA_FILE` cannot be read, parsed, or restored, the adapter renames the original to `DATA_FILE.corrupt-<timestamp>` before recovery. The original bytes are never overwritten. `DATA_FILE_ON_CORRUPT=fail` aborts startup with the quarantine path (the production default); `reseed` logs the quarantine path and starts a new store using the configured seed-data policy (the development/test default).
+
+### Recovery procedure
+
+1. Stop the service and make a separate backup of the quarantined file.
+2. Inspect a copy to identify truncation, manual edits, or storage faults; never edit the only copy.
+3. If repair is possible, validate the repaired JSON and record structure offline, then restore it to `DATA_FILE` while the service is stopped.
+4. Otherwise restore the latest known-good backup. Use `reseed` only when intentionally accepting a new seeded/empty store; it does not recover production records.
+5. Restart with `DATA_FILE_ON_CORRUPT=fail` and verify expected invoices and contributions before returning traffic.
+
+If the quarantine rename itself fails, startup also aborts rather than replacing the unreadable file.
 
 ## Configuration
 
