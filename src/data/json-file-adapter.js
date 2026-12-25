@@ -77,6 +77,7 @@ class JsonFileAdapter extends MemoryAdapter {
    * @param {object} options
    * @param {string} options.filePath Absolute or relative path to the JSON backing file.
    * @param {number} [options.debounceMs=25] Debounce interval in ms for writes.
+   * @param {'fail'|'reseed'} [options.onCorrupt='fail'] Recovery policy for an unreadable existing file.
    */
   constructor(options = {}) {
     if (!options.filePath) {
