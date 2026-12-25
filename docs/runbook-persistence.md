@@ -1,3 +1,5 @@
+> **Status: planned** — the endpoints, modules, or storage described on this page are not present in the current `src/` tree.
+
 # Persistence Subsystem Operations Runbook
 
 Operator runbook for the LiquiFact backend **persistence subsystem**: the
